@@ -1,0 +1,955 @@
+"""CLI entry point for operator."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import typer
+from rich.console import Console
+
+from operator_core.engine import AgentEngine, BudgetConfig
+from operator_core.events import reset_event_counter
+from operator_core.paycheck_signer import PaycheckSigner
+from operator_core.policy import Mode, PolicyEngine
+from operator_core.provider.factory import create_provider
+from operator_core.run_log import RunLog
+from operator_core.runners import NativeRunner, Runner
+from operator_core.spend import MockLedgerSigner, SignerBackend
+
+log = logging.getLogger(__name__)
+
+class CIPresetError(Exception):
+    """Conflict between --ci and other flags."""
+
+
+# CI budget defaults (tight but reasonable for automated jobs)
+CI_MAX_STEPS = 20
+CI_MAX_TOOL_CALLS = 60
+CI_TIMEOUT = 300  # 5 minutes
+
+
+@dataclass
+class RunOptions:
+    """Parsed run command options (pre-preset)."""
+
+    ci: bool = False
+    runner_type: str = "native"
+    mode: str = "normal"
+    yes: bool = False
+    json_output: bool = False
+    max_steps: int = 50
+    timeout: int = 600
+
+
+def apply_ci_preset(opts: RunOptions) -> RunOptions:
+    """Apply CI preset defaults and validate invariants.
+
+    Hard invariants (always forced):
+    - mode=safe
+    - json_output=True (non-interactive)
+    - runner_type=docker (unless explicitly overridden)
+
+    Tight defaults (applied if user didn't set them):
+    - max_steps=20
+    - timeout=300
+
+    Conflicts (raised as CIPresetError):
+    - --ci + --yes: contradictory (CI is non-interactive, YOLO requires trust)
+    - --ci + --mode yolo: contradictory
+
+    Warnings (logged to stderr):
+    - --ci + --runner native|wsl: weaker isolation than docker
+
+    Args:
+        opts: Current parsed options.
+
+    Returns:
+        Modified options with CI preset applied.
+
+    Raises:
+        CIPresetError: On conflicting flags.
+    """
+    if not opts.ci:
+        return opts
+
+    # Conflict detection
+    if opts.yes:
+        raise CIPresetError("--ci and --yes are contradictory: CI is non-interactive and safe-by-default")
+
+    if opts.mode.lower() == "yolo":
+        raise CIPresetError("--ci and --mode yolo are contradictory: CI requires safe mode")
+
+    # Force invariants
+    opts.mode = "safe"
+    opts.json_output = True
+
+    # Runner: default to docker, warn if explicitly overridden
+    if opts.runner_type == "native":
+        # User didn't explicitly set runner (native is default),
+        # so upgrade to docker
+        opts.runner_type = "docker"
+    elif opts.runner_type != "docker":
+        # User explicitly chose non-docker runner
+        log.warning(
+            "CI preset recommends --runner docker for full isolation; "
+            "running with --runner %s has weaker sandboxing",
+            opts.runner_type,
+        )
+
+    # Tight budget defaults (only if user didn't override from CLI defaults)
+    if opts.max_steps == 50:  # CLI default
+        opts.max_steps = CI_MAX_STEPS
+    if opts.timeout == 600:  # CLI default
+        opts.timeout = CI_TIMEOUT
+
+    return opts
+
+
+app = typer.Typer(
+    name="operator-harness",
+    help="Local-first AI agent runtime",
+    no_args_is_help=True,
+)
+
+# Console for human output (stderr in JSON mode)
+console = Console()
+
+
+def _generate_run_id() -> str:
+    """Generate a unique run ID."""
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def _create_workspace(base: Path | None) -> Path:
+    """Create or validate workspace directory."""
+    if base is not None:
+        workspace = Path(base).resolve()
+        workspace.mkdir(parents=True, exist_ok=True)
+        return workspace
+
+    # Create timestamped workspace in current directory
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    workspace = Path.cwd() / f".agent_workspace_{timestamp}"
+    workspace.mkdir(parents=True, exist_ok=True)
+    return workspace
+
+
+def _parse_mode(mode_str: str, yes_flag: bool) -> Mode:
+    """Parse mode string and yes flag into Mode enum."""
+    if yes_flag:
+        return Mode.YOLO
+
+    mode_map = {
+        "normal": Mode.NORMAL,
+        "safe": Mode.SAFE,
+        "yolo": Mode.YOLO,
+    }
+    return mode_map.get(mode_str.lower(), Mode.NORMAL)
+
+
+async def _run_agent(
+    task: str,
+    workspace: Path,
+    model: str,
+    mode: Mode,
+    max_steps: int,
+    timeout: int,
+    json_output: bool,
+    continue_from: str | None,
+    runs_dir: Path,
+    runner: Runner | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    text_tool_fallback: str = "auto",
+    allow_sensitive: bool = False,
+    redact_artifacts: bool = False,
+    max_spend_usd: float | None = None,
+    spend_backend: str = "mock",
+    paycheck_server: Path | None = None,
+) -> int:
+    """Run the agent engine."""
+    # Reset event counter for fresh run
+    reset_event_counter()
+
+    # Generate run ID
+    run_id = _generate_run_id()
+
+    # Create provider using factory (handles routing based on model prefix)
+    provider, model_name = create_provider(
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+    )
+
+    # Create policy engine
+    policy = PolicyEngine(mode=mode, interactive=not json_output)
+
+    # Create run log
+    config = {
+        "task": task,
+        "model": model,
+        "mode": mode.value,
+        "workspace": str(workspace),
+        "max_steps": max_steps,
+        "timeout": timeout,
+    }
+    if continue_from:
+        config["continued_from"] = continue_from
+    if max_spend_usd is not None:
+        config["max_spend_usd"] = max_spend_usd
+
+    run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config)
+
+    # Create budget config
+    budget = BudgetConfig(
+        max_steps=max_steps,
+        max_wall_time_s=timeout,
+        max_spend_usd=max_spend_usd,
+    )
+
+    # Spend wallet. Only a mock ledger exists today: no keys, no real payments.
+    signer: SignerBackend | None = None
+    if max_spend_usd is not None:
+        signer = (
+            PaycheckSigner(max_spend_usd, ["node", str(paycheck_server)])
+            if spend_backend == "paycheck" and paycheck_server is not None
+            else MockLedgerSigner(cap_usd=max_spend_usd)
+        )
+
+    # Create confirmation callback for prompts
+    async def confirmation_callback(tool: str, message: str) -> bool:
+        if json_output:
+            # In JSON mode, emit prompt_skipped event to stdout
+            event = {
+                "event": "prompt_skipped",
+                "tool": tool,
+                "message": message,
+            }
+            print(json.dumps(event), flush=True)
+            return False
+
+        # Interactive mode - prompt user
+        console.print(f"[yellow]{message}[/yellow]")
+        response = typer.prompt("Allow? (y/n)", default="n")
+        return response.lower() in ("y", "yes")
+
+    # Create engine
+    engine = AgentEngine(
+        provider=provider,
+        workspace=workspace,
+        run_log=run_log,
+        policy=policy,
+        budget=budget,
+        model=model_name,
+        confirmation_callback=confirmation_callback,
+        runner=runner,
+        text_tool_fallback=text_tool_fallback,
+        allow_sensitive=allow_sensitive,
+        redact_artifacts=redact_artifacts,
+        signer=signer,
+    )
+
+    try:
+        # Run the agent
+        if not json_output:
+            console.print(f"[bold]Starting run {run_id}[/bold]")
+            console.print(f"Workspace: {workspace}")
+            console.print(f"Model: {model}")
+            console.print(f"Mode: {mode.value}")
+
+        exit_code = await engine.run(task)
+
+        if not json_output:
+            console.print(f"[bold]Run completed with exit code: {exit_code.value}[/bold]")
+
+        return exit_code.value
+
+    finally:
+        await provider.close()
+
+
+@app.command()
+def run(
+    task: str = typer.Argument(..., help="Task to execute (use '-' for stdin)"),
+    workspace: Path | None = typer.Option(
+        None, "--workspace", "-w", help="Workspace directory"
+    ),
+    model: str = typer.Option(
+        "ollama/qwen2.5-coder:14b", "--model", "-m", help="Model to use"
+    ),
+    mode: str = typer.Option(
+        "normal", "--mode", help="Execution mode: normal, safe"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Skip prompts (YOLO mode)"
+    ),
+    ci: bool = typer.Option(
+        False, "--ci", help="CI preset: docker runner, safe mode, non-interactive, tight budgets"
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Simulate mutations"
+    ),
+    max_steps: int = typer.Option(
+        50, "--max-steps", help="Maximum number of steps"
+    ),
+    timeout: int = typer.Option(
+        600, "--timeout", help="Wall time limit in seconds"
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSONL output to stdout"
+    ),
+    continue_from: str | None = typer.Option(
+        None, "--continue", help="Continue from run ID"
+    ),
+    runner_type: str = typer.Option(
+        "native", "--runner", help="Command runner: native, wsl, or docker"
+    ),
+    wsl_distro: str | None = typer.Option(
+        None, "--wsl-distro", help="WSL distribution name (for --runner wsl)"
+    ),
+    docker_image: str = typer.Option(
+        "python:3.11-slim", "--docker-image", help="Docker image (for --runner docker)"
+    ),
+    docker_network: str = typer.Option(
+        "none", "--docker-network", help="Docker network mode: none, bridge, host (default none)"
+    ),
+    docker_cpus: str | None = typer.Option(
+        None, "--docker-cpus", help="Docker CPU limit (e.g. '1.5')"
+    ),
+    docker_mem: str | None = typer.Option(
+        None, "--docker-mem", help="Docker memory limit (e.g. '512m')"
+    ),
+    docker_pids: int | None = typer.Option(
+        None, "--docker-pids", help="Docker PID limit"
+    ),
+    docker_readonly: bool = typer.Option(
+        True, "--docker-readonly/--no-docker-readonly", help="Read-only root filesystem (default true)"
+    ),
+    docker_allow_root: bool = typer.Option(
+        False, "--docker-allow-root", help="Allow running as root inside container (default false)"
+    ),
+    base_url: str | None = typer.Option(
+        None, "--base-url", help="Override provider base URL (e.g., http://homelab:11434)"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="API key (falls back to env: OPENAI_API_KEY, ANTHROPIC_API_KEY)"
+    ),
+    text_tool_fallback: str = typer.Option(
+        "auto", "--text-tool-fallback",
+        help="Parse tool calls from text content: off, on, auto (default auto)"
+    ),
+    allow_sensitive: bool = typer.Option(
+        False, "--allow-sensitive",
+        help="Allow access to sensitive files (.env, *.pem, etc.)"
+    ),
+    redact_artifacts: bool = typer.Option(
+        False, "--redact-artifacts",
+        help="Scrub credentials (PEM, AWS keys, tokens) from command output"
+    ),
+    max_spend_usd: float | None = typer.Option(
+        None, "--max-spend-usd", min=0.0,
+        help="Enable the x402_pay tool with this USD cap (MOCK ledger: no real payments yet)",
+    ),
+    spend_backend: str = typer.Option(
+        "mock", "--spend-backend",
+        help="mock: in-memory prices (offline). paycheck: real pre-flight checks of x402 "
+             "sellers through a local paycheck-mcp server; settlement is still a mock.",
+    ),
+    paycheck_server: Path | None = typer.Option(
+        None, "--paycheck-server",
+        help="Path to paycheck-mcp's dist/server.js (needs Node; for --spend-backend paycheck)",
+    ),
+    allow_host_payments: bool = typer.Option(
+        False, "--allow-host-payments",
+        help="Allow --max-spend-usd with --runner docker --docker-network none. "
+             "Payments make HTTP requests from the HOST, outside the container's network.",
+    ),
+) -> None:
+    """Execute a task."""
+    # Handle stdin task
+    actual_task = task
+    if task == "-":
+        actual_task = sys.stdin.read().strip()
+        if not actual_task:
+            typer.echo("Error: No task provided via stdin", err=True)
+            raise typer.Exit(code=1)
+
+    # Apply CI preset if requested
+    if ci:
+        opts = RunOptions(
+            ci=True,
+            runner_type=runner_type,
+            mode=mode,
+            yes=yes,
+            json_output=json_output,
+            max_steps=max_steps,
+            timeout=timeout,
+        )
+        try:
+            opts = apply_ci_preset(opts)
+        except CIPresetError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(code=1)
+
+        # Apply preset results back
+        runner_type = opts.runner_type
+        mode = opts.mode
+        yes = opts.yes
+        json_output = opts.json_output
+        max_steps = opts.max_steps
+        timeout = opts.timeout
+
+    # Parse mode
+    execution_mode = _parse_mode(mode, yes)
+
+    # Create workspace
+    ws = _create_workspace(workspace)
+
+    # Determine runs directory
+    runs_dir = ws / ".runs"
+
+    if spend_backend not in ("mock", "paycheck"):
+        typer.echo("Error: --spend-backend must be 'mock' or 'paycheck'", err=True)
+        raise typer.Exit(code=1)
+    if spend_backend == "paycheck":
+        if max_spend_usd is None:
+            typer.echo("Error: --spend-backend paycheck needs --max-spend-usd", err=True)
+            raise typer.Exit(code=1)
+        if paycheck_server is None or not paycheck_server.is_file():
+            typer.echo("Error: --paycheck-server must point to paycheck-mcp's dist/server.js",
+                       err=True)
+            raise typer.Exit(code=1)
+
+    # x402_pay talks to the network from the host process. An offline container
+    # (--docker-network none) must not quietly gain a host-side HTTP client.
+    if (
+        max_spend_usd is not None
+        and runner_type.lower() == "docker"
+        and docker_network == "none"
+        and not allow_host_payments
+    ):
+        typer.echo(
+            "Error: --max-spend-usd with --runner docker --docker-network none: payments "
+            "make HTTP requests from the host, outside the container's network isolation.\n"
+            "Pass --allow-host-payments to accept that, or drop --max-spend-usd.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    # Create runner
+    runner: Runner | None = None
+    if runner_type.lower() == "wsl":
+        if sys.platform != "win32":
+            typer.echo("Error: WSL runner only available on Windows", err=True)
+            raise typer.Exit(code=1)
+        try:
+            from operator_core.runners.wsl import WSLRunner
+            runner = WSLRunner(distro=wsl_distro)
+        except Exception as e:
+            typer.echo(f"Error: Failed to initialize WSL runner: {e}", err=True)
+            raise typer.Exit(code=1)
+    elif runner_type.lower() == "docker":
+        try:
+            from operator_core.runners.docker import DockerRunner
+            runner = DockerRunner(
+                image=docker_image,
+                network=docker_network,
+                cpus=docker_cpus,
+                memory=docker_mem,
+                pids_limit=docker_pids,
+                readonly_root=docker_readonly,
+                allow_root=docker_allow_root,
+            )
+        except Exception as e:
+            if ci:
+                typer.echo(
+                    f"Error: Docker required for --ci mode but unavailable: {e}\n"
+                    "Use --runner native explicitly if you accept reduced isolation,\n"
+                    "or run 'operator-harness doctor' to diagnose.",
+                    err=True,
+                )
+            else:
+                typer.echo(f"Error: Failed to initialize Docker runner: {e}", err=True)
+            raise typer.Exit(code=1)
+    elif runner_type.lower() == "native":
+        runner = NativeRunner()
+    else:
+        typer.echo(f"Error: Unknown runner type: {runner_type}", err=True)
+        raise typer.Exit(code=1)
+
+    # Run the agent
+    exit_code = asyncio.run(
+        _run_agent(
+            task=actual_task,
+            workspace=ws,
+            model=model,
+            mode=execution_mode,
+            max_steps=max_steps,
+            timeout=timeout,
+            json_output=json_output,
+            continue_from=continue_from,
+            runs_dir=runs_dir,
+            runner=runner,
+            base_url=base_url,
+            api_key=api_key,
+            text_tool_fallback=text_tool_fallback,
+            allow_sensitive=allow_sensitive,
+            redact_artifacts=redact_artifacts,
+            max_spend_usd=max_spend_usd,
+            spend_backend=spend_backend,
+            paycheck_server=paycheck_server,
+        )
+    )
+
+    raise typer.Exit(code=exit_code)
+
+
+@app.command()
+def replay(
+    run_id: str = typer.Argument(..., help="Run ID to replay"),
+    runs_dir: Path | None = typer.Option(
+        None, "--runs-dir", help="Runs directory"
+    ),
+    verify: bool = typer.Option(
+        False, "--verify", help="Verify run log integrity instead of replaying"
+    ),
+    strict: bool = typer.Option(
+        False, "--strict", help="Treat warnings as errors (with --verify)"
+    ),
+) -> None:
+    """Replay a previous run, or verify its integrity with --verify."""
+    # Default runs directory
+    if runs_dir is None:
+        runs_dir = Path.cwd() / ".runs"
+
+    run_dir = runs_dir / run_id
+    log_file = run_dir / "run.jsonl"
+
+    if not log_file.exists():
+        typer.echo(f"Error: Run {run_id} not found at {log_file}", err=True)
+        raise typer.Exit(code=1)
+
+    if verify:
+        from operator_core.verify import verify_run
+
+        report = verify_run(run_dir, strict=strict)
+        console.print(report.format_text())
+        if not report.ok:
+            raise typer.Exit(code=1)
+        return
+
+    # Read and display events
+    with open(log_file, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                event = json.loads(line)
+                console.print_json(data=event)
+
+
+@app.command()
+def explain(
+    run_id: str = typer.Argument(..., help="Run ID to explain"),
+    runs_dir: Path | None = typer.Option(
+        None, "--runs-dir", help="Runs directory"
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Output as JSON"
+    ),
+) -> None:
+    """Explain why a run stopped and what to do next."""
+    from operator_core.explain import explain_run
+
+    if runs_dir is None:
+        runs_dir = Path.cwd() / ".runs"
+
+    run_dir = runs_dir / run_id
+
+    try:
+        report = explain_run(run_dir)
+    except FileNotFoundError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1)
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1)
+
+    if json_output:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        console.print(report.format_text())
+
+    # Exit with the run's exit code so CI can chain on it
+    raise typer.Exit(code=report.exit_code)
+
+
+@app.command()
+def report(
+    run_id: str = typer.Argument(..., help="Run ID to report on"),
+    runs_dir: Path | None = typer.Option(
+        None, "--runs-dir", help="Runs directory"
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Output machine-readable JSON"
+    ),
+) -> None:
+    """Generate a deterministic summary report for a completed run."""
+    from operator_core.report import generate_report
+
+    if runs_dir is None:
+        runs_dir = Path.cwd() / ".runs"
+
+    run_dir = runs_dir / run_id
+
+    try:
+        run_report = generate_report(run_dir)
+    except FileNotFoundError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1)
+
+    if json_output:
+        typer.echo(run_report.to_json())
+    else:
+        console.print(run_report.format_text())
+
+
+@app.command(name="list")
+def list_runs(
+    runs_dir: Path | None = typer.Option(
+        None, "--runs-dir", help="Runs directory"
+    ),
+    limit: int = typer.Option(
+        10, "--limit", "-n", help="Number of runs to show"
+    ),
+) -> None:
+    """List recent runs."""
+    # Default runs directory
+    if runs_dir is None:
+        runs_dir = Path.cwd() / ".runs"
+
+    if not runs_dir.exists():
+        typer.echo("No runs found.")
+        return
+
+    # Find run directories
+    run_dirs = sorted(runs_dir.iterdir(), reverse=True)[:limit]
+
+    if not run_dirs:
+        typer.echo("No runs found.")
+        return
+
+    for run_dir in run_dirs:
+        if run_dir.is_dir():
+            config_file = run_dir / "config.json"
+            if config_file.exists():
+                with open(config_file, encoding="utf-8") as f:
+                    config = json.load(f)
+                console.print(
+                    f"[bold]{run_dir.name}[/bold] - "
+                    f"{config.get('mode', 'unknown')} mode - "
+                    f"{config.get('task', 'no task')[:50]}"
+                )
+            else:
+                console.print(f"[bold]{run_dir.name}[/bold] - (no config)")
+
+
+@app.command()
+def config() -> None:
+    """Show configuration."""
+    config_data = {
+        "default_model": "ollama/qwen2.5-coder:14b",
+        "default_mode": "normal",
+        "default_max_steps": 50,
+        "default_timeout": 600,
+    }
+    console.print_json(data=config_data)
+
+
+@app.command()
+def doctor(
+    workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Workspace to test"),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed output"),
+) -> None:
+    """Run diagnostic checks on the environment."""
+    from rich.panel import Panel
+
+    from operator_core.doctor import CheckStatus, run_all_checks
+
+    # Run all checks
+    checks = asyncio.run(run_all_checks(workspace))
+
+    # Build display
+    lines = []
+    passed = 0
+    total = len(checks)
+
+    status_symbols = {
+        CheckStatus.OK: ("[green]\\u2713[/green]", "green"),
+        CheckStatus.WARN: ("[yellow]![/yellow]", "yellow"),
+        CheckStatus.FAIL: ("[red]\\u2717[/red]", "red"),
+        CheckStatus.SKIP: ("[dim]\\u25cb[/dim]", "dim"),
+    }
+
+    for check in checks:
+        symbol, color = status_symbols.get(check.status, ("?", "white"))
+        line = f"  {symbol} [bold]{check.name:12}[/bold] {check.message}"
+        lines.append(line)
+
+        if check.status == CheckStatus.OK:
+            passed += 1
+        elif check.status == CheckStatus.SKIP:
+            passed += 1  # Skip counts as pass
+
+        # Show details in verbose mode
+        if verbose and check.details:
+            lines.append(f"               [dim]{check.details}[/dim]")
+
+    lines.append("")
+    lines.append(f"  {passed}/{total} checks passed")
+
+    content = "\n".join(lines)
+    panel = Panel(content, title="Operator Doctor", border_style="blue")
+    console.print(panel)
+
+    # Exit with error if any checks failed
+    failed = any(c.status == CheckStatus.FAIL for c in checks)
+    if failed:
+        raise typer.Exit(code=1)
+
+
+@app.command(name="mcp-serve")
+def mcp_serve(
+    port: int = typer.Option(8741, "--port", "-p", help="Server port"),
+    host: str = typer.Option("0.0.0.0", "--host", help="Bind address"),
+    token: str | None = typer.Option(
+        None, "--token", help="Bearer token for auth (required in production)"
+    ),
+    model: str | None = typer.Option(
+        None, "--model", "-m", help="Default model (enables chat tools)"
+    ),
+    base_url: str | None = typer.Option(
+        None, "--base-url", help="Override provider base URL"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="API key for provider"
+    ),
+    rate_limit: float = typer.Option(
+        10.0, "--rate-limit", help="Requests per second limit"
+    ),
+    max_context_messages: int = typer.Option(
+        12, "--max-context-messages", help="Max conversation messages to send"
+    ),
+    log_prompts: bool = typer.Option(
+        False, "--log-prompts", help="Log raw prompt content (debug only)"
+    ),
+    sandbox_workspace: Path | None = typer.Option(
+        None, "--sandbox-workspace", help="Enable sandbox tools with this workspace directory"
+    ),
+    sandbox_image: str = typer.Option(
+        "python:3.11-slim", "--sandbox-image", help="Docker image for sandbox"
+    ),
+    sandbox_network: str = typer.Option(
+        "none", "--sandbox-network", help="Docker network for sandbox"
+    ),
+    sandbox_memory: str = typer.Option(
+        "512m", "--sandbox-memory", help="Memory limit for sandbox container"
+    ),
+    sandbox_cpus: str = typer.Option(
+        "1", "--sandbox-cpus", help="CPU limit for sandbox container"
+    ),
+    allow_sensitive: bool = typer.Option(
+        False, "--allow-sensitive",
+        help="Allow sandbox access to sensitive files (.env, *.pem, etc.)"
+    ),
+    redact_artifacts: bool = typer.Option(
+        False, "--redact-artifacts",
+        help="Scrub credentials from sandbox command output"
+    ),
+) -> None:
+    """Start the MCP server exposing chat and/or sandbox tools."""
+    try:
+        from operator_core.mcp.server import MCPServer
+    except ImportError as e:
+        typer.echo(
+            f"Error: MCP dependencies not installed. Run: pip install operator[mcp]\n{e}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    import logging
+
+    import uvicorn
+
+    # Configure logging
+    log_level = logging.DEBUG if log_prompts else logging.INFO
+    logging.basicConfig(level=log_level, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+    if not token:
+        console.print("[yellow]Warning: No bearer token set. Use --token for production.[/yellow]")
+
+    # Must enable at least one of chat or sandbox
+    if model is None and sandbox_workspace is None:
+        typer.echo(
+            "Error: At least one of --model (chat tools) or --sandbox-workspace (sandbox tools) is required.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    # Create runtime if model specified
+    runtime = None
+    if model is not None:
+        from operator_core.chat.runtime import ChatRuntime
+
+        runtime = ChatRuntime(
+            default_provider=model,
+            base_url=base_url,
+            api_key=api_key,
+            max_context_messages=max_context_messages,
+        )
+
+    # Create sandbox if workspace specified
+    sandbox = None
+    if sandbox_workspace is not None:
+        try:
+            from operator_core.mcp.sandbox import SandboxManager
+
+            sandbox = SandboxManager(
+                workspace=sandbox_workspace,
+                image=sandbox_image,
+                network=sandbox_network,
+                memory=sandbox_memory,
+                cpus=sandbox_cpus,
+                allow_sensitive=allow_sensitive,
+                redact_artifacts=redact_artifacts,
+            )
+        except Exception as e:
+            typer.echo(f"Error: Failed to initialize sandbox: {e}", err=True)
+            raise typer.Exit(code=1)
+
+    # Create MCP server
+    server = MCPServer(
+        runtime=runtime,
+        sandbox=sandbox,
+        bearer_token=token,
+        rate_limit_rps=rate_limit,
+    )
+
+    app_instance = server.create_app()
+
+    console.print(f"[bold]Starting MCP server on {host}:{port}[/bold]")
+    if model:
+        console.print(f"Chat model: {model}")
+    if sandbox_workspace:
+        console.print(f"Sandbox workspace: {sandbox_workspace}")
+        console.print(f"Sandbox image: {sandbox_image}")
+    console.print(f"Auth: {'enabled' if token else 'disabled'}")
+    console.print(f"Rate limit: {rate_limit} req/s")
+    console.print(f"Endpoint: http://{host}:{port}/mcp")
+
+    try:
+        uvicorn.run(app_instance, host=host, port=port, log_level="info")
+    finally:
+        if sandbox is not None:
+            sandbox.close()
+
+
+@app.command(name="provider-validate")
+def provider_validate(
+    provider: str = typer.Option(..., "--provider", help="Provider name (ollama, openai, anthropic, etc.)"),
+    model: str = typer.Option(..., "--model", "-m", help="Model ID to test"),
+    base_url: str | None = typer.Option(
+        None, "--base-url", help="Override provider base URL"
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="API key (or env var name)"
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Output machine-readable JSON"
+    ),
+    strict: bool = typer.Option(
+        False, "--strict", help="Treat WARN as FAIL"
+    ),
+    timeout: float = typer.Option(
+        120.0, "--timeout", help="Overall per-test timeout in seconds"
+    ),
+    trials: int = typer.Option(
+        1, "--trials", help="Repeat each test N times"
+    ),
+    stream: bool = typer.Option(
+        False, "--stream", help="Include streaming tests"
+    ),
+    seed: int | None = typer.Option(
+        None, "--seed", help="Deterministic seed (if provider supports)"
+    ),
+) -> None:
+    """Validate provider/model conformance for tool calling."""
+    from operator_core.provider.factory import create_provider
+    from operator_core.provider.validate import TestStatus, validate_provider
+
+    # Resolve provider base URL from presets if not given
+    effective_base_url = base_url
+    if effective_base_url is None:
+        from operator_core.provider.factory import PROVIDER_PRESETS
+
+        preset = PROVIDER_PRESETS.get(provider)
+        if preset and preset.get("base_url"):
+            effective_base_url = preset["base_url"]
+
+    # Build model spec for factory
+    model_spec = f"{provider}/{model}"
+
+    try:
+        llm_provider, model_name = create_provider(
+            model=model_spec,
+            base_url=effective_base_url,
+            api_key=api_key,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        if not json_output:
+            console.print(f"[red]Failed to create provider: {exc}[/red]")
+        raise typer.Exit(code=3)
+
+    try:
+        report = asyncio.run(
+            validate_provider(
+                provider=llm_provider,
+                model=model_name,
+                provider_name=provider,
+                base_url=effective_base_url or "",
+                trials=trials,
+                timeout=timeout,
+                strict=strict,
+                stream=stream,
+                seed=seed,
+            )
+        )
+    except Exception as exc:
+        if not json_output:
+            console.print(f"[red]Provider unreachable: {exc}[/red]")
+        raise typer.Exit(code=3)
+    finally:
+        asyncio.run(llm_provider.close())
+
+    # Output
+    if json_output:
+        typer.echo(report.to_json())
+    else:
+        console.print(report.format_text())
+
+    # Exit code
+    if report.overall == TestStatus.FAIL:
+        raise typer.Exit(code=1)
+    elif report.overall == TestStatus.WARN:
+        raise typer.Exit(code=2)
+    else:
+        raise typer.Exit(code=0)
+
+
+if __name__ == "__main__":
+    app()

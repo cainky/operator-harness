@@ -1,0 +1,255 @@
+# Security Posture
+
+Operator is designed for **local developer workflows** with strong guardrails, not as a hardened multi-tenant sandbox.
+
+## Threat model
+
+### What Operator defends against
+
+- **Path traversal**: Accidental or model-driven edits outside the workspace via directory traversal, symlinks, junctions, UNC paths, drive letters, or ADS
+- **Dangerous commands**: Shell command execution gated by policy engine with allowlist/denylist classification
+- **Sensitive file access**: Built-in denylist blocks reads/writes to credential files (`.env`, `id_rsa`, `.git/config`, etc.), extensible via `.operatorignore`
+- **Credential leakage**: `--redact-artifacts` scrubs secrets from command output before persisting to disk
+- **Runaway execution**: Infinite loops and unbounded tool usage via budgets and loop detection
+- **Resource exhaustion**: Unbounded output growth via capped streaming capture (ring buffer)
+- **Non-interactive failures**: Prompts cannot block in non-TTY contexts; operations fail safely
+
+### Defense mechanisms
+
+| Threat | Mitigation |
+|--------|-----------|
+| `../` traversal | Rejected at path validation |
+| Symlink/junction escape | Reparse point detection on Windows |
+| UNC paths (`\\server\share`) | Blocked by prefix pattern |
+| Drive letters (`C:\`) | Blocked by colon detection |
+| ADS (`file:stream`) | Blocked by colon detection |
+| Sensitive file access | Built-in denylist + `.operatorignore` |
+| Credential in stdout | `--redact-artifacts` pattern scrubbing |
+| Dangerous commands | Policy classification + prompt/deny |
+| Process hangs | Timeout + graceful/force kill cascade |
+| Kill-resistant processes | KILL_FAILED detection stops run |
+| Malformed tool JSON | Parse error preserved, retry requested |
+| Output flooding | Ring buffer caps at 1MB per stream |
+| Container escape | Docker: `--cap-drop ALL`, `--no-new-privileges`, `--read-only`, `--network none` |
+
+## Sensitive path protection
+
+Operator includes a built-in denylist of sensitive file patterns that are blocked by default, regardless of policy mode:
+
+- `.env`, `.env.*` (environment files)
+- `id_rsa`, `id_ed25519`, `id_ecdsa` (SSH keys)
+- `.git/config`, `.git/credentials` (git secrets)
+- `credentials.json`, `service-account*.json` (cloud credentials)
+- `*.pem`, `*.key` (certificates and private keys)
+- `.aws/credentials`, `.docker/config.json`, `kubeconfig` (service configs)
+
+### `.operatorignore`
+
+Place a `.operatorignore` file in the workspace root to extend the denylist with additional patterns. Uses gitignore syntax:
+
+```
+# Block all config directories
+config/secrets/
+*.secret
+internal/keys/**
+```
+
+The `--allow-sensitive` flag overrides the denylist for cases where the agent legitimately needs access (e.g., modifying `.env.example`).
+
+## Artifact redaction
+
+When `--redact-artifacts` is enabled, Operator scrubs recognized credential patterns from command output (stdout/stderr) before writing artifacts to disk:
+
+| Pattern | Example |
+|---------|---------|
+| AWS access keys | `AKIA...` |
+| AWS secret keys | 40-char base64 after `aws_secret_access_key` |
+| GCP service account keys | `"private_key": "-----BEGIN..."` |
+| GitHub tokens | `ghp_...`, `gho_...`, `github_pat_...` |
+| Generic API keys | `sk-...`, `api_key=...` |
+| JWTs | `eyJ...` (3-segment base64) |
+| PEM private keys | `-----BEGIN RSA PRIVATE KEY-----` |
+| Connection strings | `postgresql://user:pass@host`, `mongodb://...` |
+| Bearer tokens | `Authorization: Bearer ...` |
+
+Redaction is applied in-memory before any disk write. Original unredacted content never reaches the artifact directory.
+
+Partial PEM blocks (truncated output containing `-----BEGIN` without `-----END`) trigger a `PEM_PARTIAL` warning. Binary output (null bytes detected) triggers a `BINARY_LIKE_OUTPUT` warning.
+
+## Supported execution configurations
+
+| Configuration | Intended use | Security guarantees | Status |
+|---|---|---|---|
+| NativeRunner | Local development | Path jail, policy engine only. **No OS-level isolation.** | Supported (dev only) |
+| WSLRunner | Windows local dev | Same as NativeRunner, executed via WSL. | Supported |
+| DockerRunner | CI, sandboxing, untrusted code | Network isolation, read-only root, dropped caps, resource limits. | **Recommended** |
+| `--ci` preset | CI pipelines | DockerRunner + Safe mode + strict budgets. | **Recommended** |
+| MCP Chat Runtime | Claude Code chat only | No filesystem or command access. | Supported |
+| MCP Sandbox Tools | Claude Code execution | Docker isolation + path jail + redaction. | Supported |
+
+**Operator does not guarantee host safety when executing untrusted code outside the Docker runner.**
+
+## What Operator does NOT guarantee
+
+### No kernel-level sandbox on Windows NativeRunner
+
+On Windows NativeRunner, Operator does **not** provide OS-level isolation. It enforces:
+
+- Workspace path jail for file operations
+- Command policy checks for `run_cmd`
+- Budgets and kill switches
+
+A malicious or compromised program executed via `run_cmd` could still attempt harmful actions within the user's OS permissions. For stronger isolation, use:
+
+- **Docker runner** (`--runner docker`) for container-level isolation
+- **Safe mode** for untrusted tasks
+- **`--ci`** preset for combined Docker + safe mode + tight budgets
+- Hard-deny policies for sensitive commands
+
+### TOCTOU limitations
+
+Operator validates paths before operations and checks for reparse points, but cannot fully eliminate time-of-check/time-of-use races without OS-level primitives. This is mitigated via:
+
+- Incremental prefix checks for reparse points during traversal
+- Case-insensitive containment checks (Windows)
+- Atomic writes via `Path.replace()` semantics
+- Conservative denial of all suspicious path patterns
+
+The Docker runner eliminates most TOCTOU concerns because the container's filesystem is the isolation boundary, not path validation.
+
+### Network isolation
+
+NativeRunner and WSLRunner do not block network access. Commands can make outbound connections. Sensitive operations like `curl`, `ssh`, and `git push` are classified as dangerous and require prompting in Normal mode, but are not blocked in YOLO mode.
+
+The Docker runner defaults to `--network none`, which blocks all network access from within the container. This can be overridden with `--docker-network` if network access is needed.
+
+## Payments (`--max-spend-usd`)
+
+`x402_pay` is exposed only when `--max-spend-usd` is set. Today the wallet is a mock ledger: no keys, no network, no real money.
+
+- **Host-side network access.** A real wallet makes HTTP requests from the host process, outside any container network namespace. `--max-spend-usd` with `--runner docker --docker-network none` is therefore refused unless you pass `--allow-host-payments`.
+- **SSRF guard.** Literal private/loopback/link-local IPs and `localhost`/`.local`/`.internal` names are always refused. For wallets that make real requests, the hostname is resolved first and refused if any answer is private or if it does not resolve.
+- **Keys.** The engine never holds keys. A real signer must run as a separate process (ideally under a separate OS user) and enforce its own cap independently.
+- **Quote pinning.** `authorize_and_pay` takes the approved quote; a signer must refuse if the seller's challenge changes (price above quote, different `pay_to`) after the quote.
+- **Verdicts come from the wallet backend, never the model.** `do_not_pay` is a hard deny in every mode, including YOLO.
+- **Logging.** URLs are logged without query strings, fragments or userinfo, in both `tool_call` and `spend` events.
+- **Exact arithmetic.** Money is handled as integer micro-USD.
+
+## Known limitations
+
+Found in review and deliberately left as documented limits rather than hidden:
+
+- **The command classifier is a speed bump, not a boundary.** Allowlisted interpreters (`python script.py`, `node app.js`, `npm run`, `cargo run`) run whatever code the model wrote into the workspace. Classification catches inline-code flags, shells, force pushes and similar, but only a container (`--runner docker`) contains what a command does.
+- **WSLRunner has no jail inside WSL.** Commands can reach `/mnt/c/...` and inherit the WSL environment. Treat it like NativeRunner.
+- **Redaction is per output chunk.** A secret split across two separate command outputs is not reassembled.
+- **Loop detection** catches three identical consecutive steps. A model that alternates between equivalent calls is stopped by the failure and step budgets instead.
+- **Wall-time budget** is checked between steps; a single long command can overrun it by up to its own `timeout_s` (capped at 3600 s).
+- **`ask_model` without a `session_id`** starts a fresh session each call, so per-session budgets do not limit it; the per-provider cap does.
+
+## Docker runner security defaults
+
+When using `--runner docker` or `--ci`, commands execute inside ephemeral containers with these defaults:
+
+| Setting | Value | Purpose |
+|---------|-------|---------|
+| `--network` | `none` | No network access |
+| `--cap-drop` | `ALL` | Drop all Linux capabilities |
+| `--security-opt` | `no-new-privileges` | Prevent privilege escalation |
+| `--read-only` | (root fs) | Root filesystem is read-only |
+| `--memory` | `512m` | Memory limit |
+| `--cpus` | `1` | CPU limit |
+| `--pids-limit` | `256` | Process count limit |
+
+The workspace is bind-mounted read-write at `/workspace`. The container is reused across commands within a run, tainted and recreated on timeout, and destroyed at run end.
+
+## Policies and modes
+
+| Mode | Intended use | Mutations | Commands | Dangerous |
+|------|--------------|-----------|----------|-----------|
+| **Safe** | Untrusted repos | Prompt/deny | Prompt/deny | Prompt/deny |
+| **Normal** | Day-to-day work | Allow | Allow (allowlisted) | Prompt |
+| **YOLO** | Trusted automation | Allow | Allow | Allow |
+
+### Hard-deny list
+
+Some commands are **always blocked** regardless of mode:
+
+- `rm -rf /`, `rm -rf /*`
+- `mkfs`, `dd if=`
+- `:(){ :|:& };:`
+- System modification commands
+
+## Secrets and logging
+
+Operator records run events and tool artifacts for reproducibility and debugging.
+
+### What is logged
+
+- Task descriptions
+- Tool call names and argument summaries
+- Tool results (stdout/stderr captured to artifacts)
+- Timing and token usage
+
+### What is NOT logged
+
+- Environment variable values (by default)
+- Full message content (can be configured)
+- Redacted credential patterns (when `--redact-artifacts` is enabled)
+
+### Recommendations
+
+- Use `--redact-artifacts` for runs that may encounter credentials in command output
+- Avoid running commands that print secrets to stdout/stderr
+- Use `.operatorignore` to block access to credential files
+- Review artifacts before sharing run logs
+- Use Safe mode for repositories containing credentials
+- Use Docker runner for untrusted codebases
+
+## MCP server security
+
+The MCP server (`operator-harness mcp-serve`) exposes chat completion and/or sandbox tools over HTTP. Security considerations:
+
+### Authentication
+
+- Bearer token auth required in production (`--token`)
+- Without a token, the server logs a warning and allows all requests
+- Tokens are compared in constant-time via Python string comparison
+
+### Rate limiting
+
+- Per-client token bucket rate limiter (keyed by bearer token prefix or client IP)
+- Default: 10 req/s with burst of 20
+- Stale client buckets evicted after 10 minutes of inactivity
+
+### Request safety
+
+- Content-Length validation: rejects malformed, negative, or oversized values
+- Request body capped at 1MB
+- JSON parse errors return proper JSON-RPC error codes, not 500s
+
+### Budget enforcement
+
+- **Per-request**: byte cap on total message content (default 100KB)
+- **Per-session**: token cap (default 500K) and turn cap (default 100)
+- **Per-provider**: rolling token cap with planned-spend pre-check (rejects calls that would overshoot the cap)
+- Budget checks happen **before** any session state mutation
+
+### Session management
+
+- Sessions bounded: max 200 (default), 24h TTL
+- LRU eviction with deterministic tie-breaking prevents memory exhaustion
+- Malicious clients creating many session IDs are bounded by max_sessions
+
+### Sandbox isolation
+
+When `--sandbox-workspace` is enabled:
+
+- All file operations are path-jailed to the workspace root
+- Symlinks are rejected before resolution (prevents escape)
+- Dangerous root paths are rejected (platform-aware)
+- Commands execute inside Docker with the same security defaults listed above
+- All sandbox operations are serialized with `asyncio.Lock` (no interleaved writes)
+
+## Reporting security issues
+
+If you discover a security vulnerability, please report it via GitHub Issues or contact the maintainers directly. We take security seriously and will respond promptly.

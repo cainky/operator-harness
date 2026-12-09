@@ -1,0 +1,369 @@
+"""MCP HTTP server with bearer auth and per-client rate limiting.
+
+Implements MCP streamable-http transport (JSON-RPC over HTTP POST).
+Exposes chat tools (if runtime provided) and/or sandbox tools (if sandbox provided).
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from operator_core.version import CORE_API_VERSION, PACKAGE_VERSION
+
+from .tools import TOOL_HANDLERS, TOOL_SCHEMAS
+
+if TYPE_CHECKING:
+    from operator_core.chat.runtime import ChatRuntime
+    from operator_core.mcp.sandbox import SandboxManager
+
+logger = logging.getLogger(__name__)
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+# Stale bucket cleanup: evict after 10 minutes of inactivity
+_BUCKET_TTL_S = 600.0
+
+
+# ---------------------------------------------------------------------------
+# Rate limiter (in-memory token bucket, keyed per client)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _TokenBucket:
+    """Simple token-bucket rate limiter."""
+
+    capacity: float
+    refill_rate: float  # tokens per second
+    tokens: float = 0.0
+    last_refill: float = field(default_factory=time.monotonic)
+
+    def __post_init__(self) -> None:
+        self.tokens = self.capacity
+
+    def allow(self) -> bool:
+        """Check if a request is allowed and consume a token."""
+        now = time.monotonic()
+        elapsed = now - self.last_refill
+        self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
+        self.last_refill = now
+
+        if self.tokens >= 1.0:
+            self.tokens -= 1.0
+            return True
+        return False
+
+
+class _RateLimiterPool:
+    """Per-client rate limiter pool with automatic cleanup."""
+
+    def __init__(self, rps: float, burst: int) -> None:
+        self._rps = rps
+        self._burst = burst
+        self._buckets: dict[str, _TokenBucket] = {}
+        self._last_cleanup = time.monotonic()
+
+    def allow(self, client_key: str) -> bool:
+        """Check rate limit for a specific client."""
+        self._maybe_cleanup()
+
+        if client_key not in self._buckets:
+            self._buckets[client_key] = _TokenBucket(
+                capacity=float(self._burst),
+                refill_rate=self._rps,
+            )
+        return self._buckets[client_key].allow()
+
+    def _maybe_cleanup(self) -> None:
+        """Evict stale buckets periodically."""
+        now = time.monotonic()
+        if now - self._last_cleanup < 60.0:
+            return
+        self._last_cleanup = now
+        stale = [
+            k
+            for k, b in self._buckets.items()
+            if (now - b.last_refill) > _BUCKET_TTL_S
+        ]
+        for k in stale:
+            del self._buckets[k]
+
+
+# ---------------------------------------------------------------------------
+# MCP Server
+# ---------------------------------------------------------------------------
+
+
+class MCPServer:
+    """MCP server with optional ChatRuntime and/or SandboxManager.
+
+    Handles JSON-RPC requests at /mcp:
+    - initialize
+    - tools/list
+    - tools/call
+    - ping
+
+    At least one of runtime or sandbox must be provided.
+    """
+
+    def __init__(
+        self,
+        runtime: ChatRuntime | None = None,
+        sandbox: SandboxManager | None = None,
+        bearer_token: str | None = None,
+        rate_limit_rps: float = 10.0,
+        rate_limit_burst: int = 20,
+        max_request_bytes: int = 1_000_000,  # 1 MB
+    ) -> None:
+        if runtime is None and sandbox is None:
+            raise ValueError("At least one of runtime or sandbox must be provided")
+
+        if bearer_token is not None and not bearer_token.strip():
+            # An empty token would silently disable auth.
+            raise ValueError("bearer_token must be non-empty (or None to disable auth)")
+
+        self.runtime = runtime
+        self.sandbox = sandbox
+        self.bearer_token = bearer_token
+        # Per-client rate limiter, keyed by token[:16] or client IP.
+        # With a single bearer token (homelab), this effectively behaves
+        # as a global limiter for that token.
+        self._rate_limiter = _RateLimiterPool(
+            rps=rate_limit_rps,
+            burst=rate_limit_burst,
+        )
+        self._max_request_bytes = max_request_bytes
+
+        # Build merged tool schemas and handler routing
+        self._tool_schemas: list[dict] = []
+        self._chat_handlers: dict = {}
+        self._sandbox_handlers: dict = {}
+
+        if runtime is not None:
+            self._tool_schemas.extend(TOOL_SCHEMAS)
+            self._chat_handlers = TOOL_HANDLERS
+
+        if sandbox is not None:
+            from operator_core.mcp.sandbox import (
+                SANDBOX_TOOL_HANDLERS,
+                SANDBOX_TOOL_SCHEMAS,
+            )
+
+            self._tool_schemas.extend(SANDBOX_TOOL_SCHEMAS)
+            self._sandbox_handlers = SANDBOX_TOOL_HANDLERS
+
+    def create_app(self) -> Starlette:
+        """Create the Starlette ASGI application."""
+        routes = [
+            Route("/mcp", self._handle_mcp, methods=["POST"]),
+            Route("/health", self._handle_health, methods=["GET"]),
+        ]
+        return Starlette(routes=routes)
+
+    async def _handle_health(self, request: Request) -> JSONResponse:
+        """Simple health check endpoint."""
+        return JSONResponse({"status": "ok"})
+
+    async def _handle_mcp(self, request: Request) -> Response:
+        """Handle MCP JSON-RPC POST requests."""
+        # --- Auth check ---
+        client_key = "_anonymous"
+        if self.bearer_token is not None:
+            auth_header = request.headers.get("authorization", "")
+            if not auth_header.startswith("Bearer "):
+                return JSONResponse(
+                    {"error": "Missing bearer token"},
+                    status_code=401,
+                )
+            token = auth_header[7:]
+            if not hmac.compare_digest(token.encode(), self.bearer_token.encode()):
+                return JSONResponse(
+                    {"error": "Invalid bearer token"},
+                    status_code=401,
+                )
+            client_key = token[:16]  # Truncated token as bucket key
+        else:
+            # No auth — key by client IP
+            client_key = request.client.host if request.client else "_unknown"
+
+        # --- Rate limit (per client) ---
+        if not self._rate_limiter.allow(client_key):
+            return JSONResponse(
+                {"error": "Rate limit exceeded"},
+                status_code=429,
+            )
+
+        # --- Content-Length safety ---
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw is not None:
+            try:
+                content_length = int(content_length_raw)
+            except (ValueError, OverflowError):
+                return JSONResponse(
+                    {"error": "Invalid Content-Length"},
+                    status_code=400,
+                )
+            if content_length < 0:
+                return JSONResponse(
+                    {"error": "Invalid Content-Length"},
+                    status_code=400,
+                )
+            if content_length > self._max_request_bytes:
+                return JSONResponse(
+                    {"error": "Request too large"},
+                    status_code=413,
+                )
+
+        # --- Parse JSON-RPC ---
+        try:
+            # Stream the body so an oversized chunked request is cut off early.
+            chunks: list[bytes] = []
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > self._max_request_bytes:
+                    return JSONResponse(
+                        {"error": "Request too large"}, status_code=413
+                    )
+                chunks.append(chunk)
+            data = json.loads(b"".join(chunks))
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+            return self._jsonrpc_error(
+                None, -32700, f"Parse error: {type(exc).__name__}"
+            )
+
+        # --- Validate JSON-RPC envelope is a dict ---
+        if not isinstance(data, dict):
+            return self._jsonrpc_error(
+                None, -32600, "Invalid request: expected JSON object"
+            )
+
+        # --- Route to handler ---
+        method = data.get("method", "")
+        req_id = data.get("id")
+        params = data.get("params", {})
+        if not isinstance(params, dict):
+            return self._jsonrpc_error(
+                req_id, -32602, "Invalid params: expected an object"
+            )
+
+        # JSON-RPC notifications have no id — don't send a response
+        is_notification = "id" not in data
+
+        logger.info("MCP request: method=%s id=%s", method, req_id)
+
+        if method == "initialize":
+            return self._handle_initialize(req_id, params)
+        elif method == "ping":
+            return self._jsonrpc_result(req_id, {})
+        elif method == "tools/list":
+            return self._handle_tools_list(req_id)
+        elif method == "tools/call":
+            return await self._handle_tools_call(req_id, params)
+        elif is_notification:
+            # All notifications (including notifications/initialized): 204
+            return Response(status_code=204)
+        else:
+            return self._jsonrpc_error(
+                req_id, -32601, f"Method not found: {method}"
+            )
+
+    def _handle_initialize(
+        self, req_id: str | int | None, params: dict
+    ) -> JSONResponse:
+        """Handle MCP initialize request."""
+        return self._jsonrpc_result(
+            req_id,
+            {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                },
+                "serverInfo": {
+                    "name": "operator-mcp",
+                    "version": PACKAGE_VERSION,
+                    "coreApiVersion": CORE_API_VERSION,
+                },
+            },
+        )
+
+    def _handle_tools_list(self, req_id: str | int | None) -> JSONResponse:
+        """Handle tools/list request."""
+        return self._jsonrpc_result(req_id, {"tools": self._tool_schemas})
+
+    async def _handle_tools_call(
+        self, req_id: str | int | None, params: dict
+    ) -> JSONResponse:
+        """Handle tools/call request."""
+        tool_name = params.get("name", "")
+        arguments = params.get("arguments", {})
+        if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+            return self._jsonrpc_error(
+                req_id, -32602,
+                "Invalid params: name must be a string and arguments an object",
+            )
+
+        # Route to sandbox or chat handler
+        if tool_name in self._sandbox_handlers:
+            handler = self._sandbox_handlers[tool_name]
+            context = self.sandbox
+        elif tool_name in self._chat_handlers:
+            handler = self._chat_handlers[tool_name]
+            context = self.runtime
+        else:
+            return self._jsonrpc_error(
+                req_id, -32602, f"Unknown tool: {tool_name}"
+            )
+
+        try:
+            result = await handler(context, arguments)
+        except Exception as exc:
+            logger.exception("Tool call failed: %s", tool_name)
+            result = {
+                "isError": True,
+                # Details stay in the server log; the client gets only the type.
+                "content": [{"type": "text", "text": f"Internal error: {type(exc).__name__}"}],
+            }
+
+        return self._jsonrpc_result(req_id, result)
+
+    @staticmethod
+    def _jsonrpc_result(
+        req_id: str | int | None, result: dict
+    ) -> JSONResponse:
+        """Build a JSON-RPC success response."""
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": result,
+            }
+        )
+
+    @staticmethod
+    def _jsonrpc_error(
+        req_id: str | int | None, code: int, message: str
+    ) -> JSONResponse:
+        """Build a JSON-RPC error response."""
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": code, "message": message},
+            }
+        )
+
+
+__all__ = [
+    "MCPServer",
+]

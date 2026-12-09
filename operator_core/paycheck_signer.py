@@ -1,0 +1,255 @@
+"""Quote backend that asks a local paycheck-mcp server about a seller before paying.
+
+``PaycheckSigner`` talks to `paycheck-mcp <https://github.com/cainky/paycheck-mcp>`_ over
+stdio (newline-delimited JSON-RPC), calls its read-only ``check_x402_endpoint`` tool, and
+turns the answer into a ``Quote``. paycheck sends one unpaid request to the seller and
+refuses private addresses itself.
+
+**Settlement is still a mock.** No key exists anywhere in this process or in paycheck, and
+``authorize_and_pay`` only books the payment against an in-memory ledger. It exists so the
+verdict, price, and policy plumbing can be tested against real x402 sellers before any
+signer holds money. A real signer runs in a separate OS process behind the same protocol.
+
+Everything paycheck returns is treated as untrusted text: types are checked, numbers must
+be finite, strings are length-capped, and anything unexpected becomes ``do_not_pay``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+from collections.abc import Sequence
+from typing import Any
+
+from operator_core.spend import (
+    VERDICT_CAUTION,
+    VERDICT_DO_NOT_PAY,
+    VERDICT_OK,
+    VERDICTS,
+    MockLedgerSigner,
+    PayOutcome,
+    Quote,
+)
+
+_PROTOCOL_VERSION = "2024-11-05"
+_MAX_FINDINGS = 8
+_SAFE_ENV_KEYS = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "NODE_OPTIONS")
+
+
+class PaycheckUnavailable(RuntimeError):
+    """The paycheck server could not be started or did not answer in time."""
+
+
+class _StdioMcpClient:
+    """Minimal MCP-over-stdio client: one request at a time, with timeouts."""
+
+    def __init__(self, command: Sequence[str], timeout_s: float) -> None:
+        self._command = list(command)
+        self._timeout_s = timeout_s
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._lines: queue.Queue[bytes | None] = queue.Queue()
+        self._next_id = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _child_env() -> dict[str, str]:
+        # The child needs a working Node, not the operator's API keys or tokens.
+        return {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS}
+
+    def _start(self) -> None:
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            self._proc = subprocess.Popen(
+                self._command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=self._child_env(),
+                creationflags=flags,
+            )
+        except (OSError, ValueError) as exc:
+            raise PaycheckUnavailable(f"cannot start paycheck server: {type(exc).__name__}") from exc
+        self._lines = queue.Queue()
+        threading.Thread(target=self._pump, args=(self._proc, self._lines), daemon=True).start()
+        self._request_locked("initialize", {
+            "protocolVersion": _PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "operator-harness", "version": "0"},
+        })
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    @staticmethod
+    def _pump(proc: subprocess.Popen[bytes], lines: queue.Queue[bytes | None]) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)  # EOF: the server exited
+
+    def _send(self, message: dict[str, Any]) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        try:
+            self._proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+            self._proc.stdin.flush()
+        except OSError as exc:
+            raise PaycheckUnavailable("paycheck server closed its input") from exc
+
+    def _request_locked(self, method: str, params: dict[str, Any]) -> Any:
+        self._next_id += 1
+        request_id = self._next_id
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        while True:
+            try:
+                line = self._lines.get(timeout=self._timeout_s)
+            except queue.Empty as exc:
+                raise PaycheckUnavailable("paycheck server timed out") from exc
+            if line is None:
+                raise PaycheckUnavailable("paycheck server exited")
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue  # ignore stray non-JSON output
+            if not isinstance(message, dict) or message.get("id") != request_id:
+                continue
+            if "error" in message:
+                raise PaycheckUnavailable("paycheck server returned an error")
+            return message.get("result")
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Call an MCP tool; (re)starts the server if it is not running."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._start()
+            try:
+                return self._request_locked("tools/call", {"name": name, "arguments": arguments})
+            except PaycheckUnavailable:
+                self._stop()  # next call starts a fresh server
+                raise
+
+    def _stop(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        # Kill first: closing stdout while the reader thread is blocked in read() would
+        # wait for that read to finish.
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream:
+                    stream.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop()
+
+
+def _do_not_pay(url: str, *findings: str) -> Quote:
+    return Quote(url=url, verdict=VERDICT_DO_NOT_PAY, quoted_usd=0.0, network="", pay_to="",
+                 findings=tuple(findings))
+
+
+def _clean(value: Any, limit: int = 128) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def parse_check_result(url: str, result: Any) -> Quote:
+    """Turn a ``check_x402_endpoint`` tool result into a Quote (untrusted input)."""
+    try:
+        content = result["content"]
+        doc = json.loads(content[0]["text"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return _do_not_pay(url, "unreadable_paycheck_result")
+    if not isinstance(doc, dict):
+        return _do_not_pay(url, "unreadable_paycheck_result")
+
+    verdict = doc.get("verdict")
+    if verdict not in VERDICTS:
+        return _do_not_pay(url, "unknown_verdict")
+
+    findings = tuple(
+        _clean(f.get("code"), 48)
+        for f in (doc.get("findings") or [])[:_MAX_FINDINGS]
+        if isinstance(f, dict) and _clean(f.get("code"), 48)
+    )
+
+    offers = doc.get("offers")
+    usable = [
+        o for o in (offers if isinstance(offers, list) else [])
+        if isinstance(o, dict) and o.get("usable") is not False and o.get("payTo")
+    ]
+
+    def price(offer: dict[str, Any]) -> float | None:
+        amount = offer.get("amountUsd")
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            return None
+        return float(amount) if math.isfinite(amount) and amount >= 0 else None
+
+    priced = [(price(o), o) for o in usable]
+    priced = [(p, o) for p, o in priced if p is not None]
+    if not priced:
+        if verdict == VERDICT_OK:
+            # paycheck found nothing payable: do not invent a price.
+            return _do_not_pay(url, "no_priced_offer", *findings)
+        return Quote(url=url, verdict=verdict, quoted_usd=0.0, network="", pay_to="",
+                     findings=findings)
+
+    cheapest_price, cheapest = min(priced, key=lambda po: po[0])
+    return Quote(
+        url=url,
+        verdict=verdict,
+        quoted_usd=round(cheapest_price, 6),
+        network=_clean(cheapest.get("network")),
+        pay_to=_clean(cheapest.get("payTo")),
+        findings=findings,
+    )
+
+
+class PaycheckSigner:
+    """SignerBackend: real pre-flight checks via paycheck-mcp, mock settlement."""
+
+    makes_network_requests = True
+
+    def __init__(
+        self,
+        cap_usd: float,
+        server_command: Sequence[str],
+        timeout_s: float = 30.0,
+        resolver: Any = None,
+    ) -> None:
+        # DNS resolver the engine uses for its private-address check (injectable for tests).
+        self.resolver = resolver or socket.getaddrinfo
+        self._client = _StdioMcpClient(server_command, timeout_s)
+        self._ledger = MockLedgerSigner(cap_usd=cap_usd, network="paycheck-mock")
+
+    def quote(self, url: str) -> Quote:
+        try:
+            result = self._client.call_tool(
+                "check_x402_endpoint",
+                {"url": url, "max_price_usd": self._ledger.balance_remaining()},
+            )
+        except PaycheckUnavailable as exc:
+            return _do_not_pay(url, "paycheck_unavailable", str(exc)[:48])
+        return parse_check_result(url, result)
+
+    def authorize_and_pay(self, quote: Quote) -> PayOutcome:
+        # Pinned quote + the ledger's own cap. No key exists, so settlement is mock.
+        if quote.verdict == VERDICT_CAUTION or quote.verdict == VERDICT_OK:
+            return self._ledger.authorize_and_pay(quote)
+        return PayOutcome("failed", error="signer refused: do_not_pay")
+
+    def balance_remaining(self) -> float:
+        return self._ledger.balance_remaining()
+
+    def close(self) -> None:
+        self._client.close()

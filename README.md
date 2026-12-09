@@ -1,0 +1,464 @@
+# operator-harness
+
+Local CLI runtime and MCP sandbox for running untrusted LLM coding tasks under deterministic path, command, budget and spend guardrails. It assumes the model is adversarial and records every decision in a replayable JSONL log.
+
+**What it defends against:** a model reading or writing outside the workspace (symlinks, junctions, UNC paths, drive letters, alternate data streams), touching secrets (`.env`, keys, credentials), running destructive commands, looping or running away on budget, leaking credentials into logs, and paying for things it shouldn't.
+
+**What it does not do:** the native Windows runner is a path jail plus command policy, not a kernel sandbox. It cannot fully eliminate TOCTOU races or kernel-level escapes. For container isolation use `--runner docker` (network off, caps dropped, read-only root). Details and limits are in [SECURITY.md](SECURITY.md).
+
+| Claim | Where it is tested |
+|---|---|
+| Workspace path jail, symlink/junction/UNC/ADS rejection, reparse-point checks | `tests/test_path_jail.py`, `tests/adversarial/test_path_fuzzing.py` |
+| Sensitive path denylist (`.env`, keys, `.operatorignore`) | `tests/test_sensitive.py` |
+| Command classification and hard-deny, mode matrix | `tests/test_policy_classifier.py`, `tests/test_policy_engine.py`, `tests/adversarial/test_policy_bypass.py` |
+| Prompt injection and non-interactive safety | `tests/adversarial/test_prompt_injection.py`, `tests/adversarial/test_non_interactive.py` |
+| Credential redaction in artifacts | `tests/test_redaction.py` |
+| Step / tool-call / wall-time / failure budgets and loop detection | `tests/test_engine.py` |
+| Spend caps, payment policy, URL sanitizing, quote pinning, private-target refusal | `tests/test_spend.py` |
+| Deterministic run log, `CORE_API_VERSION = 1`, `replay --verify --strict` | `tests/test_verify.py`, `tests/test_golden.py`, `tests/test_events.py` |
+| MCP server auth, rate limits, sandbox tools | `tests/test_mcp_server.py`, `tests/test_mcp_sandbox.py` |
+
+## Quick start
+
+### 1) Install
+
+```bash
+pipx install .
+# or with uv:
+uv tool install .
+```
+
+### 2) Verify environment
+
+```bash
+operator-harness doctor
+operator-harness --version
+```
+
+### 3) Run a task
+
+```bash
+operator-harness run "create a hello world Python script"
+```
+
+### 4) Run with a workspace (existing repo)
+
+```bash
+operator-harness run "add a /hello endpoint and run tests" --workspace ./my-repo
+```
+
+### 5) CI / automation
+
+```bash
+operator-harness run "run tests and fix failures" --ci --json
+```
+
+`--ci` forces Docker runner + safe mode + tight budgets.
+
+## Safety model
+
+Operator assumes the LLM is **adversarial by default**. Every model-requested action passes through multiple defense layers before reaching the OS:
+
+1. **Path jail** -- all file operations validated against the workspace root. Symlinks, junctions, UNC paths, drive letters, and ADS are rejected. Incremental reparse-point checks mitigate TOCTOU.
+2. **Policy engine** -- classifies every command as safe/dangerous/hard-deny. Safe mode prompts on everything; Normal mode prompts on dangerous; YOLO allows most (hard-deny always blocks).
+3. **Sensitive path denylist** -- built-in list blocks reads/writes to `.env`, `id_rsa`, `.git/config`, credentials files, etc. Extended via `.operatorignore` (gitignore syntax).
+4. **Artifact redaction** -- `--redact-artifacts` scrubs AWS keys, GCP keys, GitHub tokens, JWTs, PEM blocks, and connection strings from command output before it hits disk.
+5. **Runner isolation** -- Docker runner adds container-level containment: `--network none`, `--cap-drop ALL`, `--read-only`, `--security-opt no-new-privileges`.
+6. **Budgets** -- hard caps on steps, tool calls, wall time, and failure count. Loop detection catches repetitive behavior.
+
+See `SECURITY.md` for the full threat model.
+
+## v1 Core API guarantees
+
+Operator v1 (`CORE_API_VERSION = 1`) defines a stable interface. These will not change without a major version bump:
+
+| Surface | Guarantee |
+|---------|-----------|
+| Event schemas | Field names, types, and semantics in `run.jsonl` |
+| Tool schemas | Tool names, parameter names and types |
+| CLI exit codes | Numeric exit codes and their meanings |
+| Policy modes | `safe`, `normal`, `yolo` semantics |
+| Budget fields | `max_steps`, `max_tool_calls`, `max_wall_time_s` enforcement. `max_spend_usd` is optional and absent unless set |
+| Run log format | JSONL structure, `run_start`/`run_end` envelope |
+
+**Unstable** (may change between minor releases): provider adapter internals, doctor check set, compaction heuristics, human-readable text formatting.
+
+`operator-harness replay --verify --strict` validates logs against the current `CORE_API_VERSION` and will error on unsupported versions.
+
+## Non-goals
+
+Operator intentionally does **not**:
+
+- Generate model-based summaries (compaction is deterministic, not LLM-driven)
+- Provide a chat UI or web interface
+- Manage model downloads or training
+- Auto-retry failed runs with different strategies
+- Implement agent memory across runs
+- Scrape or proxy subscription chat credits
+
+## Core commands
+
+### `operator-harness run`
+
+Run a task.
+
+```bash
+operator-harness run "fix the failing tests" \
+  --workspace ./project \
+  --mode normal \
+  --max-steps 50 \
+  --timeout 600
+```
+
+Task input options:
+
+```bash
+operator-harness run - < task.md
+operator-harness run --file task.md
+```
+
+### `operator-harness replay`
+
+Replay a prior run from the JSONL event log.
+
+```bash
+operator-harness replay <run_id>
+operator-harness replay <run_id> --step 5
+operator-harness replay <run_id> --verify          # integrity check
+operator-harness replay <run_id> --verify --strict  # strict mode (fails on version mismatch)
+```
+
+### `operator-harness report`
+
+Generate a deterministic summary of a completed run (no LLM calls).
+
+```bash
+operator-harness report <run_id>
+operator-harness report <run_id> --json
+```
+
+Shows: status, files touched, commands run, failures, errors, budget usage.
+
+### `operator-harness explain`
+
+Explain what happened in a run step-by-step.
+
+```bash
+operator-harness explain <run_id>
+```
+
+### `operator-harness list`
+
+List recent runs.
+
+```bash
+operator-harness list
+operator-harness list --limit 20
+```
+
+### `operator-harness config`
+
+Show configuration.
+
+```bash
+operator-harness config
+```
+
+### `operator-harness doctor`
+
+Environment and diagnostics.
+
+```bash
+operator-harness doctor
+operator-harness doctor --verbose
+```
+
+### `operator-harness provider-validate`
+
+Validate a provider's tool-calling conformance.
+
+```bash
+operator-harness provider-validate --provider ollama --model qwen2.5-coder:14b
+operator-harness provider-validate --provider openai --model gpt-4 --api-key $KEY --json
+```
+
+### `operator-harness --version`
+
+```bash
+operator-harness --version
+```
+
+## Modes: Safe / Normal / YOLO
+
+Operator uses a policy engine to gate mutations and dangerous commands.
+
+| Mode | File writes | Commands | Dangerous commands |
+|------|-------------|----------|-------------------|
+| **Safe** | Prompt/deny | Prompt/deny | Prompt/deny |
+| **Normal** (default) | Allow | Allow (allowlisted) | Prompt |
+| **YOLO** | Allow | Allow | Allow (except hard-deny) |
+
+Examples:
+
+```bash
+operator-harness run "refactor the module" --mode safe
+operator-harness run "apply the patch and run tests" --yes   # YOLO
+```
+
+### Non-interactive behavior
+
+When stdin/stdout are not TTY:
+
+- **YOLO requires `--yes`**; otherwise `operator-harness run` errors.
+- If a prompt would be required and `--yes` is not set, Operator returns `USER_NOT_AVAILABLE` to the model and may exit with `Needs input`.
+
+## Spend budget (`--max-spend-usd`, mock wallet)
+
+`operator-harness run "..." --max-spend-usd 0.25` exposes an `x402_pay` tool and caps USD spent
+through it. **Today the wallet is a mock ledger: no keys, no network, no real money.**
+The seam is a `SignerBackend` (`quote()`, `authorize_and_pay()`, `balance_remaining()`) so a
+real signer can later run in a separate OS process without engine changes.
+
+- The pre-flight verdict (`ok` / `caution` / `do_not_pay`) comes from the wallet backend, never from the model.
+- Policy: `do_not_pay` is a hard deny in every mode (even YOLO); `caution` always prompts (denied when non-interactive); `ok` is allowed, except Safe mode prompts.
+- Two caps: the engine tracks spend per run, and the wallet enforces its own cap independently.
+- Every attempt, including denied ones, writes a `spend` event (sanitized URL, verdict, policy decision, quoted/settled USD, network, pay_to, tx hash, settlement status). `operator-harness report` summarizes it.
+- `--spend-backend paycheck --paycheck-server /path/to/paycheck-mcp/dist/server.js` gets real pre-flight verdicts and prices from [paycheck-mcp](https://github.com/cainky/paycheck-mcp) (needs Node). The host then sends one unpaid request to each seller URL the model picks (private and non-resolving hosts are refused first, and the child process gets a scrubbed environment). **Settlement is still a mock**: no keys exist anywhere yet.
+- Without `--max-spend-usd` nothing changes: no new tool, no new fields in `run.jsonl`. The budget and `spend` event are additive (minor-release) under the v1 contract.
+
+## Security knobs
+
+| Flag | Effect |
+|------|--------|
+| `--mode safe` | Prompt/deny on all mutations and commands |
+| `--runner docker` | Container isolation for all commands |
+| `--ci` | Docker + safe mode + tight budgets (shorthand) |
+| `--redact-artifacts` | Scrub credentials from command output artifacts |
+| `--allow-sensitive` | Override the sensitive path denylist (use with caution) |
+| `--docker-network none` | No network access from container (default) |
+
+`.operatorignore` in the workspace root extends the sensitive path denylist using gitignore syntax.
+
+## JSON output (`--json`)
+
+For piping into other tools, `--json` prints **JSONL events to stdout only**. Human output goes to stderr.
+
+```bash
+operator-harness run "run the test suite" --json | jq -c .
+```
+
+## Run logs & artifacts
+
+Each run writes a structured event log and artifacts:
+
+```
+runs/<run_id>/
+  run.jsonl          # Event stream
+  config.json        # Frozen run config
+  artifacts/         # Tool outputs
+```
+
+Use `operator-harness replay` for a human-friendly view, `operator-harness report` for a structured summary.
+
+## Configuration
+
+Operator reads configuration from:
+
+1. CLI flags (highest priority)
+2. Environment variables
+3. Defaults
+
+| Setting | CLI flag | Default |
+|---------|----------|---------|
+| Model | `--model` | `ollama/qwen2.5-coder:14b` |
+| Mode | `--mode` | `normal` |
+| Max steps | `--max-steps` | `50` |
+| Timeout | `--timeout` | `600` (seconds) |
+
+## Runners
+
+Operator supports pluggable command execution backends via the Runner abstraction.
+
+### Native (default)
+
+```bash
+operator-harness run "task" --runner native
+```
+
+- Direct subprocess execution on the host OS
+- Path jail enforcement via workspace validation
+- Policy engine classification for dangerous commands
+- No OS-level sandboxing (see `SECURITY.md`)
+
+### WSL (Windows only)
+
+```bash
+operator-harness run "task" --runner wsl --wsl-distro Ubuntu
+```
+
+- Executes commands inside Windows Subsystem for Linux
+- Automatic path translation (Windows <-> WSL)
+- Same path jail and policy enforcement as native
+- Requires WSL2 with Python 3.x installed in the distro
+- Use `operator-harness doctor` to verify WSL readiness
+
+### Docker
+
+```bash
+operator-harness run "task" --runner docker --docker-image python:3.11-slim
+```
+
+- **Defense-in-depth**: commands run inside ephemeral containers
+- Workspace mounted at `/workspace` (only directory accessible)
+- Network isolation by default (`--network none`)
+- Read-only root filesystem, `--cap-drop ALL`, `--security-opt no-new-privileges`
+- Container reused across commands, tainted and recreated on timeout
+- Container destroyed at run end
+- Blast radius contained even if policy misclassifies a command
+
+| Runner | Isolation | Performance | Use case |
+|--------|-----------|-------------|----------|
+| Native | Path jail + policy | Fastest | Trusted personal workspace |
+| WSL | Path jail + policy | Fast | Linux tooling on Windows |
+| Docker | Container boundary | Moderate | Broader adoption, CI, paranoid mode |
+
+## Troubleshooting
+
+### "YOLO requires --yes in non-interactive"
+
+You're running in a non-TTY context (CI, pipes). Use `--yes` explicitly or switch to `--mode normal`/`--mode safe`.
+
+### TIMEOUT vs KILL_FAILED
+
+- `TIMEOUT`: command exceeded timeout and Operator terminated it successfully.
+- `KILL_FAILED`: command exceeded timeout and **survived kill attempts**. Operator stops the run for safety. This is rare but indicates a process that cannot be killed normally.
+
+### Provider errors / tool JSON errors
+
+If the model returns malformed tool arguments:
+
+- Operator will request correction and retry until the protocol violation budget is exceeded.
+- Check logs for `"Malformed JSON"` messages.
+
+### Ollama not responding
+
+Run `operator-harness doctor` to check provider connectivity. Ensure Ollama is running:
+
+```bash
+ollama serve
+```
+
+## MCP Server
+
+Operator includes an MCP (Model Context Protocol) server that exposes chat completions and/or sandbox tools, allowing other AI agents (like Claude Code) to use your local LLMs and get a sandboxed workspace.
+
+### Chat mode (LLM proxy)
+
+```bash
+operator-harness mcp-serve --token YOUR_SECRET --model ollama/qwen2.5-coder:14b
+```
+
+### Sandbox mode (Claude Code workspace)
+
+```bash
+operator-harness mcp-serve --token YOUR_SECRET --sandbox-workspace /opt/operator/sandbox
+```
+
+### Both (chat + sandbox)
+
+```bash
+operator-harness mcp-serve --token YOUR_SECRET \
+  --model ollama/qwen2.5-coder:14b \
+  --sandbox-workspace /opt/operator/sandbox
+```
+
+### Connect from Claude Code
+
+```bash
+claude mcp add --transport http operator-sandbox \
+  http://your-host:8741/mcp \
+  --header "Authorization: Bearer YOUR_SECRET"
+```
+
+Or manually add to `~/.claude.json`:
+
+```json
+{
+  "mcpServers": {
+    "operator-sandbox": {
+      "type": "http",
+      "url": "http://your-host:8741/mcp",
+      "headers": {"Authorization": "Bearer YOUR_SECRET"}
+    }
+  }
+}
+```
+
+See `docs/usage.md` for a full deployment walkthrough.
+
+### Tools exposed
+
+**Chat tools** (when `--model` is set):
+
+| Tool | Description |
+|------|-------------|
+| `ask_model` | Send a prompt to any configured provider, with session continuity |
+| `chat_reset` | Clear a conversation session |
+| `model_status` | Get provider status, usage, and session info |
+
+**Sandbox tools** (when `--sandbox-workspace` is set):
+
+| Tool | Description |
+|------|-------------|
+| `sandbox_exec` | Run a command (argv, no shell) inside an isolated Docker container |
+| `sandbox_read` | Read a file from the workspace (path-jailed, binary detection) |
+| `sandbox_write` | Write a file to the workspace (atomic, UTF-8 only, 500KB cap) |
+| `sandbox_list` | List directory contents with metadata |
+| `sandbox_patch` | Find-replace exactly one occurrence in a file |
+
+### Features
+
+- **Bearer token auth** (required in production)
+- **Per-client rate limiting** (token bucket, keyed by client)
+- **Three-layer budget enforcement**: per-request (byte cap), per-session (token + turn caps), per-provider (rolling token cap with planned-spend pre-check)
+- **Context management**: deterministic message pruning (keeps system + most recent N messages), token budget trimming
+- **Session bounds**: max 200 sessions, 24h TTL, LRU eviction with deterministic tie-breaking
+- **Sandbox serialization**: asyncio.Lock prevents interleaved writes and race conditions
+- **Workspace safety**: symlink rejection, dangerous root rejection (platform-aware)
+
+### Server options
+
+```
+--port              Server port (default: 8741)
+--host              Bind address (default: 0.0.0.0)
+--token             Bearer token for auth
+--model             Default model (enables chat tools)
+--base-url          Override provider base URL
+--api-key           API key for provider
+--rate-limit        Requests per second limit (default: 10)
+--max-context-messages  Max conversation messages to send (default: 12)
+--log-prompts       Log raw prompt content (debug only)
+--sandbox-workspace Enable sandbox tools with this workspace directory
+--sandbox-image     Docker image for sandbox (default: python:3.11-slim)
+--sandbox-network   Docker network for sandbox (default: none)
+--sandbox-memory    Memory limit for sandbox (default: 512m)
+--sandbox-cpus      CPU limit for sandbox (default: 1)
+```
+
+## Upgrade policy
+
+- `CORE_API_VERSION` increments only on breaking changes to stable surfaces.
+- Minor releases may add new event types, tools, or CLI flags without bumping the API version.
+- Log readers should check `core_api_version` in `run_start` events and warn on unrecognized versions.
+- `operator-harness replay --verify --strict` enforces version compatibility.
+
+## Requirements
+
+- Python 3.11+
+- Ollama (for local LLM inference)
+- Docker (optional, for container isolation)
+- For MCP server: `pip install operator[mcp]` (adds starlette, uvicorn)
+
+## License
+
+GPLv3 -- see [LICENSE](LICENSE) for details.

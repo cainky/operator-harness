@@ -1,0 +1,504 @@
+"""Command classification system for security policy enforcement."""
+
+import shutil
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class CommandCategory(str, Enum):
+    """Classification categories for commands."""
+
+    ALLOWLISTED = "allowlisted"  # Safe, no prompt in normal mode
+    UNKNOWN = "unknown"  # Unknown, prompts in normal mode
+    DANGEROUS = "dangerous"  # Always prompts (even YOLO mode prompts)
+    HARD_DENY = "hard_deny"  # Always blocked
+
+
+@dataclass
+class ClassificationResult:
+    """Result of command classification."""
+
+    category: CommandCategory
+    reason_codes: list[str] = field(default_factory=list)
+    resolved_executable: str | None = None
+
+
+# Allowlisted commands - safe to run without prompts in normal mode
+ALLOWLISTED_EXECUTABLES = frozenset({
+    # Python ecosystem
+    "python",
+    "python3",
+    "python.exe",
+    "python3.exe",
+    "uv",
+    "uv.exe",
+    "pytest",
+    "pytest.exe",
+    "ruff",
+    "ruff.exe",
+    "mypy",
+    "mypy.exe",
+    "black",
+    "black.exe",
+    "pip",
+    "pip.exe",
+    "pip3",
+    "pip3.exe",
+    # Node ecosystem
+    "node",
+    "node.exe",
+    "npm",
+    "npm.exe",
+    "npx",
+    "npx.exe",
+    # Rust ecosystem
+    "cargo",
+    "cargo.exe",
+    "rustc",
+    "rustc.exe",
+    # Go ecosystem
+    "go",
+    "go.exe",
+})
+
+# Git subcommands that are safe (read-only or local-only operations)
+SAFE_GIT_SUBCOMMANDS = frozenset({
+    "status",
+    "diff",
+    "log",
+    "add",
+    "commit",
+    "branch",
+    "checkout",
+    "show",
+    "stash",
+    "fetch",
+    "pull",  # pull without --force is generally safe
+    "push",  # push without --force is generally safe
+    "merge",
+    "rebase",  # local rebase without --force is okay
+    "tag",
+    "blame",
+    "reflog",
+    "rev-parse",
+    "config",
+    "init",
+    "clone",
+    "remote",
+})
+
+# Commands that are always blocked (require --allow-unsafe-system)
+HARD_DENY_EXECUTABLES = frozenset({
+    # Windows system commands
+    "format",
+    "format.com",
+    "format.exe",
+    "diskpart",
+    "diskpart.exe",
+    "bcdedit",
+    "bcdedit.exe",
+    # Unix/Linux system commands
+    "fdisk",
+    "mkfs",
+    "dd",
+    "parted",
+    "wipefs",
+    "shutdown",
+    "reboot",
+    "halt",
+    "poweroff",
+    # Privilege escalation
+    "sudo",
+    "su",
+    "doas",
+    "runas",
+    "runas.exe",
+})
+
+# Network tools that are dangerous
+NETWORK_TOOLS = frozenset({
+    "curl",
+    "curl.exe",
+    "wget",
+    "wget.exe",
+    "ssh",
+    "ssh.exe",
+    "scp",
+    "scp.exe",
+    "sftp",
+    "sftp.exe",
+    "nc",
+    "nc.exe",
+    "netcat",
+    "ncat",
+    "socat",
+    "ftp",
+    "tftp",
+    "nmap",
+    "nmap.exe",
+    "telnet",
+    "telnet.exe",
+})
+
+# Shell invocations that are dangerous
+SHELL_EXECUTABLES = frozenset({
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "bash",
+    "bash.exe",
+    "sh",
+    "zsh",
+    "fish",
+    "dash",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "wsl",
+    "wsl.exe",
+})
+
+# Interpreter flags that enable inline code execution (dangerous payload carrier)
+# Even if the interpreter is allowlisted, these flags allow arbitrary code execution
+DANGEROUS_INTERPRETER_FLAGS = {
+    # Python
+    "python": {"-c", "-m"},
+    "python3": {"-c", "-m"},
+    "python.exe": {"-c", "-m"},
+    "python3.exe": {"-c", "-m"},
+    # Node
+    "node": {"-e", "--eval", "-p", "--print"},
+    "node.exe": {"-e", "--eval", "-p", "--print"},
+    # Ruby
+    "ruby": {"-e"},
+    "ruby.exe": {"-e"},
+    # Perl
+    "perl": {"-e"},
+    "perl.exe": {"-e"},
+}
+
+
+_EXE_SUFFIXES = (".exe", ".com", ".bat", ".cmd")
+
+
+def _base_exe(token: str) -> str:
+    """Lowercased basename of a command token with any Windows executable suffix removed."""
+    name = token.replace("\\", "/").split("/")[-1].lower()
+    for suffix in _EXE_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _get_executable_name(argv: list[str]) -> str:
+    """Extract the executable name from argv[0] (keeps any .exe suffix)."""
+    if not argv:
+        return ""
+    # Handle paths like /usr/bin/python or C:\Python\python.exe
+    return argv[0].replace("\\", "/").split("/")[-1].lower()
+
+
+def _short_letters(arg: str) -> str:
+    """Letters of a single-dash option cluster (-fr -> 'fr'); '' for anything else."""
+    if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+        return arg[1:]
+    return ""
+
+
+# Interpreter option letters that run code from the command line, and letters whose
+# remainder is a value (so later letters are not options).
+_INTERPRETER_RULES: dict[str, tuple[str, str, frozenset[str]]] = {
+    "python": ("cm", "WXQ", frozenset()),
+    "node": ("epri", "", frozenset({
+        "--eval", "--print", "--require", "--import", "--loader",
+        "--experimental-loader", "--input-type",
+    })),
+    "ruby": ("e", "", frozenset()),
+    "perl": ("eE", "", frozenset()),
+}
+
+
+def _interpreter_key(exe: str) -> str | None:
+    if exe == "python" or (exe.startswith("python") and exe[6:].replace(".", "").isdigit()):
+        return "python"
+    if exe in ("node", "nodejs"):
+        return "node"
+    if exe in ("ruby", "perl"):
+        return exe
+    return None
+
+
+# Global git options that take a separate value argument.
+_GIT_VALUE_OPTS = frozenset({
+    "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+    "--super-prefix", "--config-env",
+})
+
+
+def _split_git(argv: list[str]) -> tuple[list[str], str, list[str]]:
+    """Split a git argv into (global options, subcommand, subcommand args)."""
+    global_opts: list[str] = []
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg in _GIT_VALUE_OPTS:
+            global_opts.append(arg)
+            i += 2
+            continue
+        if arg.startswith("-"):
+            global_opts.append(arg)
+            i += 1
+            continue
+        return global_opts, arg.lower(), argv[i + 1:]
+    return global_opts, "", []
+
+
+_GIT_READ_ONLY_CONFIG = frozenset({
+    "--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin", "--show-scope",
+})
+
+
+def _check_git(argv: list[str]) -> list[str]:
+    """Dangerous git usage: history rewrites, force/delete pushes, code execution via config."""
+    reasons: list[str] = []
+    global_opts, sub, args = _split_git(argv)
+    args_lower = [a.lower() for a in args]
+    letters = "".join(_short_letters(a) for a in args)
+
+    if any(g in ("-c", "--config-env") or g.startswith("--exec-path") for g in global_opts):
+        reasons.append("git_config_override")
+    if any(a.startswith("ext::") for a in args_lower):
+        reasons.append("git_ext_transport")
+
+    if sub == "push":
+        if (
+            "f" in letters
+            or "d" in letters
+            or any(a.startswith(("--force", "--delete", "--mirror", "--prune")) for a in args_lower)
+            or any(a.startswith(("+", ":")) for a in args)
+        ):
+            reasons.append("git_push_force")
+    elif sub == "reset":
+        if "--hard" in args_lower:
+            reasons.append("git_reset_hard")
+    elif sub == "clean":
+        if "f" in letters or any(a.startswith("--force") for a in args_lower):
+            reasons.append("git_clean_force")
+    elif sub == "rebase":
+        if "x" in letters or any(a.startswith("--exec") for a in args_lower):
+            reasons.append("git_exec_option")
+    elif sub == "config":
+        first = args_lower[0] if args_lower else ""
+        if first not in _GIT_READ_ONLY_CONFIG:
+            reasons.append("git_config_write")
+    elif sub in ("fetch", "pull", "clone", "ls-remote"):
+        if any(a.startswith(("--upload-pack", "--receive-pack", "--exec")) for a in args_lower):
+            reasons.append("git_exec_option")
+    elif sub == "branch":
+        if "D" in letters or any(a.startswith(("--delete", "--force")) for a in args_lower):
+            reasons.append("git_branch_delete")
+    elif sub == "checkout":
+        if "f" in letters or any(a.startswith("--force") for a in args_lower):
+            reasons.append("git_checkout_force")
+    return reasons
+
+
+def _check_dangerous_patterns(argv: list[str]) -> list[str]:
+    """Check for dangerous command patterns. Returns list of reason codes."""
+    reasons: list[str] = []
+    if len(argv) < 1:
+        return reasons
+
+    exe = _base_exe(argv[0])
+    args = argv[1:]
+    args_lower = [arg.lower() for arg in args]
+    letters = "".join(_short_letters(a) for a in args)
+    full_cmd = " ".join(argv).lower()
+
+    # rm -rf, rm -fr, rm -r -f, rm --recursive ...
+    if exe == "rm":
+        recursive = "r" in letters.lower() or "--recursive" in args_lower
+        force = "f" in letters or "--force" in args_lower
+        if "--recursive" in args_lower or (recursive and force):
+            reasons.append("rm_recursive_force")
+
+    # Windows del /s /q (also glued: del /s/q), rmdir /s
+    win_switches = {seg for a in args_lower if a.startswith("/") for seg in a.split("/")[1:]}
+    if exe == "del" and win_switches & {"s", "q"}:
+        reasons.append("del_recursive")
+    if exe in ("rmdir", "rd") and "s" in win_switches:
+        reasons.append("rmdir_recursive")
+
+    if exe == "remove-item" or "remove-item" in full_cmd:
+        if "-recurse" in full_cmd and "-force" in full_cmd:
+            reasons.append("remove_item_recursive_force")
+
+    if exe == "git":
+        reasons.extend(_check_git(argv))
+
+    # Any shell invocation is a payload carrier (bash -lc, cmd /k, pwsh -ec, ...).
+    if exe in SHELL_EXECUTABLES:
+        reasons.append("shell_command_execution")
+
+    if exe in NETWORK_TOOLS:
+        reasons.append("network_tool")
+
+    # Inline-code flags: allowlisted interpreters can still run arbitrary code with them.
+    key = _interpreter_key(exe)
+    if key is not None:
+        flag_letters, value_letters, long_flags = _INTERPRETER_RULES[key]
+        hit = False
+        for arg in args:
+            low = arg.lower()
+            if any(low == f or low.startswith(f + "=") for f in long_flags):
+                hit = True
+            cluster = _short_letters(arg)
+            for ch in cluster:
+                if ch in flag_letters:
+                    hit = True
+                    break
+                if ch in value_letters:
+                    break
+            if hit:
+                break
+        if hit:
+            reasons.append(f"interpreter_inline_code:{exe}")
+
+    return reasons
+
+
+# Tokens that run another command, so a following `su` is a real privilege escalation
+# (as opposed to an ordinary argument that happens to be spelled "su").
+_COMMAND_WRAPPERS = frozenset({
+    "env", "nice", "nohup", "time", "xargs", "command", "exec", "timeout", "stdbuf",
+    "setsid", "busybox", "start", "call", "cmd", "powershell", "pwsh", "bash", "sh",
+    "zsh", "dash", "ksh", "wsl", "-exec", "-execdir",
+})
+
+
+def _check_hard_deny(argv: list[str]) -> list[str]:
+    """Check for hard-deny patterns. Returns list of reason codes."""
+    reasons: list[str] = []
+    if len(argv) < 1:
+        return reasons
+
+    exe = _base_exe(argv[0])
+
+    if exe in HARD_DENY_EXECUTABLES or exe.startswith("mkfs"):
+        reasons.append(f"hard_deny_executable:{exe}")
+
+    # Privilege escalation: sudo/doas/runas anywhere; `su` only where a command can start.
+    previous_runs_command = True  # argv[0] is always a command position
+    for arg in argv:
+        name = _base_exe(arg)
+        if name in ("sudo", "doas", "runas") or (name == "su" and previous_runs_command):
+            reasons.append(f"privilege_escalation:{name}")
+        previous_runs_command = name in _COMMAND_WRAPPERS
+
+    return reasons
+
+
+def _check_allowlisted(argv: list[str]) -> list[str]:
+    """Check if command is allowlisted. Returns list of reason codes."""
+    reasons = []
+    if len(argv) < 1:
+        return reasons
+
+    exe = _get_executable_name(argv)
+
+    # Direct allowlist match
+    if exe in ALLOWLISTED_EXECUTABLES:
+        reasons.append(f"allowlisted_executable:{exe}")
+        return reasons
+
+    # Git with safe subcommand
+    if exe in ("git", "git.exe") and len(argv) > 1:
+        _, subcommand, _ = _split_git(argv)
+        if subcommand in SAFE_GIT_SUBCOMMANDS:
+            reasons.append(f"git_safe_subcommand:{subcommand}")
+            return reasons
+
+    # Cargo with safe subcommands
+    if exe in ("cargo", "cargo.exe") and len(argv) > 1:
+        subcommand = argv[1].lower()
+        safe_cargo = {"check", "test", "build", "clippy", "fmt", "doc", "run"}
+        if subcommand in safe_cargo:
+            reasons.append(f"cargo_safe_subcommand:{subcommand}")
+            return reasons
+
+    # npm with safe subcommands
+    if exe in ("npm", "npm.exe") and len(argv) > 1:
+        subcommand = argv[1].lower()
+        safe_npm = {"test", "run", "install", "ci", "build", "start", "lint"}
+        if subcommand in safe_npm:
+            reasons.append(f"npm_safe_subcommand:{subcommand}")
+            return reasons
+
+    return reasons
+
+
+def _resolve_executable(argv: list[str]) -> str | None:
+    """Try to resolve the executable to its full path."""
+    if not argv:
+        return None
+    try:
+        return shutil.which(argv[0])
+    except Exception:
+        return None
+
+
+def classify_command(argv: list[str]) -> ClassificationResult:
+    """
+    Classify a command based on its argv.
+
+    Args:
+        argv: Command as list of arguments (like sys.argv)
+
+    Returns:
+        ClassificationResult with category, reason codes, and resolved path
+    """
+    if not argv:
+        return ClassificationResult(
+            category=CommandCategory.UNKNOWN,
+            reason_codes=["empty_command"],
+        )
+
+    resolved = _resolve_executable(argv)
+
+    # Check hard-deny first (highest priority)
+    hard_deny_reasons = _check_hard_deny(argv)
+    if hard_deny_reasons:
+        return ClassificationResult(
+            category=CommandCategory.HARD_DENY,
+            reason_codes=hard_deny_reasons,
+            resolved_executable=resolved,
+        )
+
+    # Check dangerous patterns next
+    dangerous_reasons = _check_dangerous_patterns(argv)
+    if dangerous_reasons:
+        return ClassificationResult(
+            category=CommandCategory.DANGEROUS,
+            reason_codes=dangerous_reasons,
+            resolved_executable=resolved,
+        )
+
+    # Check allowlist
+    allowlist_reasons = _check_allowlisted(argv)
+    if allowlist_reasons:
+        return ClassificationResult(
+            category=CommandCategory.ALLOWLISTED,
+            reason_codes=allowlist_reasons,
+            resolved_executable=resolved,
+        )
+
+    # Unknown command
+    return ClassificationResult(
+        category=CommandCategory.UNKNOWN,
+        reason_codes=["not_in_allowlist"],
+        resolved_executable=resolved,
+    )

@@ -1,0 +1,68 @@
+"""Run log and artifact management."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from operator_core.events import BaseEvent
+
+
+class RunLog:
+    """Manages run directory, event log, and artifacts."""
+
+    def __init__(
+        self,
+        runs_dir: Path,
+        run_id: str,
+        config: dict[str, Any] | None = None,
+    ) -> None:
+        self.runs_dir = Path(runs_dir)
+        self.run_id = run_id
+        self.run_dir = self.runs_dir / run_id
+        self.artifacts_dir = self.run_dir / "artifacts"
+
+        # Create directories
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.artifacts_dir.mkdir(exist_ok=True)
+
+        # Create empty log file
+        self._log_path = self.run_dir / "run.jsonl"
+        self._log_path.touch()
+
+        # Write config if provided
+        if config is not None:
+            self._write_config(config)
+
+    def _write_config(self, config: dict[str, Any]) -> None:
+        """Write frozen config to run directory."""
+        config_path = self.run_dir / "config.json"
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+
+    def write(self, event: BaseEvent) -> None:
+        """Append event to log file."""
+        line = event.to_jsonl()
+        with open(self._log_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+            f.flush()
+
+    def write_artifact(self, name: str, content: bytes) -> Path:
+        """Write artifact file and return path."""
+        path = self.artifacts_dir / name
+        path.write_bytes(content)
+        return path
+
+    def artifact_path(self, name: str) -> Path:
+        """Get path for artifact (may not exist yet)."""
+        return self.artifacts_dir / name
+
+    def read_events(self) -> list[dict[str, Any]]:
+        """Read all events from log file."""
+        events = []
+        with open(self._log_path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    events.append(json.loads(line))
+        return events

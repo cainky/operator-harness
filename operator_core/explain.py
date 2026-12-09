@@ -1,0 +1,456 @@
+"""Run explanation: deterministic diagnosis from event logs.
+
+Parses a run.jsonl and produces a structured ExplainReport with:
+- What stopped the run (stop reason + exit code)
+- Where it failed (last tool call, last error)
+- Why (specific budget, error_code)
+- What to do next (deterministic recommendation mapping)
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# Exit code to int mapping (matches ExitCode enum)
+_EXIT_CODE_MAP = {
+    "success": 0,
+    "error": 1,
+    "needs_input": 2,
+    "loop": 3,
+    "budget": 4,
+    "user_abort": 5,
+    "protocol_violation": 6,
+    "abort": 7,
+}
+
+
+@dataclass
+class LastTool:
+    """Last tool call info for explain."""
+
+    step: int | None
+    tool: str
+    tool_call_id: str
+    success: bool
+    error_code: str | None = None
+    exit_code: int | None = None
+    duration_ms: float = 0
+    result_summary: str = ""
+
+
+@dataclass
+class LastError:
+    """Last error event info."""
+
+    step: int | None
+    error_type: str
+    error_message: str
+    recoverable: bool
+
+
+@dataclass
+class LastPolicy:
+    """Last policy decision info."""
+
+    step: int | None
+    tool: str
+    decision: str
+    reason_codes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ExplainReport:
+    """Deterministic diagnosis of a run."""
+
+    run_id: str
+    status: str  # stop_reason value
+    exit_code: int
+    reason: str  # Human-readable reason
+    budget_reason: str | None = None
+
+    # Last actionable context
+    last_tool: LastTool | None = None
+    last_error: LastError | None = None
+    last_policy: LastPolicy | None = None
+    last_successful_tool: LastTool | None = None
+
+    # Stats
+    total_steps: int = 0
+    total_tool_calls: int = 0
+    total_tokens: int = 0
+    wall_time_s: float = 0.0
+    protocol_violations: int = 0
+
+    # Recommendations
+    recommendations: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict."""
+        d: dict[str, Any] = {
+            "run_id": self.run_id,
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "reason": self.reason,
+        }
+        if self.budget_reason:
+            d["budget_reason"] = self.budget_reason
+        if self.last_tool:
+            d["last_tool"] = {
+                "step": self.last_tool.step,
+                "tool": self.last_tool.tool,
+                "tool_call_id": self.last_tool.tool_call_id,
+                "success": self.last_tool.success,
+                "error_code": self.last_tool.error_code,
+                "exit_code": self.last_tool.exit_code,
+                "duration_ms": self.last_tool.duration_ms,
+            }
+        if self.last_error:
+            d["last_error"] = {
+                "step": self.last_error.step,
+                "error_type": self.last_error.error_type,
+                "error_message": self.last_error.error_message,
+                "recoverable": self.last_error.recoverable,
+            }
+        if self.last_policy:
+            d["last_policy"] = {
+                "step": self.last_policy.step,
+                "tool": self.last_policy.tool,
+                "decision": self.last_policy.decision,
+            }
+        d["total_steps"] = self.total_steps
+        d["total_tool_calls"] = self.total_tool_calls
+        d["wall_time_s"] = self.wall_time_s
+        d["recommendations"] = self.recommendations
+        return d
+
+    def format_text(self) -> str:
+        """Format as human-readable text."""
+        lines = [
+            f"Run {self.run_id}",
+            f"Status: {self.status.upper()} (exit {self.exit_code})",
+            f"Reason: {self.reason}",
+            "",
+        ]
+
+        if self.last_tool:
+            lines.append("Last tool call:")
+            lines.append(
+                f"  step {self.last_tool.step}  {self.last_tool.tool}  "
+                f"tc_{self.last_tool.tool_call_id[:8]}"
+            )
+            if self.last_tool.error_code:
+                lines.append(f"  error_code={self.last_tool.error_code}")
+            if self.last_tool.exit_code is not None:
+                lines.append(f"  exit_code={self.last_tool.exit_code}")
+            lines.append(
+                f"  duration={self.last_tool.duration_ms:.0f}ms"
+            )
+            lines.append("")
+
+        lines.append("Context:")
+        if self.last_successful_tool:
+            lines.append(
+                f"  last successful tool: {self.last_successful_tool.tool} "
+                f"({self.last_successful_tool.result_summary[:60]})"
+            )
+        if self.last_policy:
+            lines.append(
+                f"  last policy decision: {self.last_policy.decision} "
+                f"({self.last_policy.tool})"
+            )
+        lines.append(f"  protocol violations: {self.protocol_violations}")
+        lines.append(
+            f"  steps: {self.total_steps}  tool_calls: {self.total_tool_calls}  "
+            f"wall_time: {self.wall_time_s:.1f}s"
+        )
+        lines.append("")
+
+        if self.recommendations:
+            lines.append("Next actions:")
+            for rec in self.recommendations:
+                lines.append(f"  - {rec}")
+
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic recommendation mapping
+# ---------------------------------------------------------------------------
+
+
+def _budget_recommendations(budget_reason: str | None, report: ExplainReport) -> list[str]:
+    """Generate recommendations for budget exceeded runs."""
+    recs = []
+    if budget_reason == "max_wall_time_s":
+        recs.append(
+            f"Increase timeout (--timeout) or reduce task scope "
+            f"(elapsed {report.wall_time_s:.1f}s)"
+        )
+    elif budget_reason == "max_steps":
+        recs.append(
+            f"Increase max steps (--max-steps) or simplify the task "
+            f"(used {report.total_steps} steps)"
+        )
+    elif budget_reason == "max_tool_calls":
+        recs.append(
+            f"Increase tool call budget (--max-tool-calls) "
+            f"(used {report.total_tool_calls} calls)"
+        )
+    elif budget_reason == "max_consecutive_failures":
+        recs.append("Inspect last tool error — the same operation failed repeatedly")
+        if report.last_tool and report.last_tool.error_code:
+            recs.append(f"Last error: {report.last_tool.error_code}")
+        recs.append("Try --mode safe to get prompted before risky operations")
+    elif budget_reason == "max_total_failures":
+        recs.append("Too many total failures — review run log for patterns")
+        recs.append("Try --mode safe or use --runner docker for isolation")
+    else:
+        # Unknown budget — generic advice
+        recs.append("A budget limit was exceeded — check run config")
+
+    recs.append(f"Re-run from this workspace: operator-harness run --continue {report.run_id}")
+    return recs
+
+
+def _recommendations(report: ExplainReport) -> list[str]:
+    """Build deterministic recommendation list from report state."""
+    status = report.status
+
+    if status == "success":
+        return []
+
+    if status == "budget":
+        return _budget_recommendations(report.budget_reason, report)
+
+    if status == "protocol_violation":
+        recs = [
+            "The model produced malformed tool calls repeatedly",
+            "Try a different/larger model (--model)",
+            "Lower temperature if configurable",
+        ]
+        if report.last_error:
+            recs.insert(1, f"Last error: {report.last_error.error_message[:100]}")
+        return recs
+
+    if status == "needs_input":
+        recs = ["The agent needs user input to continue"]
+        recs.append("Re-run interactively (remove --json) to answer prompts")
+        recs.append("Or use --yes for auto-approve (YOLO mode)")
+        return recs
+
+    if status == "loop":
+        recs = [
+            "The agent repeated the same tool calls in a loop",
+            "The task may need more specific instructions",
+            "Try breaking the task into smaller steps",
+        ]
+        return recs
+
+    if status == "user_abort":
+        return ["Run was cancelled by user"]
+
+    if status == "abort":
+        recs = ["The model chose to abort the run"]
+        if report.last_tool and report.last_tool.result_summary:
+            recs.append(f"Abort reason: {report.last_tool.result_summary[:100]}")
+        return recs
+
+    if status == "error":
+        recs = []
+        if report.last_error:
+            recs.append(f"Error: {report.last_error.error_message[:120]}")
+        if report.last_tool and report.last_tool.error_code == "TIMEOUT":
+            recs.append("A command timed out — increase command timeout or use --runner docker")
+        elif report.last_tool and report.last_tool.error_code == "KILL_FAILED":
+            recs.append("A process could not be killed — use --runner docker for isolation")
+        elif report.last_tool and report.last_tool.error_code:
+            recs.append(f"Last tool error: {report.last_tool.error_code}")
+        recs.append(f"Re-run from this workspace: operator-harness run --continue {report.run_id}")
+        return recs
+
+    return [f"Unknown stop reason: {status}"]
+
+
+# ---------------------------------------------------------------------------
+# Core explain function
+# ---------------------------------------------------------------------------
+
+
+def explain_run(run_dir: Path) -> ExplainReport:
+    """Parse a run log and produce an ExplainReport.
+
+    Args:
+        run_dir: Path to run directory (contains run.jsonl).
+
+    Returns:
+        ExplainReport with diagnosis and recommendations.
+
+    Raises:
+        FileNotFoundError: If run.jsonl doesn't exist.
+        ValueError: If run log is empty or has no run_end event.
+    """
+    log_path = run_dir / "run.jsonl"
+    if not log_path.exists():
+        raise FileNotFoundError(f"Run log not found: {log_path}")
+
+    events = []
+    with open(log_path, encoding="utf-8") as f:
+        for line in f:
+            stripped = line.strip()
+            if stripped:
+                events.append(json.loads(stripped))
+
+    if not events:
+        raise ValueError(f"Run log is empty: {log_path}")
+
+    # Extract key events
+    run_start = None
+    run_end = None
+    last_tool_result = None
+    last_successful_tool = None
+    last_error = None
+    last_policy = None
+    protocol_violation_count = 0
+
+    for ev in events:
+        etype = ev.get("event")
+
+        if etype == "run_start":
+            run_start = ev
+        elif etype == "run_end":
+            run_end = ev
+        elif etype == "tool_result":
+            last_tool_result = ev
+            if ev.get("success"):
+                last_successful_tool = ev
+        elif etype == "error":
+            last_error = ev
+            if "protocol" in ev.get("error_type", "").lower():
+                protocol_violation_count += 1
+        elif etype == "policy_decision":
+            last_policy = ev
+
+    # Determine run_id
+    run_id = ""
+    if run_start:
+        run_id = run_start.get("run_id", "")
+    elif run_end:
+        run_id = run_end.get("run_id", "")
+    else:
+        run_id = run_dir.name
+
+    # If no run_end, the run crashed or is still running
+    if run_end is None:
+        report = ExplainReport(
+            run_id=run_id,
+            status="error",
+            exit_code=1,
+            reason="Run log has no run_end event — run may have crashed or is still running",
+        )
+        report.recommendations = [
+            "Check if the process is still running",
+            "If crashed, inspect last events in run.jsonl for cause",
+        ]
+        if last_error:
+            report.last_error = LastError(
+                step=last_error.get("step_id"),
+                error_type=last_error.get("error_type", ""),
+                error_message=last_error.get("error_message", ""),
+                recoverable=last_error.get("recoverable", False),
+            )
+        return report
+
+    # Build report from run_end
+    stop_reason = run_end.get("stop_reason", "error")
+    exit_code = _EXIT_CODE_MAP.get(stop_reason, 1)
+    budget_reason = run_end.get("budget_reason")
+
+    # Build reason string
+    if stop_reason == "budget" and budget_reason:
+        elapsed_val = ""
+        if budget_reason == "max_wall_time_s":
+            elapsed_val = f" (elapsed {run_end.get('wall_time_s', 0):.1f}s)"
+        elif budget_reason == "max_steps":
+            elapsed_val = f" (used {run_end.get('total_steps', 0)} steps)"
+        elif budget_reason == "max_tool_calls":
+            elapsed_val = f" (used {run_end.get('total_tool_calls', 0)} calls)"
+        reason = f"{budget_reason} exceeded{elapsed_val}"
+    elif stop_reason == "budget":
+        reason = "Budget exceeded (specific budget not recorded)"
+    elif stop_reason == "protocol_violation":
+        reason = f"Too many protocol violations ({protocol_violation_count} detected)"
+    elif stop_reason == "success":
+        reason = "Run completed successfully"
+    elif stop_reason == "needs_input":
+        reason = "Agent needs user input to continue"
+    elif stop_reason == "loop":
+        reason = "Loop detected — agent repeated same tool calls"
+    elif stop_reason == "user_abort":
+        reason = "Run cancelled by user"
+    elif stop_reason == "abort":
+        reason = "Model chose to abort"
+        if run_end.get("final_message"):
+            reason += f": {run_end['final_message'][:100]}"
+    else:
+        reason = f"Run ended with error: {stop_reason}"
+        if run_end.get("final_message"):
+            reason += f" — {run_end['final_message'][:100]}"
+
+    report = ExplainReport(
+        run_id=run_id,
+        status=stop_reason,
+        exit_code=exit_code,
+        reason=reason,
+        budget_reason=budget_reason,
+        total_steps=run_end.get("total_steps", 0),
+        total_tool_calls=run_end.get("total_tool_calls", 0),
+        total_tokens=run_end.get("total_tokens", 0),
+        wall_time_s=run_end.get("wall_time_s", 0.0),
+        protocol_violations=protocol_violation_count,
+    )
+
+    # Populate last tool
+    if last_tool_result:
+        report.last_tool = LastTool(
+            step=last_tool_result.get("step_id"),
+            tool=last_tool_result.get("tool", ""),
+            tool_call_id=last_tool_result.get("tool_call_id", ""),
+            success=last_tool_result.get("success", False),
+            error_code=last_tool_result.get("error_code"),
+            exit_code=last_tool_result.get("exit_code"),
+            duration_ms=last_tool_result.get("duration_ms", 0),
+            result_summary=last_tool_result.get("result_summary", ""),
+        )
+
+    if last_successful_tool and last_successful_tool is not last_tool_result:
+        report.last_successful_tool = LastTool(
+            step=last_successful_tool.get("step_id"),
+            tool=last_successful_tool.get("tool", ""),
+            tool_call_id=last_successful_tool.get("tool_call_id", ""),
+            success=True,
+            result_summary=last_successful_tool.get("result_summary", ""),
+        )
+
+    if last_error:
+        report.last_error = LastError(
+            step=last_error.get("step_id"),
+            error_type=last_error.get("error_type", ""),
+            error_message=last_error.get("error_message", ""),
+            recoverable=last_error.get("recoverable", False),
+        )
+
+    if last_policy:
+        report.last_policy = LastPolicy(
+            step=last_policy.get("step_id"),
+            tool=last_policy.get("tool", ""),
+            decision=last_policy.get("decision", ""),
+            reason_codes=last_policy.get("reason_codes", []),
+        )
+
+    # Generate recommendations
+    report.recommendations = _recommendations(report)
+
+    return report

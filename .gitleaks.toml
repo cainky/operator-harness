@@ -1,0 +1,3 @@
+[allowlist]
+description = "Fake credentials used as redaction-test fixtures and doc placeholders"
+paths = ['''tests/test_redaction\.py''', '''docs/usage\.md''']
