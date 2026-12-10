@@ -39,6 +39,7 @@ from operator_core.spend import (
 
 _PROTOCOL_VERSION = "2024-11-05"
 _MAX_FINDINGS = 8
+_MAX_FIELD = 128
 _SAFE_ENV_KEYS = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "NODE_OPTIONS")
 
 
@@ -164,7 +165,21 @@ def _clean(value: Any, limit: int = 128) -> str:
 
 
 def parse_check_result(url: str, result: Any) -> Quote:
-    """Turn a ``check_x402_endpoint`` tool result into a Quote (untrusted input)."""
+    """Turn a ``check_x402_endpoint`` tool result into a Quote (untrusted input).
+
+    Never raises: anything unexpected becomes ``do_not_pay``.
+    """
+    try:
+        return _parse_check_result(url, result)
+    except Exception:  # noqa: BLE001 - hostile input must not crash the tool
+        return _do_not_pay(url, "unreadable_paycheck_result")
+
+
+def _valid_str(value: Any, limit: int) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit
+
+
+def _parse_check_result(url: str, result: Any) -> Quote:
     try:
         content = result["content"]
         doc = json.loads(content[0]["text"])
@@ -177,23 +192,31 @@ def parse_check_result(url: str, result: Any) -> Quote:
     if verdict not in VERDICTS:
         return _do_not_pay(url, "unknown_verdict")
 
+    raw_findings = doc.get("findings")
     findings = tuple(
         _clean(f.get("code"), 48)
-        for f in (doc.get("findings") or [])[:_MAX_FINDINGS]
+        for f in (raw_findings if isinstance(raw_findings, list) else [])[:_MAX_FINDINGS]
         if isinstance(f, dict) and _clean(f.get("code"), 48)
     )
 
+    # An offer is payable only if its recipient and network are plain strings we can
+    # pin exactly: no blanking, no truncation.
     offers = doc.get("offers")
     usable = [
         o for o in (offers if isinstance(offers, list) else [])
-        if isinstance(o, dict) and o.get("usable") is not False and o.get("payTo")
+        if isinstance(o, dict) and o.get("usable") is not False
+        and _valid_str(o.get("payTo"), _MAX_FIELD) and _valid_str(o.get("network"), _MAX_FIELD)
     ]
 
     def price(offer: dict[str, Any]) -> float | None:
         amount = offer.get("amountUsd")
         if isinstance(amount, bool) or not isinstance(amount, (int, float)):
             return None
-        return float(amount) if math.isfinite(amount) and amount >= 0 else None
+        try:
+            value = float(amount)
+        except OverflowError:
+            return None
+        return value if math.isfinite(value) and value >= 0 else None
 
     priced = [(price(o), o) for o in usable]
     priced = [(p, o) for p, o in priced if p is not None]
@@ -209,8 +232,8 @@ def parse_check_result(url: str, result: Any) -> Quote:
         url=url,
         verdict=verdict,
         quoted_usd=round(cheapest_price, 6),
-        network=_clean(cheapest.get("network")),
-        pay_to=_clean(cheapest.get("payTo")),
+        network=cheapest["network"],
+        pay_to=cheapest["payTo"],
         findings=findings,
     )
 

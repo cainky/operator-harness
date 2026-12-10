@@ -1,3 +1,5 @@
-"""Operator: Local-first AI agent runtime."""
+"""Operator harness: local-first AI agent runtime."""
 
-__version__ = "0.1.0"
+from operator_core.version import PACKAGE_VERSION as __version__
+
+__all__ = ["__version__"]

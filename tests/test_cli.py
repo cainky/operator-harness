@@ -41,7 +41,12 @@ class TestHelpers:
         """Test run ID generation."""
         run_id = _generate_run_id()
         assert run_id is not None
-        assert len(run_id) == 15  # YYYYMMDD_HHMMSS
+        assert len(run_id) == 22  # YYYYMMDD_HHMMSS_xxxxxx
+
+    def test_run_ids_unique_within_one_second(self):
+        """Runs started in the same second must not share a run directory."""
+        ids = {_generate_run_id() for _ in range(200)}
+        assert len(ids) == 200
 
     def test_create_workspace_with_path(self):
         """Test workspace creation with explicit path."""
@@ -455,3 +460,42 @@ class TestConfigCommand:
         output = _strip_ansi(result.output)
         assert "default_model" in output
         assert "default_mode" in output
+
+
+class TestVersion:
+    def test_version_flag(self):
+        from operator_core.version import PACKAGE_VERSION
+
+        result = runner.invoke(app, ["--version"])
+        assert result.exit_code == 0
+        assert PACKAGE_VERSION in result.output
+
+    def test_package_version_matches_pyproject(self):
+        import tomllib
+
+        import operator_core
+        from operator_core.version import PACKAGE_VERSION
+
+        root = Path(__file__).resolve().parents[1]
+        with open(root / "pyproject.toml", "rb") as f:
+            assert tomllib.load(f)["project"]["version"] == PACKAGE_VERSION
+        assert operator_core.__version__ == PACKAGE_VERSION
+
+
+class TestDoctorGlyphs:
+    def test_unicode_console_gets_real_glyphs(self):
+        from operator_core.cli import _status_glyphs
+
+        assert _status_glyphs("utf-8") == ("\u2713", "\u2717", "\u25cb")
+
+    def test_legacy_console_gets_ascii(self):
+        from operator_core.cli import _status_glyphs
+
+        assert _status_glyphs("cp1252") == ("+", "x", "-")
+        assert _status_glyphs(None) == ("+", "x", "-")
+        assert _status_glyphs("not-a-codec") == ("+", "x", "-")
+
+    def test_doctor_output_has_no_escaped_codepoints(self):
+        result = runner.invoke(app, ["doctor"])
+        assert "\\u2713" not in result.output
+        assert "\\u25cb" not in result.output

@@ -490,7 +490,12 @@ Rules:
                 error_message="max_price_usd must be a non-negative number",
             )
 
-        quote = await asyncio.to_thread(signer.quote, url)
+        try:
+            quote = await asyncio.to_thread(signer.quote, url)
+        except Exception as exc:  # noqa: BLE001 - backend bug: refuse, but log it
+            quote = _spend.Quote(url=url, verdict=_spend.VERDICT_DO_NOT_PAY, quoted_usd=0.0,
+                                 network="", pay_to="",
+                                 findings=(f"quote_error:{type(exc).__name__}",))
         if (
             quote.verdict not in _spend.VERDICTS
             or not math.isfinite(quote.quoted_usd)
@@ -547,7 +552,13 @@ Rules:
                 return denied("USER_DENIED", "User denied payment", _spend.DECISION_PROMPT_DENIED)
             decision = _spend.DECISION_PROMPT_APPROVED
 
-        outcome = await asyncio.to_thread(signer.authorize_and_pay, quote)
+        try:
+            outcome = await asyncio.to_thread(signer.authorize_and_pay, quote)
+        except Exception as exc:  # noqa: BLE001
+            # We cannot tell whether money moved. Count the quote as spent so the budget
+            # stays conservative, and flag the settlement as a mismatch.
+            outcome = _spend.PayOutcome(_spend.STATUS_MISMATCH, settled_usd=quote.quoted_usd,
+                                        error=f"signer error: {type(exc).__name__}")
         status = outcome.status
         settled = outcome.settled_usd if status in _spend.SPENT_STATUSES else 0.0
         if status in _spend.SPENT_STATUSES:

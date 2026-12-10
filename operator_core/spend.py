@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import math
+import re
 import socket
 import threading
 from dataclasses import dataclass, field
@@ -72,7 +74,9 @@ def sanitize_url(url: str) -> str | None:
         return None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return None
-    host = parts.hostname.lower()
+    host = _canonical_host(parts.hostname)
+    if host is None:
+        return None
     if ":" in host:  # IPv6 literal
         host = f"[{host}]"
     try:
@@ -82,7 +86,34 @@ def sanitize_url(url: str) -> str | None:
     return f"{parts.scheme}://{host}{port}{parts.path}"
 
 
+_HOSTNAME_RE = re.compile(r"^[a-z0-9.-]+$")
+
+
+def _canonical_host(hostname: str) -> str | None:
+    """Lowercase ASCII host, or None if it is not a plain hostname / IP literal.
+
+    Rejects percent-encoding, backslashes, zone ids and anything else that a URL
+    parser downstream (paycheck runs on Node) might decode into a different host
+    than the one the private-address check looked at. IDNs become punycode.
+    """
+    host = hostname.lower()
+    if "%" in host:
+        return None
+    if ":" in host:
+        try:
+            return str(ipaddress.IPv6Address(host))
+        except ValueError:
+            return None  # includes zone ids ("fe80::1%eth0")
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    return host if _HOSTNAME_RE.match(host) else None
+
+
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")  # RFC 2765 SIIT
+_SITE_LOCAL = ipaddress.ip_network("fec0::/10")  # deprecated, still routed internally
 _V4_COMPATIBLE = ipaddress.ip_network("::/96")
 _IETF_PROTOCOL_BLOCK = ipaddress.ip_network("192.0.0.0/24")  # includes 192.0.0.9 (PCP anycast)
 
@@ -92,7 +123,9 @@ def _is_private_ip(addr: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped:
             ip = ip.ipv4_mapped
-        elif ip in _NAT64 or (ip in _V4_COMPATIBLE and int(ip) > 1):
+        elif ip in _SITE_LOCAL:
+            return True
+        elif ip in _NAT64 or ip in _IPV4_TRANSLATED or (ip in _V4_COMPATIBLE and int(ip) > 1):
             # IPv4 embedded in an IPv6 address (NAT64 / IPv4-compatible): judge the IPv4.
             ip = ipaddress.IPv4Address(ip.packed[-4:])
     if isinstance(ip, ipaddress.IPv4Address) and ip in _IETF_PROTOCOL_BLOCK:
@@ -107,7 +140,7 @@ def _literal_ip(host: str) -> str | None:
     0x7f.1, 127.1, 0177.0.0.1.
     """
     try:
-        ipaddress.ip_address(host.split("%")[0])
+        ipaddress.ip_address(host.split("%")[0] if ":" in host else host)
         return host
     except ValueError:
         pass
@@ -221,6 +254,8 @@ class MockLedgerSigner:
     makes_network_requests: bool = False
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.cap_usd) or self.cap_usd < 0:
+            raise ValueError("cap_usd must be a finite, non-negative number")
         self._spent_micro = 0
         self._seq = 0
         self._lock = threading.Lock()
