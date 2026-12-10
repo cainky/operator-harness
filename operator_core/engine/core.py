@@ -504,17 +504,7 @@ Rules:
             quote = _spend.Quote(url=url, verdict=_spend.VERDICT_DO_NOT_PAY, quoted_usd=0.0,
                                  network="", pay_to="",
                                  findings=(f"quote_error:{type(exc).__name__}",))
-        if (
-            quote.verdict not in _spend.VERDICTS
-            or not math.isfinite(quote.quoted_usd)
-            or quote.quoted_usd < 0
-        ):
-            quote = _spend.Quote(
-                url=url, verdict=_spend.VERDICT_DO_NOT_PAY,
-                quoted_usd=quote.quoted_usd if math.isfinite(quote.quoted_usd) and quote.quoted_usd >= 0
-                else 0.0,
-                network=quote.network, pay_to=quote.pay_to,
-            )
+        quote = _checked_quote(quote, url)
 
         def denied(code: str, message: str, decision: str) -> ToolResult:
             self._write_spend(tool_call, quote, decision, _spend.STATUS_NOT_ATTEMPTED)
@@ -1470,6 +1460,48 @@ def _summarize_args(args: dict[str, Any]) -> dict[str, Any]:
 
 MAX_CMD_TIMEOUT_S = 3600
 
+
+_MAX_QUOTE_FIELD = 128
+
+
+def _checked_quote(quote: Any, url: str) -> _spend.Quote:
+    """The signer's quote, or a do_not_pay quote for `url` if anything about it is off.
+
+    Off means: not a Quote-shaped object, a verdict outside ok/caution/do_not_pay, a
+    price that is not a finite non-negative number, network/pay_to not short strings,
+    or a quote for a different URL than the one that passed the SSRF check.
+    """
+    findings: list[str] = []
+    raw_findings = getattr(quote, "findings", ())
+    if isinstance(raw_findings, (list, tuple)):
+        findings = [str(f)[:_MAX_QUOTE_FIELD] for f in raw_findings[:20]]
+
+    verdict = getattr(quote, "verdict", None)
+    price = getattr(quote, "quoted_usd", None)
+    network = getattr(quote, "network", None)
+    pay_to = getattr(quote, "pay_to", None)
+    problems: list[str] = []
+    if not isinstance(verdict, str) or verdict not in _spend.VERDICTS:
+        problems.append("bad_verdict")
+    if (isinstance(price, bool) or not isinstance(price, (int, float))
+            or not math.isfinite(price) or price < 0):
+        problems.append("bad_price")
+        price = 0.0
+    for name, value in (("network", network), ("pay_to", pay_to)):
+        if not isinstance(value, str) or len(value) > _MAX_QUOTE_FIELD:
+            problems.append(f"bad_{name}")
+    if getattr(quote, "url", None) != url:
+        problems.append("quote_url_mismatch")
+
+    if not problems:
+        return _spend.Quote(url=url, verdict=verdict, quoted_usd=float(price),
+                            network=network, pay_to=pay_to, findings=tuple(findings))
+    return _spend.Quote(
+        url=url, verdict=_spend.VERDICT_DO_NOT_PAY, quoted_usd=float(price),
+        network=network[:_MAX_QUOTE_FIELD] if isinstance(network, str) else "",
+        pay_to=pay_to[:_MAX_QUOTE_FIELD] if isinstance(pay_to, str) else "",
+        findings=tuple(findings + [f"malformed_quote:{p}" for p in problems]),
+    )
 
 _KNOWN_STATUSES = frozenset({
     _spend.STATUS_MOCK, _spend.STATUS_SETTLED, _spend.STATUS_FAILED,
