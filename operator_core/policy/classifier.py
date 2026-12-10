@@ -341,6 +341,10 @@ def _check_dangerous_patterns(argv: list[str]) -> list[str]:
     # Any shell invocation is a payload carrier (bash -lc, cmd /k, pwsh -ec, ...).
     if exe in SHELL_EXECUTABLES:
         reasons.append("shell_command_execution")
+    # Tools that run a whole command line given as one string.
+    if exe == "watch" or (exe in _STRING_COMMAND_WRAPPERS and any(
+            a in ("-c", "--command") or a.startswith("--command=") for a in args)):
+        reasons.append("shell_command_execution")
     # A batch file is cmd.exe running a script with the arguments re-parsed by cmd.
     if _batch_position(argv) is not None:
         reasons.append("batch_file_via_cmd")
@@ -378,7 +382,18 @@ _COMMAND_WRAPPERS = frozenset({
     "env", "nice", "nohup", "time", "xargs", "command", "exec", "timeout", "stdbuf",
     "setsid", "busybox", "start", "call", "cmd", "powershell", "pwsh", "bash", "sh",
     "zsh", "dash", "ksh", "wsl", "-exec", "-execdir",
+    # Linux process wrappers that run their remaining arguments as a command.
+    "ionice", "taskset", "strace", "ltrace", "flock", "chrt", "unbuffer", "valgrind",
+    "catchsegv", "chroot", "firejail", "runuser", "cpulimit", "prlimit", "numactl",
+    "systemd-run", "parallel", "sg", "dbus-run-session", "caffeinate",
 })
+
+# Wrappers whose first plain argument is not the command (lock file, new root, CPU
+# mask, priority, group): that many leading positionals are skipped.
+_WRAPPER_LEADING_ARGS = {"flock": 1, "chroot": 1, "taskset": 1, "chrt": 1, "sg": 1}
+
+# Wrappers that take the whole command as ONE string via -c / --command.
+_STRING_COMMAND_WRAPPERS = frozenset({"flock", "runuser", "sg", "su", "script"})
 
 
 def _check_hard_deny(argv: list[str]) -> list[str]:
@@ -421,16 +436,32 @@ def _command_positions(argv: list[str]) -> set[int]:
     positions: set[int] = set()
     in_command_position = True
     after_wrapper = False
+    after_option = False  # previous token was a wrapper option that may take a value
+    skip = 0  # leading non-command positionals still owed to the current wrapper
+    wrapper = ""
     for i, arg in enumerate(argv):
-        if in_command_position:
+        if in_command_position and skip == 0:
             positions.add(i)
         name = _base_exe(arg)
         if name in _COMMAND_WRAPPERS:
             in_command_position = after_wrapper = True
+            after_option = False
+            wrapper = name
+            skip = _WRAPPER_LEADING_ARGS.get(name, 0)
+        elif after_wrapper and skip > 0 and not arg.startswith("-") and not after_option:
+            skip -= 1  # e.g. flock's lock file, chroot's new root, taskset's mask
         elif after_wrapper and _is_wrapper_operand(arg):
             in_command_position = True
+            # For wrappers with a leading argument (chrt -f 1 CMD, taskset -c 0 CMD) the
+            # options are flags; for others an option may take the next word as value.
+            after_option = (arg.startswith("-") and "=" not in arg
+                            and wrapper not in _WRAPPER_LEADING_ARGS)
+        elif after_wrapper and after_option:
+            # "-u x bash": x may be the option's value or the command; keep looking.
+            in_command_position = True
+            after_option = False
         else:
-            in_command_position = after_wrapper = False
+            in_command_position = after_wrapper = after_option = False
     return positions
 
 
