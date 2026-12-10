@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import signal
 import subprocess
 import threading
 import time
@@ -12,6 +11,7 @@ from pathlib import Path
 from operator_core.path_jail import PathJailError, validate_path
 from operator_core.runners.detect import default_distro, wsl_available
 from operator_core.runners.wslpath import WSLPathError, windows_abs_to_wsl
+from operator_core.tools._proctree import ProcessTree, popen_flags
 from operator_core.tools.command import (
     COMMAND_FAILED,
     EXECUTION_ERROR,
@@ -22,6 +22,7 @@ from operator_core.tools.command import (
     TIMEOUT,
     CmdResult,
     OutputBuffer,
+    _get_safe_env,
     _stream_reader,
 )
 
@@ -155,14 +156,17 @@ class WSLRunner:
         stdout_buf = OutputBuffer(max_output_bytes)
         stderr_buf = OutputBuffer(max_output_bytes)
 
-        # Launch WSL process
+        # Launch WSL process. The scrubbed env has no WSLENV, so nothing from the
+        # operator's environment (tokens forwarded via WSLENV) crosses into Linux.
+        creationflags, _ = popen_flags()
         try:
             proc = subprocess.Popen(
                 wsl_cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                env=_get_safe_env(),
+                creationflags=creationflags,
             )
         except FileNotFoundError:
             return CmdResult(
@@ -178,6 +182,8 @@ class WSLRunner:
                 error_message=str(e),
                 duration_ms=int((time.monotonic() - start_time) * 1000),
             )
+
+        tree = ProcessTree(proc)
 
         # Send payload to stdin
         try:
@@ -210,14 +216,7 @@ class WSLRunner:
         except subprocess.TimeoutExpired:
             timed_out = True
 
-            # Graceful termination - send CTRL_BREAK_EVENT
-            try:
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-                kill_methods.append("ctrl_break")
-            except Exception:
-                pass
-
-            # Brief wait
+            kill_methods.extend(tree.kill_all())
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -245,19 +244,19 @@ class WSLRunner:
             if proc.poll() is None:
                 kill_failed = True
 
+        tree.kill_all()
+
         # Wait for reader threads
         stdout_thread.join(timeout=2)
         stderr_thread.join(timeout=2)
 
-        # Close streams
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
-        try:
-            proc.stderr.close()
-        except Exception:
-            pass
+        # Never close a pipe whose reader is still blocked on it (see tools/command.py).
+        for thread, stream in ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)):
+            if not thread.is_alive():
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
         # Get output
         stdout, stdout_truncated = stdout_buf.get_content()
