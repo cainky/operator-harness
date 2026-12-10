@@ -129,10 +129,13 @@ class SessionStore:
         evicted = 0
 
         # Phase 1: TTL eviction
+        # A session with a request in flight (its lock held) is never evicted: the
+        # request would keep using a dropped object while a new request with the same
+        # id got a fresh session and a different lock.
         expired = [
             sid
             for sid, s in self._sessions.items()
-            if (now - s.last_active_at) > self.session_ttl_s
+            if (now - s.last_active_at) > self.session_ttl_s and not self._busy(sid)
         ]
         for sid in expired:
             del self._sessions[sid]
@@ -146,7 +149,7 @@ class SessionStore:
         if overage > 0:
             # Sort by (last_active_at, session_id) for deterministic LRU
             by_lru = sorted(
-                self._sessions.items(),
+                ((sid, st) for sid, st in self._sessions.items() if not self._busy(sid)),
                 key=lambda item: (item[1].last_active_at, item[0]),
             )
             for sid, _ in by_lru[:overage]:
@@ -159,6 +162,10 @@ class SessionStore:
             logger.info("Session cleanup: evicted %d sessions", evicted)
 
         return evicted
+
+    def _busy(self, session_id: str) -> bool:
+        lock = self._locks.get(session_id)
+        return lock is not None and lock.locked()
 
     def get(self, session_id: str) -> SessionState | None:
         """Get a session by ID, or None. No locking (read-only peek)."""
