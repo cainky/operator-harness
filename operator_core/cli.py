@@ -304,6 +304,21 @@ async def _run_agent(
 
     finally:
         await provider.close()
+        _seal_run_log(run_log)
+
+
+def _seal_run_log(run_log: RunLog) -> None:
+    """Print the log's chain head (stderr) and save it as an anchor outside the workspace.
+
+    The printed line is the copy a model command cannot reach; keep it (terminal, CI
+    log) to check the run later with ``replay --verify --expect-head``.
+    """
+    head = run_log.chain_head
+    try:
+        where = f"anchor: {run_log.seal()}"
+    except (OSError, ValueError) as exc:
+        where = f"anchor NOT saved: {type(exc).__name__}"
+    typer.echo(f"run {run_log.run_id} log chain head {head} ({where})", err=True)
 
 
 @app.command()
@@ -565,6 +580,11 @@ def replay(
     strict: bool = typer.Option(
         False, "--strict", help="Treat warnings as errors (with --verify)"
     ),
+    expect_head: str | None = typer.Option(
+        None, "--expect-head",
+        help="Chain head printed at the end of the run (with --verify); "
+             "defaults to the saved anchor",
+    ),
 ) -> None:
     """Replay a previous run, or verify its integrity with --verify."""
     # Default runs directory
@@ -581,7 +601,7 @@ def replay(
     if verify:
         from operator_core.verify import verify_run
 
-        report = verify_run(run_dir, strict=strict)
+        report = verify_run(run_dir, strict=strict, expect_head=expect_head)
         console.print(report.format_text())
         if not report.ok:
             raise typer.Exit(code=1)

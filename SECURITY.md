@@ -142,6 +142,7 @@ The Docker runner defaults to `--network none`, which blocks all network access 
 
 Found in review and deliberately left as documented limits rather than hidden:
 
+- **The run log is tamper-evident, not tamper-proof.** A hash chain shows that a log was changed; it cannot stop the change or restore the original. With the native or WSL runner a model command can also rewrite saved anchors of earlier runs (same OS user), so compare against the chain head printed at the end of the run when it matters.
 - **The command classifier is a speed bump, not a boundary.** Allowlisted interpreters (`python script.py`, `node app.js`, `npm run`, `cargo run`) run whatever code the model wrote into the workspace. Classification catches inline-code flags, shells, force pushes and similar, but only a container (`--runner docker`) contains what a command does.
 - **WSLRunner has no jail inside WSL.** Commands get a scrubbed environment but can reach `/mnt/c/...`. Treat it like NativeRunner.
 - **Redaction is per output chunk.** A secret split across two separate command outputs is not reassembled.

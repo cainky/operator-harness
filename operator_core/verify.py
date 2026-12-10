@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from operator_core import chain as _chain
 from operator_core.version import SUPPORTED_API_VERSIONS as _SUPPORTED_API_VERSIONS
 
 
@@ -47,6 +48,9 @@ class VerifyReport:
     has_run_start: bool = False
     has_run_end: bool = False
     core_api_version: int | None = None
+    # Hash chain (see operator_core.chain): "verified", "mismatch" or "unanchored".
+    chain_head: str | None = None
+    chain_status: str = "unanchored"
 
     @property
     def ok(self) -> bool:
@@ -73,6 +77,8 @@ class VerifyReport:
             "artifacts_corrupted": self.artifacts_corrupted,
             "has_run_start": self.has_run_start,
             "has_run_end": self.has_run_end,
+            "chain_head": self.chain_head,
+            "chain_status": self.chain_status,
             "issues": [str(i) for i in self.issues],
         }
 
@@ -83,6 +89,13 @@ class VerifyReport:
             lines.append(f"  OK ({self.total_events} events)")
         else:
             lines.append(f"  FAILED ({len(self.errors)} errors, {len(self.warnings)} warnings)")
+
+        chain_text = {
+            "verified": "matches the anchor (log not modified since it was written)",
+            "mismatch": "DOES NOT match the anchor (log was modified)",
+            "unanchored": "no anchor to compare against (pass --expect-head)",
+        }[self.chain_status]
+        lines.append(f"  Chain head {self.chain_head}: {chain_text}")
 
         if self.artifacts_checked > 0:
             lines.append(
@@ -147,12 +160,16 @@ def _safe_artifact_path(artifacts_dir: Path, name: object) -> Path | None:
     return candidate
 
 
-def verify_run(run_dir: Path, strict: bool = False) -> VerifyReport:
+def verify_run(
+    run_dir: Path, strict: bool = False, expect_head: str | None = None
+) -> VerifyReport:
     """Verify integrity of a run log.
 
     Args:
         run_dir: Path to run directory.
         strict: If True, treat warnings as errors (missing artifacts, etc.)
+        expect_head: Chain head to compare against (e.g. the one printed at the end
+            of the run). Defaults to the anchor saved outside the workspace.
 
     Returns:
         VerifyReport with issues found.
@@ -325,6 +342,22 @@ def verify_run(run_dir: Path, strict: bool = False) -> VerifyReport:
                         report.artifacts_ok += 1
                 else:
                     report.artifacts_ok += 1
+
+    # Hash chain: the recomputed head must equal the head the harness recorded.
+    report.chain_head, _ = _chain.chain_of_file(log_path, report.run_id)
+    if expect_head is None:
+        anchor = _chain.read_anchor(report.run_id)
+        expect_head = anchor["chain_head"] if anchor else None
+    if expect_head is not None:
+        if expect_head.strip().lower() == report.chain_head:
+            report.chain_status = "verified"
+        else:
+            report.chain_status = "mismatch"
+            report.issues.append(VerifyIssue(
+                "error", 0, None,
+                f"Hash chain mismatch: log hashes to {report.chain_head}, "
+                f"expected {expect_head.strip().lower()} (the log was modified)",
+            ))
 
     # Structural checks
     if not report.has_run_start:

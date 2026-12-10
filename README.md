@@ -16,6 +16,7 @@ Local CLI runtime and MCP sandbox for running untrusted LLM coding tasks under d
 | Step / tool-call / wall-time / failure budgets and loop detection | `tests/test_engine.py` |
 | Spend caps, payment policy, URL sanitizing, quote pinning, private-target refusal | `tests/test_spend.py` |
 | Deterministic run log, `CORE_API_VERSION = 1`, `replay --verify --strict` | `tests/test_verify.py`, `tests/test_golden.py`, `tests/test_events.py` |
+| Hash-chained run log: edits, deletions, reordering caught, including by the model mid-run | `tests/test_chain.py` |
 | MCP server auth, rate limits, sandbox tools | `tests/test_mcp_server.py`, `tests/test_mcp_sandbox.py` |
 
 ## Quick start
@@ -271,6 +272,16 @@ Each run writes a structured event log under the workspace (`<workspace>/.runs/<
 `replay`, `list`, `report` and `explain` read `./.runs` by default; pass `--runs-dir` to point elsewhere.
 
 Use `operator-harness replay` for a human-friendly view, `operator-harness report` for a structured summary.
+
+### Tamper-evident log
+
+Every event line extends a SHA-256 hash chain that the harness keeps in memory as it writes. At the end of a run it prints the chain head to stderr and saves it as an anchor outside the workspace (`%LOCALAPPDATA%\operator-harness\anchors` on Windows, `~/.local/state/operator-harness/anchors` elsewhere; override with `OPERATOR_HARNESS_ANCHOR_DIR`):
+
+```
+run 20261210_143022_a1b2c3 log chain head 9f2c...e1 (anchor: ...)
+```
+
+`replay --verify` recomputes the chain and compares it with the anchor, or with the head you kept (`--expect-head 9f2c...e1`). Any edited, deleted, reordered or added line, including a model command rewriting `run.jsonl` during the run, makes it fail. With the native or WSL runner the anchor directory belongs to the same OS user as model commands, so the printed head (your terminal or CI log) is the copy to trust; with `--runner docker` the anchor is out of reach too.
 
 ## Configuration
 
