@@ -43,10 +43,25 @@ BUILTIN_DENY: tuple[str, ...] = (
     ".git/config",
     ".git/credentials",
     ".git/hooks/**",
+    # SSH keys other than RSA
+    "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
     # Common credential files
     ".netrc",
     ".pgpass",
     ".my.cnf",
+    ".npmrc",
+    ".pypirc",
+    "credentials.json",
+    "service-account*.json",
+    ".aws/credentials",
+    ".docker/config.json",
+    "kubeconfig",
+    ".kube/config",
+    # The harness's own run logs: the model must not be able to rewrite its audit trail.
+    ".runs",
+    ".runs/**",
     # The deny rules themselves: a model that can rewrite them can disable them.
     ".operatorignore",
 )

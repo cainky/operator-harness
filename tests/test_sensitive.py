@@ -335,3 +335,33 @@ class TestCustomOperatorignore:
         assert checker.is_sensitive(".env")
         # Neither
         assert not checker.is_sensitive("main.py")
+
+
+class TestBuiltinDenyCoverage:
+    """Every file SECURITY.md lists as protected is actually protected."""
+
+    @pytest.mark.parametrize("rel", [
+        "id_ed25519", "id_ed25519.pub", "keys/id_ecdsa", "id_dsa",
+        "credentials.json", "sub/credentials.json", "service-account-prod.json",
+        ".aws/credentials", "home/.aws/credentials", ".docker/config.json",
+        "kubeconfig", ".kube/config", ".npmrc", ".pypirc",
+    ])
+    def test_documented_credential_files(self, checker, rel):
+        assert checker.is_sensitive(rel)
+
+    @pytest.mark.parametrize("rel", [".runs", ".runs/r1/run.jsonl", ".runs/r1/config.json"])
+    def test_run_logs_are_protected(self, checker, rel):
+        assert checker.is_sensitive(rel)
+
+    @pytest.mark.parametrize("rel", ["README.md", "src/config.json", "runs/x.txt", "my.runs.txt"])
+    def test_ordinary_files_unaffected(self, checker, rel):
+        assert not checker.is_sensitive(rel)
+
+    def test_model_cannot_forge_run_log(self, workspace):
+        log = workspace / ".runs" / "r1" / "run.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text("real\n", encoding="utf-8")
+        checker = SensitivePathChecker(workspace)
+        r = write_file(".runs/r1/run.jsonl", "forged\n", workspace, sensitive_checker=checker)
+        assert not r.success
+        assert log.read_text(encoding="utf-8") == "real\n"
