@@ -204,15 +204,14 @@ class TestRunCommand:
             call_kwargs = mock_run.call_args[1]
             assert call_kwargs["mode"] == Mode.YOLO
 
-    def test_yes_flag_overrides_mode(self):
-        """Test that --yes flag overrides explicit mode."""
+    def test_yes_flag_conflicts_with_safe_mode(self):
+        """--yes (YOLO) must not silently override an explicit --mode safe."""
         with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = 0
             result = runner.invoke(app, ["run", "test", "--mode", "safe", "--yes"])
 
-            mock_run.assert_called_once()
-            call_kwargs = mock_run.call_args[1]
-            assert call_kwargs["mode"] == Mode.YOLO
+            assert result.exit_code == 1
+            mock_run.assert_not_called()
 
     def test_max_steps_flag(self):
         """Test max-steps flag."""
@@ -548,7 +547,8 @@ class TestModeAndRunnerFlags:
     def test_ci_defaults_to_docker(self):
         assert apply_ci_preset(RunOptions(ci=True)).runner_type == "docker"
 
-    @pytest.mark.parametrize("args", [["--mode", "saf"], ["--mode", "yolo"]])
+    @pytest.mark.parametrize("args", [["--mode", "saf"], ["--mode", "yolo"],
+                                      ["--mode", "safe", "--yes"]])
     def test_bad_mode_errors(self, args, tmp_path):
         with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
             result = runner.invoke(app, ["run", "x", "--workspace", str(tmp_path), *args])
