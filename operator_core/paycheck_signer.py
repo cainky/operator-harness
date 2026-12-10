@@ -22,8 +22,8 @@ import os
 import queue
 import socket
 import subprocess
-import sys
 import threading
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -36,11 +36,37 @@ from operator_core.spend import (
     PayOutcome,
     Quote,
 )
+from operator_core.tools._proctree import ProcessTree, popen_flags
 
 _PROTOCOL_VERSION = "2024-11-05"
 _MAX_FINDINGS = 8
 _MAX_FIELD = 128
+_MAX_RESPONSE_LINE_BYTES = 1_000_000
+_MAX_QUEUED_LINES = 32
+_MAX_JSON_DEPTH = 128
 _SAFE_ENV_KEYS = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "NODE_OPTIONS")
+
+
+def _check_json_depth(line: bytes) -> None:
+    """Bound nesting before the JSON decoder, regardless of Python's recursion limit."""
+    depth = 0
+    quoted = escaped = False
+    for ch in line:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif ch == 92:  # backslash
+                escaped = True
+            elif ch == 34:
+                quoted = False
+        elif ch == 34:
+            quoted = True
+        elif ch in (91, 123):  # [ {
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise PaycheckUnavailable("paycheck server returned excessively nested JSON")
+        elif ch in (93, 125):
+            depth -= 1
 
 
 class PaycheckUnavailable(RuntimeError):
@@ -54,7 +80,8 @@ class _StdioMcpClient:
         self._command = list(command)
         self._timeout_s = timeout_s
         self._proc: subprocess.Popen[bytes] | None = None
-        self._lines: queue.Queue[bytes | None] = queue.Queue()
+        self._tree: ProcessTree | None = None
+        self._lines: queue.Queue[bytes | None] = queue.Queue(maxsize=_MAX_QUEUED_LINES)
         self._next_id = 0
         self._lock = threading.Lock()
 
@@ -64,7 +91,7 @@ class _StdioMcpClient:
         return {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS}
 
     def _start(self) -> None:
-        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        flags, start_new_session = popen_flags()
         try:
             self._proc = subprocess.Popen(
                 self._command,
@@ -73,10 +100,12 @@ class _StdioMcpClient:
                 stderr=subprocess.DEVNULL,
                 env=self._child_env(),
                 creationflags=flags,
+                start_new_session=start_new_session,
             )
         except (OSError, ValueError) as exc:
             raise PaycheckUnavailable(f"cannot start paycheck server: {type(exc).__name__}") from exc
-        self._lines = queue.Queue()
+        self._tree = ProcessTree(self._proc)
+        self._lines = queue.Queue(maxsize=_MAX_QUEUED_LINES)
         threading.Thread(target=self._pump, args=(self._proc, self._lines), daemon=True).start()
         self._request_locked("initialize", {
             "protocolVersion": _PROTOCOL_VERSION,
@@ -88,45 +117,92 @@ class _StdioMcpClient:
     @staticmethod
     def _pump(proc: subprocess.Popen[bytes], lines: queue.Queue[bytes | None]) -> None:
         assert proc.stdout is not None
-        for line in proc.stdout:
-            lines.put(line)
-        lines.put(None)  # EOF: the server exited
-
-    def _send(self, message: dict[str, Any]) -> None:
-        assert self._proc is not None and self._proc.stdin is not None
         try:
-            self._proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
-            self._proc.stdin.flush()
-        except OSError as exc:
-            raise PaycheckUnavailable("paycheck server closed its input") from exc
+            while line := proc.stdout.readline(_MAX_RESPONSE_LINE_BYTES + 1):
+                if len(line) > _MAX_RESPONSE_LINE_BYTES:
+                    break
+                lines.put_nowait(line)
+        except (OSError, ValueError, queue.Full):
+            pass
+        finally:
+            # Overflow or oversized output fails closed. Never block the reader
+            # thread on an inbox that the request has stopped consuming.
+            try:
+                lines.put_nowait(None)
+            except queue.Full:
+                while True:
+                    try:
+                        lines.get_nowait()
+                    except queue.Empty:
+                        break
+                lines.put_nowait(None)
+
+    def _send(self, message: dict[str, Any], *, deadline: float | None = None) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        deadline = deadline if deadline is not None else time.monotonic() + self._timeout_s
+        data = (json.dumps(message) + "\n").encode("utf-8")
+        if len(data) > _MAX_RESPONSE_LINE_BYTES:
+            raise PaycheckUnavailable("paycheck request is too large")
+        stream = self._proc.stdin
+        sent: queue.Queue[Exception | None] = queue.Queue(maxsize=1)
+
+        def write() -> None:
+            try:
+                stream.write(data)
+                stream.flush()
+            except (OSError, ValueError) as exc:
+                sent.put_nowait(exc)
+            else:
+                sent.put_nowait(None)
+
+        # A server that stops reading stdin must not stall the harness in write().
+        # On timeout, call_tool kills the process tree, releasing any blocked writer.
+        threading.Thread(target=write, daemon=True).start()
+        try:
+            error = sent.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty as exc:
+            raise PaycheckUnavailable("paycheck server timed out writing request") from exc
+        if error is not None:
+            raise PaycheckUnavailable("paycheck server closed its input") from error
 
     def _request_locked(self, method: str, params: dict[str, Any]) -> Any:
         self._next_id += 1
         request_id = self._next_id
-        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        deadline = time.monotonic() + self._timeout_s
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+                   deadline=deadline)
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PaycheckUnavailable("paycheck server timed out")
             try:
-                line = self._lines.get(timeout=self._timeout_s)
+                line = self._lines.get(timeout=remaining)
             except queue.Empty as exc:
                 raise PaycheckUnavailable("paycheck server timed out") from exc
             if line is None:
                 raise PaycheckUnavailable("paycheck server exited")
+            _check_json_depth(line)
             try:
                 message = json.loads(line)
+            except RecursionError as exc:
+                raise PaycheckUnavailable("paycheck server returned excessively nested JSON") from exc
             except ValueError:
                 continue  # ignore stray non-JSON output
             if not isinstance(message, dict) or message.get("id") != request_id:
                 continue
             if "error" in message:
                 raise PaycheckUnavailable("paycheck server returned an error")
+            if time.monotonic() > deadline:
+                raise PaycheckUnavailable("paycheck server timed out")
             return message.get("result")
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         """Call an MCP tool; (re)starts the server if it is not running."""
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
-                self._start()
             try:
+                if self._proc is None or self._proc.poll() is not None:
+                    self._stop()
+                    self._start()
                 return self._request_locked("tools/call", {"name": name, "arguments": arguments})
             except PaycheckUnavailable:
                 self._stop()  # next call starts a fresh server
@@ -136,6 +212,9 @@ class _StdioMcpClient:
         proc, self._proc = self._proc, None
         if proc is None:
             return
+        if self._tree is not None:
+            self._tree.kill_all()
+            self._tree = None
         # Kill first: closing stdout while the reader thread is blocked in read() would
         # wait for that read to finish.
         try:
