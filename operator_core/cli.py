@@ -162,6 +162,15 @@ def _generate_run_id() -> str:
     return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
 
 
+def _print_log_text(text: str) -> None:
+    """Print run-log-derived text (model output, commands) as plain, escaped text.
+
+    Logs hold model-chosen strings; printed as Rich markup or with raw escape
+    sequences they could hide or redraw lines in front of the person auditing them.
+    """
+    console.print(Text(visible_lines(text)), highlight=False)
+
+
 def _make_confirmation_callback(json_output: bool, out: Console):
     """The approval prompt used by `run`."""
 
@@ -620,7 +629,7 @@ def replay(
         from operator_core.verify import verify_run
 
         report = verify_run(run_dir, strict=strict, expect_head=expect_head)
-        console.print(report.format_text())
+        _print_log_text(report.format_text())
         if not report.ok:
             raise typer.Exit(code=1)
         return
@@ -663,7 +672,7 @@ def explain(
     if json_output:
         print(json.dumps(report.to_dict(), indent=2))
     else:
-        console.print(report.format_text())
+        _print_log_text(report.format_text())
 
     # Exit with the run's exit code so CI can chain on it
     raise typer.Exit(code=report.exit_code)
@@ -696,7 +705,7 @@ def report(
     if json_output:
         typer.echo(run_report.to_json())
     else:
-        console.print(run_report.format_text())
+        _print_log_text(run_report.format_text())
 
 
 @app.command(name="list")
@@ -730,13 +739,13 @@ def list_runs(
             if config_file.exists():
                 with open(config_file, encoding="utf-8") as f:
                     config = json.load(f)
-                console.print(
-                    f"[bold]{run_dir.name}[/bold] - "
+                _print_log_text(
+                    f"{run_dir.name} - "
                     f"{config.get('mode', 'unknown')} mode - "
-                    f"{config.get('task', 'no task')[:50]}"
+                    f"{str(config.get('task', 'no task'))[:50]}"
                 )
             else:
-                console.print(f"[bold]{run_dir.name}[/bold] - (no config)")
+                _print_log_text(f"{run_dir.name} - (no config)")
 
 
 @app.command()
@@ -1061,7 +1070,7 @@ def provider_validate(
     if json_output:
         typer.echo(report.to_json())
     else:
-        console.print(report.format_text())
+        _print_log_text(report.format_text())
 
     # Exit code
     if report.overall == TestStatus.FAIL:
