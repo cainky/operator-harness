@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 
+from operator_core import _subproc
 from operator_core.path_jail import PathJailError, validate_path
 from operator_core.runners.detect import default_distro, wsl_available
 from operator_core.runners.wslpath import WSLPathError, windows_abs_to_wsl
@@ -222,7 +223,7 @@ class WSLRunner:
             except subprocess.TimeoutExpired:
                 # Force kill via taskkill
                 try:
-                    subprocess.run(
+                    _subproc.run(
                         ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                         capture_output=True,
                         timeout=5,

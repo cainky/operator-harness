@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 
+from operator_core import _subproc
+
 
 def docker_available() -> bool:
     """Check if docker CLI is available and daemon is reachable.
@@ -12,7 +14,7 @@ def docker_available() -> bool:
         True if 'docker info' succeeds (CLI exists + daemon responds).
     """
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             ["docker", "info"],
             capture_output=True,
             timeout=10,
@@ -33,7 +35,7 @@ def docker_version() -> str | None:
         Version string (e.g. "24.0.7") or None if unavailable.
     """
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             ["docker", "version", "--format", "{{.Server.Version}}"],
             capture_output=True,
             text=True,

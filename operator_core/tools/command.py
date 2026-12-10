@@ -11,6 +11,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+from operator_core import _subproc
 from operator_core.path_jail import PathJailError, validate_path
 from operator_core.tools._proctree import ProcessTree, popen_flags
 from operator_core.tools.base import ToolResult
@@ -190,7 +191,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> list[str]:
     if sys.platform == "win32":
         # Windows: use taskkill for tree kill
         try:
-            subprocess.run(
+            _subproc.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                 capture_output=True,
                 timeout=5,

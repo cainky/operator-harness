@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 
+from operator_core import _subproc
+
 
 def wsl_available() -> bool:
     """Check if WSL is available on this system.
@@ -12,7 +14,7 @@ def wsl_available() -> bool:
         True if wsl.exe exists and responds to --status
     """
     try:
-        subprocess.run(
+        _subproc.run(
             ["wsl.exe", "--status"],
             capture_output=True,
             text=True,
@@ -35,7 +37,7 @@ def list_distros() -> list[str]:
         List of distro names, empty if none or WSL unavailable
     """
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             ["wsl.exe", "-l", "-q"],
             capture_output=True,
             timeout=10,
@@ -89,7 +91,7 @@ def check_wsl_python(distro: str | None = None) -> bool:
     cmd += ["--", "python3", "--version"]
 
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             cmd,
             capture_output=True,
             text=True,

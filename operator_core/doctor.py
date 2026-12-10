@@ -300,13 +300,14 @@ def check_docker_runner() -> CheckResult:
     if not docker_available():
         return CheckResult("Docker Runner", CheckStatus.SKIP, "Docker not available")
 
-    import subprocess
+
+    from operator_core import _subproc
 
     # Check default image cached
     image = "python:3.11-slim"
     image_cached = False
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             ["docker", "image", "inspect", image],
             capture_output=True,
             timeout=10,

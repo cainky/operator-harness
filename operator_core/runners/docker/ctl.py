@@ -14,6 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from operator_core import _subproc
 from operator_core.tools.command import (
     COMMAND_FAILED,
     EXECUTION_ERROR,
@@ -148,7 +149,7 @@ def create_container(cfg: ContainerConfig) -> str:
     log.debug("docker create: %s", " ".join(argv))
 
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             argv,
             capture_output=True,
             text=True,
@@ -180,7 +181,7 @@ def start_container(container_id: str) -> None:
         DockerCtlError: If start fails.
     """
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             ["docker", "start", container_id],
             capture_output=True,
             text=True,
@@ -203,7 +204,7 @@ def ensure_image(image: str) -> None:
         DockerCtlError: If pull fails.
     """
     # Check if image exists locally
-    result = subprocess.run(
+    result = _subproc.run(
         ["docker", "image", "inspect", image],
         capture_output=True,
         timeout=10,
@@ -213,7 +214,7 @@ def ensure_image(image: str) -> None:
 
     log.info("Pulling image %s...", image)
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             ["docker", "pull", image],
             capture_output=True,
             text=True,
@@ -289,7 +290,7 @@ def exec_cmd(
     stderr_buf = OutputBuffer(max_output_bytes)
 
     try:
-        proc = subprocess.Popen(
+        proc = _subproc.Popen(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -346,7 +347,7 @@ def exec_cmd(
             # Host exec process survived proc.kill - last resort:
             # kill the container itself (sacrifices reuse).
             try:
-                subprocess.run(
+                _subproc.run(
                     ["docker", "kill", container_id],
                     capture_output=True,
                     timeout=10,
@@ -431,7 +432,7 @@ def container_running(container_id: str) -> bool:
         True if container exists and is running.
     """
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             ["docker", "inspect", "-f", "{{.State.Running}}", container_id],
             capture_output=True,
             text=True,
@@ -449,7 +450,7 @@ def kill_container(container_id: str) -> None:
         container_id: Container ID.
     """
     try:
-        subprocess.run(
+        _subproc.run(
             ["docker", "kill", container_id],
             capture_output=True,
             timeout=10,
@@ -465,7 +466,7 @@ def rm_container(container_id: str) -> None:
         container_id: Container ID.
     """
     try:
-        subprocess.run(
+        _subproc.run(
             ["docker", "rm", "-f", container_id],
             capture_output=True,
             timeout=10,

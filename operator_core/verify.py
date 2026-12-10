@@ -163,6 +163,17 @@ def _safe_artifact_path(artifacts_dir: Path, name: object) -> Path | None:
     return candidate
 
 
+def _logged_run_id(log_path: Path) -> str | None:
+    """run_id from the first event in the log, if it has a usable one."""
+    try:
+        with open(log_path, encoding="utf-8") as f:
+            first = json.loads(f.readline())
+    except (OSError, ValueError):
+        return None
+    run_id = first.get("run_id") if isinstance(first, dict) else None
+    return run_id if isinstance(run_id, str) and run_id else None
+
+
 def verify_run(
     run_dir: Path, strict: bool = False, expect_head: str | None = None
 ) -> VerifyReport:
@@ -346,10 +357,16 @@ def verify_run(
                 else:
                     report.artifacts_ok += 1
 
-    # Hash chain: the recomputed head must equal the head the harness recorded.
-    report.chain_head, _ = _chain.chain_of_file(log_path, report.run_id)
+    # Hash chain: the recomputed head must equal the head the harness recorded. The
+    # chain is seeded with the run id recorded in the log, so a renamed or archived
+    # run directory still verifies.
+    chain_id = _logged_run_id(log_path) or report.run_id
+    report.chain_head, _ = _chain.chain_of_file(log_path, chain_id)
     if expect_head is None:
-        anchor = _chain.read_anchor(report.run_id)
+        try:
+            anchor = _chain.read_anchor(chain_id)
+        except ValueError:  # run id unusable as an anchor file name
+            anchor = None
         expect_head = anchor["chain_head"] if anchor else None
     if expect_head is not None:
         if expect_head.strip().lower() == report.chain_head:
