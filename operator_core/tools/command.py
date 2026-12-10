@@ -12,6 +12,7 @@ from collections import deque
 from pathlib import Path
 
 from operator_core.path_jail import PathJailError, validate_path
+from operator_core.tools._proctree import ProcessTree, popen_flags
 from operator_core.tools.base import ToolResult
 
 # Error codes
@@ -286,16 +287,9 @@ def run_cmd(
     stdout_buf = OutputBuffer(max_output_bytes)
     stderr_buf = OutputBuffer(max_output_bytes)
 
-    # Process creation flags
-    creationflags = 0
-    start_new_session = False
-
-    if sys.platform == "win32":
-        # Windows: create new process group for tree kill
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        # Unix: start new session for process group
-        start_new_session = True
+    # Windowless, in its own group/session, and (Windows) started suspended so it can be
+    # placed in a kill-on-close job before it runs any code. See _proctree.
+    creationflags, start_new_session = popen_flags()
 
     try:
         proc = subprocess.Popen(
@@ -324,6 +318,8 @@ def run_cmd(
             duration_ms=int((time.monotonic() - start_time) * 1000),
         )
 
+    tree = ProcessTree(proc)
+
     # Start output reader threads
     stdout_thread = threading.Thread(
         target=_stream_reader,
@@ -348,26 +344,19 @@ def run_cmd(
     except subprocess.TimeoutExpired:
         timed_out = True
 
-        # Graceful termination attempt
-        try:
-            if sys.platform == "win32":
-                # Windows: send CTRL_BREAK_EVENT to process group
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-                kill_methods.append("ctrl_break")
-            else:
-                # Unix: SIGTERM
+        if sys.platform != "win32":
+            # Unix: SIGTERM first and give it a moment to clean up.
+            try:
                 proc.terminate()
                 kill_methods.append("SIGTERM")
-        except Exception:
-            pass
-
-        # Brief wait for graceful shutdown
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            # Force kill
-            force_methods = _kill_process_tree(proc)
-            kill_methods.extend(force_methods)
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        # (Windows children have no console, so there is no graceful signal to send.)
+        if proc.poll() is None:
+            kill_methods.extend(tree.kill_all())
+            if not tree.contained or proc.poll() is None:
+                kill_methods.extend(_kill_process_tree(proc))
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -377,19 +366,22 @@ def run_cmd(
         if proc.poll() is None:
             kill_failed = True
 
+    # No process outlives its command: background children (servers, daemons, a
+    # grandchild holding our pipe open) are killed here too.
+    tree.kill_all()
+
     # Wait for reader threads to finish
     stdout_thread.join(timeout=2)
     stderr_thread.join(timeout=2)
 
-    # Close streams
-    try:
-        proc.stdout.close()
-    except Exception:
-        pass
-    try:
-        proc.stderr.close()
-    except Exception:
-        pass
+    # Close streams, but never one whose reader is still blocked in read(): closing it
+    # would wait for that read, i.e. for whatever process still holds the pipe.
+    for thread, stream in ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)):
+        if not thread.is_alive():
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     # Get output
     stdout, stdout_truncated = stdout_buf.get_content()

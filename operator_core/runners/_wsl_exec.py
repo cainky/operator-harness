@@ -26,6 +26,10 @@ import os
 import subprocess
 import sys
 
+_SAFE_ENV = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    "TMPDIR", "EDITOR", "VISUAL",
+})
 
 def main():
     # type: () -> int
@@ -48,12 +52,10 @@ def main():
         sys.stderr.write("WSL_EXEC_ERROR: cwd is required\n")
         return 99
 
-    # Build environment
+    # Build environment from an allowlist, never the whole inherited environment.
+    env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV}
     if env_override:
-        env = os.environ.copy()
         env.update(env_override)
-    else:
-        env = None  # Use current environment
 
     # Change to working directory
     try:
@@ -74,6 +76,7 @@ def main():
         proc = subprocess.Popen(
             argv,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=None,  # Inherit - goes to our stdout
             stderr=None,  # Inherit - goes to our stderr
         )
