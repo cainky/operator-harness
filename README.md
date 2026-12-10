@@ -223,8 +223,20 @@ real signer can later run in a separate OS process without engine changes.
 - Policy: `do_not_pay` is a hard deny in every mode (even YOLO); `caution` always prompts (denied when non-interactive); `ok` is allowed, except Safe mode prompts.
 - Two caps: the engine tracks spend per run, and the wallet enforces its own cap independently.
 - Every attempt, including denied ones, writes a `spend` event (sanitized URL, verdict, policy decision, quoted/settled USD, network, pay_to, tx hash, settlement status). `operator-harness report` summarizes it.
-- `--spend-backend paycheck --paycheck-server /path/to/paycheck-mcp/dist/server.js` gets real pre-flight verdicts and prices from [paycheck-mcp](https://github.com/cainky/paycheck-mcp) (needs Node). The host then sends one unpaid request to each seller URL the model picks (private and non-resolving hosts are refused first, and the child process gets a scrubbed environment). **Settlement is still a mock**: no keys exist anywhere yet.
+- Optional real pre-flight checks with [paycheck-mcp](https://github.com/cainky/paycheck-mcp) (needs Node 18+). paycheck runs as a separate process; its answers are treated as untrusted text. See below.
 - Without `--max-spend-usd` nothing changes: no new tool, no new fields in `run.jsonl`. The budget and `spend` event are additive (minor-release) under the v1 contract.
+
+### Optional: real pre-flight checks with paycheck-mcp
+
+```bash
+git clone https://github.com/cainky/paycheck-mcp
+operator-harness run "buy the data from https://seller.example/api" \
+  --max-spend-usd 0.25 --spend-backend paycheck \
+  --paycheck-server paycheck-mcp/dist/server.js
+```
+
+The host sends one unpaid request to each seller URL the model picks (private and non-resolving hosts are refused first), and paycheck returns a verdict and a price. The child process gets a scrubbed environment. **Settlement is still a mock**: no keys exist anywhere yet. Do not install it with `npx paycheck-mcp`: that name on npm belongs to a different project.
+
 
 ## Security knobs
 
