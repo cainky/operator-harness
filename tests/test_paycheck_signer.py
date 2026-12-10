@@ -141,7 +141,7 @@ async def test_engine_end_to_end_with_policy_and_budget(ws, run_log):
     assert s._client._proc is None  # engine closed the paycheck subprocess
 
 
-REAL = Path(os.environ.get("PAYCHECK_MCP_SERVER", r"C:\Users\kylec\paycheck-mcp\dist\server.js"))
+REAL = Path(os.environ.get("PAYCHECK_MCP_SERVER", "paycheck-mcp/dist/server.js"))
 
 
 @pytest.mark.skipif(not REAL.is_file() or shutil.which("node") is None,
