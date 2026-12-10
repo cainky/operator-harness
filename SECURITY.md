@@ -80,6 +80,11 @@ When `--redact-artifacts` is enabled, Operator scrubs recognized credential patt
 | PEM private keys | `-----BEGIN RSA PRIVATE KEY-----` |
 | Connection strings | `postgresql://user:pass@host`, `mongodb://...` |
 | Bearer tokens | `Authorization: Bearer ...` |
+| PGP private key blocks | `-----BEGIN PGP PRIVATE KEY BLOCK-----` (with `Version:`/`Comment:` armor headers) |
+| URL credentials | `https://user:pass@host` (any scheme; only `user:pass` is replaced) |
+| Vendor tokens | Stripe `sk_live_`/`rk_live_`, npm `npm_`, GitLab `glpat-`, Hugging Face `hf_`, SendGrid `SG.` |
+| Other auth headers | `Authorization: Basic/token/Digest ...`, Azure `AccountKey=` / `SharedAccessKey=` |
+| Named secrets | `PASSWORD=`, `client_secret:`, `AUTH_TOKEN=` (12+ chars; names ending in password, secret, access_token, auth_token, refresh_token, private_key) |
 
 Redaction is applied in memory before the output is written to the run log or returned to the model. Nothing is written to `artifacts/` today.
 
