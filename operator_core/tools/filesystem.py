@@ -239,10 +239,17 @@ def read_file(
             truncated=truncated,
         )
 
-    except OSError as e:
+    except FileNotFoundError as e:
         return ReadResult(
             success=False,
             error_code=NOT_FOUND,
+            error_message=str(e),
+        )
+    except OSError as e:
+        # Exists but can't be read (permission, FIFO/device, ...): not "not found".
+        return ReadResult(
+            success=False,
+            error_code=IO_ERROR,
             error_message=str(e),
         )
 

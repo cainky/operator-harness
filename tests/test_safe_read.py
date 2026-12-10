@@ -82,6 +82,7 @@ def test_engine_read_file_on_fifo_returns_error(tmp_path):
     os.mkfifo(tmp_path / "pipe")
     result = _run_with_deadline(lambda: read_file("pipe", tmp_path))
     assert not result.success
+    assert result.error_code == "IO_ERROR"  # it exists; "NOT_FOUND" would mislead the model
 
 
 @posix_only

@@ -36,6 +36,8 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 
 `run --workspace` and `mcp-serve --sandbox-workspace` refuse a filesystem root, a system folder, your home folder, and any folder that contains your home folder. The denylist below guards the harness's file tools only: with the Docker runner or the MCP sandbox, the whole workspace is mounted into the container, and commands there can read every file in it. Point the workspace at a project folder.
 
+On Windows the path jail also refuses device names in any path component (`CON`, `NUL`, `AUX`, `PRN`, `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, also with an extension such as `nul.txt`): opening one reaches the device, not a file, so a write would report success while the data went nowhere (or to a port).
+
 ## Sensitive path protection
 
 Operator includes a built-in denylist of sensitive file patterns that are blocked by default, regardless of policy mode:
