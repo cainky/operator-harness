@@ -522,6 +522,16 @@ _UV_RUN_VALUE_OPTS = frozenset({
     "--reinstall-package", "--upgrade-package", "-P", "--config-setting", "-C",
     "--no-binary-package", "--no-build-package", "--allow-insecure-host",
 })
+# Known value-less flags: after these the next word is certainly the command.
+_LAUNCHER_FLAGS = frozenset({
+    "--frozen", "--locked", "--no-sync", "--isolated", "--no-project", "--all-extras",
+    "--no-dev", "--dev", "--active", "--no-active", "--exact", "--inexact", "--offline",
+    "--quiet", "-q", "--verbose", "-v", "--no-cache", "-n", "--native-tls", "--no-progress",
+    "--no-config", "--no-env-file", "--refresh", "--reinstall", "--upgrade", "-U",
+    "--all-packages", "--no-editable", "--compile-bytecode", "--script", "-s", "--gui-script",
+    "--no-build", "--no-binary", "--no-build-isolation", "--yes", "-y", "--no", "--no-install",
+    "--ignore-existing", "--prefer-offline", "--prefer-online", "--silent",
+})
 _NPX_VALUE_OPTS = frozenset({
     "-p", "--package", "--cache", "--userconfig", "--registry", "-w", "--workspace",
     "--loglevel", "--prefix",
@@ -536,52 +546,70 @@ _SEVERITY = {
 }
 
 
-def _after_options(args: list[str], value_opts: frozenset[str],
-                   shell_opts: frozenset[str] = frozenset()) -> list[str] | None:
-    """The command a launcher will start: args after its own options.
+def _launch_candidates(args: list[str], value_opts: frozenset[str],
+                       shell_opts: frozenset[str] = frozenset()) -> list[list[str]]:
+    """Every argv the launcher might start, given its arguments.
 
-    A shell-string option (npx -c "...") is returned as ["sh", "-c", value]; None
-    means the launcher starts nothing (e.g. bare `uv run`).
+    Options with a known value are skipped with their value. After an option we do
+    NOT know, the next word may be its value or the command, so both readings are
+    returned (the caller takes the strictest): an unlisted option can't hide the real
+    command. A shell-string option (npx -c "...") yields ["sh", "-c", value].
     """
+    out: list[list[str]] = []
     i = 0
+    prev_unknown_opt = False
     while i < len(args):
         a = args[i]
         if a == "--":
-            return args[i + 1:] or None
+            if args[i + 1:]:
+                out.append(args[i + 1:])
+            return out
         if a in shell_opts:
-            return ["sh", "-c", args[i + 1] if i + 1 < len(args) else ""]
+            out.append(["sh", "-c", args[i + 1] if i + 1 < len(args) else ""])
+            return out
         if any(a.startswith(o + "=") for o in shell_opts):
-            return ["sh", "-c", a.split("=", 1)[1]]
+            out.append(["sh", "-c", a.split("=", 1)[1]])
+            return out
         if a in value_opts:
             i += 2
+            prev_unknown_opt = False
             continue
+        if a in ("-m", "--module") and value_opts is _UV_RUN_VALUE_OPTS:
+            out.append(["python", "-m", *args[i + 1:]])  # uv run -m mod == python -m mod
+            return out
         if a.startswith("-"):
+            prev_unknown_opt = "=" not in a and a not in _LAUNCHER_FLAGS
             i += 1
             continue
-        return args[i:]
-    return None
+        out.append(args[i:])
+        if not prev_unknown_opt:
+            return out  # definitely the command; words after it are its arguments
+        prev_unknown_opt = False
+        i += 1  # this word may have been an option's value: also try the next one
+    return out
 
 
-def _launched_argv(argv: list[str]) -> list[str] | None:
-    """For a launcher (uv run, uv tool run, uvx, npx, npm exec/x), the argv it starts."""
+def _launched_argvs(argv: list[str]) -> list[list[str]]:
+    """For a launcher (uv run, uv tool run, uvx, npx, npm exec/x), the argv(s) it may start."""
     exe = _base_exe(argv[0])
     args = argv[1:]
-    inner: list[str] | None = None
+    cands: list[list[str]] = []
     if exe == "uv" and args:
         sub = args[0].lower()
         if sub == "run":
-            inner = _after_options(args[1:], _UV_RUN_VALUE_OPTS)
+            cands = _launch_candidates(args[1:], _UV_RUN_VALUE_OPTS)
         elif sub == "tool" and len(args) > 1 and args[1].lower() == "run":
-            inner = _after_options(args[2:], _UV_RUN_VALUE_OPTS)
+            cands = _launch_candidates(args[2:], _UV_RUN_VALUE_OPTS)
     elif exe == "uvx":
-        inner = _after_options(args, _UV_RUN_VALUE_OPTS)
+        cands = _launch_candidates(args, _UV_RUN_VALUE_OPTS)
     elif exe == "npx":
-        inner = _after_options(args, _NPX_VALUE_OPTS, _NPX_SHELL_OPTS)
+        cands = _launch_candidates(args, _NPX_VALUE_OPTS, _NPX_SHELL_OPTS)
     elif exe == "npm" and args and args[0].lower() in ("exec", "x"):
-        inner = _after_options(args[1:], _NPX_VALUE_OPTS, _NPX_SHELL_OPTS)
-    if inner and _base_exe(inner[0]) != "python" and inner[0].lower().endswith(".py"):
-        inner = ["python", *inner]  # `uv run script.py` runs it with python
-    return inner
+        cands = _launch_candidates(args[1:], _NPX_VALUE_OPTS, _NPX_SHELL_OPTS)
+    return [
+        ["python", *c] if _base_exe(c[0]) != "python" and c[0].lower().endswith(".py") else c
+        for c in cands
+    ]
 
 
 def classify_command(argv: list[str]) -> ClassificationResult:
@@ -594,10 +622,11 @@ def classify_command(argv: list[str]) -> ClassificationResult:
     outer = _classify_flat(argv)
     if not argv:
         return outer
-    inner_argv = _launched_argv(argv)
-    if not inner_argv:
+    candidates = _launched_argvs(argv)
+    if not candidates:
         return outer
-    inner = classify_command(inner_argv)
+    inner = max((classify_command(c) for c in candidates),
+                key=lambda r: _SEVERITY[r.category])
     if _SEVERITY[inner.category] <= _SEVERITY[outer.category]:
         return outer
     launcher = _base_exe(argv[0])
