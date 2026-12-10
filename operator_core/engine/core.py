@@ -570,20 +570,21 @@ Rules:
             # stays conservative, and flag the settlement as a mismatch.
             outcome = _spend.PayOutcome(_spend.STATUS_MISMATCH, settled_usd=quote.quoted_usd,
                                         error=f"signer error: {type(exc).__name__}")
-        status = outcome.status
-        settled = outcome.settled_usd if status in _spend.SPENT_STATUSES else 0.0
+        status, settled, tx_hash = _checked_outcome(outcome, quote)
         if status in _spend.SPENT_STATUSES:
             if _spend.to_micro(settled) != quoted_micro:
                 status = _spend.STATUS_MISMATCH
             self._stats.spend_micro += _spend.to_micro(settled)
         self._write_spend(tool_call, quote, decision, status,
-                          settled_usd=settled, tx_hash=outcome.tx_hash)
+                          settled_usd=settled, tx_hash=tx_hash)
         ok = status in (_spend.STATUS_MOCK, _spend.STATUS_SETTLED)
         return _spend.PaymentResult(
             success=ok,
             error_code=None if ok else "PAYMENT_FAILED",
-            error_message=None if ok else (outcome.error or f"settlement {status}"),
-            url=quote.url, settled_usd=settled, tx_hash=outcome.tx_hash,
+            error_message=None if ok else (
+                str(outcome.error)[:200] if isinstance(getattr(outcome, "error", None), str)
+                and outcome.error else f"settlement {status}"),
+            url=quote.url, settled_usd=settled, tx_hash=tx_hash,
             settlement_status=status, remaining_usd=self._remaining_spend(),
         )
 
@@ -1468,6 +1469,41 @@ def _summarize_args(args: dict[str, Any]) -> dict[str, Any]:
 
 
 MAX_CMD_TIMEOUT_S = 3600
+
+
+_KNOWN_STATUSES = frozenset({
+    _spend.STATUS_MOCK, _spend.STATUS_SETTLED, _spend.STATUS_FAILED,
+    _spend.STATUS_MISMATCH, _spend.STATUS_NOT_ATTEMPTED,
+})
+_MAX_TX_HASH = 200
+
+
+def _checked_outcome(outcome: Any, quote: Any) -> tuple[str, float, str | None]:
+    """(status, settled_usd, tx_hash) from a signer's report, read conservatively.
+
+    The signer may be another process. A report the engine cannot trust (an
+    unknown status, or a settled amount that is not a finite, non-negative number)
+    means money may have moved by an unknown amount: it is recorded as a mismatch
+    and charged at the quoted price, so the budget never grows back and the spend
+    event is always written.
+    """
+    status = getattr(outcome, "status", None)
+    settled = getattr(outcome, "settled_usd", None)
+    tx_hash = getattr(outcome, "tx_hash", None)
+    tx_hash = tx_hash[:_MAX_TX_HASH] if isinstance(tx_hash, str) else None
+
+    if not isinstance(status, str) or status not in _KNOWN_STATUSES:
+        return _spend.STATUS_MISMATCH, quote.quoted_usd, tx_hash
+    if status not in _spend.SPENT_STATUSES:
+        return status, 0.0, tx_hash
+    if (
+        isinstance(settled, bool)
+        or not isinstance(settled, (int, float))
+        or not math.isfinite(settled)
+        or settled < 0
+    ):
+        return _spend.STATUS_MISMATCH, quote.quoted_usd, tx_hash
+    return status, float(settled), tx_hash
 
 
 def _validate_run_cmd_args(cmd: Any, timeout_s: Any, cwd: Any) -> str | None:
