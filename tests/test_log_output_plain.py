@@ -61,3 +61,19 @@ def test_hostile_text_shown_visibly(hostile_runs, args):
     out = buf.getvalue()
     assert "[conceal]HIDDEN[/conceal]" in out
     assert "\\x1b[2Kerased" in out
+
+
+def test_provider_validate_error_printed_literally(monkeypatch):
+    buf = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=buf, force_terminal=True, width=300))
+
+    def boom(**kw):
+        raise RuntimeError("bad [/red] [conceal]x[/conceal] \x1b[2K")
+
+    monkeypatch.setattr("operator_core.provider.factory.create_provider", boom)
+    result = CliRunner().invoke(cli.app, ["provider-validate", "--provider", "ollama",
+                                          "--model", "x"])
+    out = buf.getvalue()
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert "[/red] [conceal]x[/conceal]" in out
+    assert "\x1b[2K" not in out

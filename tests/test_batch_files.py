@@ -22,6 +22,7 @@ INJECT = 'x"&shutdown /s /t 0&"'
 @pytest.mark.parametrize("exe", [
     "build.bat", "BUILD.CMD", "build.bat.", "build.bat ", "build.bat::$DATA",
     "scripts\\build.cmd", "./scripts/build.bat",
+    "C:build.bat", "c:BUILD.CMD", "D:sub/build.bat",  # drive-relative: still cmd.exe
 ])
 def test_batch_file_is_dangerous(exe):
     r = classify_command([exe, "test"])
@@ -125,3 +126,10 @@ def test_shim_leaves_other_commands_alone():
 
     assert _windows_node_shim(["git", "status"], None) == ["git", "status"]
     assert _windows_node_shim(["C:/x/npm", "i"], None) == ["C:/x/npm", "i"]
+
+
+def test_drive_relative_batch_injection_hard_denied():
+    # Found by review: "C:foo.bat" was cut to "c" at the colon, so the check missed it,
+    # while Windows ran C:foo.bat through cmd.exe and executed the injected command.
+    assert classify_command(["C:foo.bat", INJECT]).category == CommandCategory.HARD_DENY
+    assert classify_command(["C:shutdown.exe", "/s"]).category == CommandCategory.HARD_DENY

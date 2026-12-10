@@ -356,7 +356,7 @@ def check_mcp_deps() -> CheckResult:
             "MCP Deps",
             CheckStatus.SKIP,
             "Not installed (optional)",
-            "Install with: pip install operator[mcp]",
+            "Install with: pip install 'operator-harness[mcp]'",
         )
 
 

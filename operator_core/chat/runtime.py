@@ -122,7 +122,7 @@ class ChatRuntime:
         ):
             raise ChatError("temperature must be a finite number", code="INVALID_ARGS")
 
-        model_spec = self._build_model_spec(provider, model)
+        model_spec = self._complete_spec(self._build_model_spec(provider, model), provider, model)
         if model_spec is not None and model_spec not in self._allowed_specs:
             raise ChatError(
                 f"Model {model_spec!r} is not allowed on this server; allowed: "
@@ -264,6 +264,21 @@ class ChatRuntime:
         for provider, _ in self._providers.values():
             await provider.close()
         self._providers.clear()
+
+    def _complete_spec(
+        self, spec: str | None, provider: str | None, model: str | None
+    ) -> str | None:
+        """Fill a partial request from the server's default: with default
+        "ollama/llama3", model="llama3" means "ollama/llama3" and provider="ollama"
+        means "ollama/llama3"."""
+        if spec is None or "/" not in self._default_provider:
+            return spec
+        default_provider, default_model = self._default_provider.split("/", 1)
+        if provider is None and model is not None and "/" not in model:
+            return f"{default_provider}/{model}"
+        if model is None and provider is not None and "/" not in provider:
+            return f"{provider}/{default_model}"
+        return spec
 
     @staticmethod
     def _build_model_spec(provider: str | None, model: str | None) -> str | None:

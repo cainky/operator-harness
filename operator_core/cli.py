@@ -891,7 +891,7 @@ def mcp_serve(
         from operator_core.mcp.server import LOOPBACK_HOSTS, MCPServer
     except ImportError as e:
         typer.echo(
-            f"Error: MCP dependencies not installed. Run: pip install operator[mcp]\n{e}",
+            f"Error: MCP dependencies not installed. Run: pip install 'operator-harness[mcp]'\n{e}",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -1042,7 +1042,7 @@ def provider_validate(
         )
     except Exception as exc:
         if not json_output:
-            console.print(f"[red]Failed to create provider: {exc}[/red]")
+            console.print(Text(f"Failed to create provider: {visible_lines(str(exc))}", style="red"))
         raise typer.Exit(code=3)
 
     try:
@@ -1061,7 +1061,7 @@ def provider_validate(
         )
     except Exception as exc:
         if not json_output:
-            console.print(f"[red]Provider unreachable: {exc}[/red]")
+            console.print(Text(f"Provider unreachable: {visible_lines(str(exc))}", style="red"))
         raise typer.Exit(code=3)
     finally:
         asyncio.run(llm_provider.close())

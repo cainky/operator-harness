@@ -165,6 +165,19 @@ SHELL_EXECUTABLES = frozenset({
 _EXE_SUFFIXES = (".exe", ".com", ".bat", ".cmd")
 
 
+def _program_name(token: str) -> str:
+    """Lowercased file name Windows would actually run for a program token.
+
+    Drops directories, a drive prefix (drive-relative ``C:foo.bat`` runs foo.bat in
+    C:'s current directory), an NTFS stream suffix (``x.exe::$DATA``) and the trailing
+    dots/spaces Windows ignores. The executable suffix is kept.
+    """
+    name = token.replace("\\", "/").split("/")[-1].lower()
+    if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
+        name = name[2:]
+    return name.split(":", 1)[0].rstrip(" .")
+
+
 def _base_exe(token: str) -> str:
     """Lowercased basename of a command token, normalized the way Windows resolves it.
 
@@ -172,8 +185,7 @@ def _base_exe(token: str) -> str:
     stream for ``name:stream`` forms, so ``shutdown.exe.`` / ``shutdown `` /
     ``shutdown.exe::$DATA`` all start shutdown.exe. The executable suffix is removed.
     """
-    name = token.replace("\\", "/").split("/")[-1].lower()
-    name = name.split(":", 1)[0].rstrip(" .")
+    name = _program_name(token)
     for suffix in _EXE_SUFFIXES:
         if name.endswith(suffix):
             return name[: -len(suffix)].rstrip(" .")
@@ -429,9 +441,7 @@ _CMD_METACHARS = frozenset('&|<>^%!"\r\n')
 def _is_batch_file(token: str) -> bool:
     """Would Windows run this program token through cmd.exe? (case, trailing dots and
     spaces, and ::$DATA stream suffixes are normalized the way Windows does)."""
-    name = token.replace("\\", "/").split("/")[-1].lower()
-    name = name.split(":", 1)[0].rstrip(" .")
-    return name.endswith(_BATCH_SUFFIXES)
+    return _program_name(token).endswith(_BATCH_SUFFIXES)
 
 
 def _batch_position(argv: list[str], positions: set[int] | None = None) -> int | None:
