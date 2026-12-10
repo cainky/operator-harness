@@ -143,7 +143,7 @@ The Docker runner defaults to `--network none`, which blocks all network access 
 Found in review and deliberately left as documented limits rather than hidden:
 
 - **The command classifier is a speed bump, not a boundary.** Allowlisted interpreters (`python script.py`, `node app.js`, `npm run`, `cargo run`) run whatever code the model wrote into the workspace. Classification catches inline-code flags, shells, force pushes and similar, but only a container (`--runner docker`) contains what a command does.
-- **WSLRunner has no jail inside WSL.** Commands can reach `/mnt/c/...` and inherit the WSL environment. Treat it like NativeRunner.
+- **WSLRunner has no jail inside WSL.** Commands get a scrubbed environment but can reach `/mnt/c/...`. Treat it like NativeRunner.
 - **Redaction is per output chunk.** A secret split across two separate command outputs is not reassembled.
 - **Loop detection** catches the same step three times in a row and a 2-step cycle (A B A B A B) repeated three times, with identical arguments. Longer cycles are stopped by the failure and step budgets instead.
 - **Wall-time budget** is checked between steps, and each command's timeout is capped at the time left in the run, so a single command cannot carry the run past `--timeout`.
