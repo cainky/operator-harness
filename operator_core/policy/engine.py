@@ -232,7 +232,7 @@ class PolicyEngine:
             return self._resolve_decision(
                 PolicyDecision.PROMPT,
                 reason_codes,
-                f"Dangerous command detected: {' '.join(argv[:3])}{'...' if len(argv) > 3 else ''}. Allow?",
+                "Dangerous command detected. Allow?",
             )
 
         # ALLOWLISTED commands
@@ -241,7 +241,7 @@ class PolicyEngine:
                 return self._resolve_decision(
                     PolicyDecision.PROMPT,
                     reason_codes,
-                    f"Safe mode: Confirm command '{argv[0]}'?",
+                    "Safe mode: confirm command?",
                 )
             # YOLO and NORMAL allow allowlisted commands
             return PolicyResult(
@@ -260,12 +260,12 @@ class PolicyEngine:
             return self._resolve_decision(
                 PolicyDecision.PROMPT,
                 reason_codes,
-                f"Unknown command: {' '.join(argv[:3])}{'...' if len(argv) > 3 else ''}. Allow?",
+                "Unknown command. Allow?",
             )
 
         # Fallback (shouldn't reach here)
         return self._resolve_decision(
             PolicyDecision.PROMPT,
             reason_codes + ["fallback_prompt"],
-            f"Confirm command: {argv[0]}?",
+            "Confirm command?",
         )

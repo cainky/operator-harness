@@ -15,11 +15,13 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.text import Text
 
 from operator_core.engine import AgentEngine, BudgetConfig
 from operator_core.events import reset_event_counter
 from operator_core.paycheck_signer import PaycheckSigner
 from operator_core.policy import Mode, PolicyEngine
+from operator_core.policy.display import visible_lines
 from operator_core.provider.factory import create_provider
 from operator_core.run_log import RunLog
 from operator_core.runners import NativeRunner, Runner
@@ -160,6 +162,28 @@ def _generate_run_id() -> str:
     return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
 
 
+def _make_confirmation_callback(json_output: bool, out: Console):
+    """The approval prompt used by `run`."""
+
+    async def confirmation_callback(tool: str, message: str) -> bool:
+        if json_output:
+            # In JSON mode, emit prompt_skipped event to stdout
+            event = {
+                "event": "prompt_skipped",
+                "tool": tool,
+                "message": message,
+            }
+            print(json.dumps(event), flush=True)
+            return False
+
+        # Plain text only: model-chosen values must not be read as Rich markup.
+        out.print(Text(visible_lines(message), style="yellow"))
+        response = typer.prompt("Allow? (y/n)", default="n")
+        return response.lower() in ("y", "yes")
+
+    return confirmation_callback
+
+
 def _create_workspace(base: Path | None) -> Path:
     """Create or validate workspace directory."""
     if base:
@@ -263,22 +287,7 @@ async def _run_agent(
             else MockLedgerSigner(cap_usd=max_spend_usd)
         )
 
-    # Create confirmation callback for prompts
-    async def confirmation_callback(tool: str, message: str) -> bool:
-        if json_output:
-            # In JSON mode, emit prompt_skipped event to stdout
-            event = {
-                "event": "prompt_skipped",
-                "tool": tool,
-                "message": message,
-            }
-            print(json.dumps(event), flush=True)
-            return False
-
-        # Interactive mode - prompt user
-        console.print(f"[yellow]{message}[/yellow]")
-        response = typer.prompt("Allow? (y/n)", default="n")
-        return response.lower() in ("y", "yes")
+    confirmation_callback = _make_confirmation_callback(json_output, console)
 
     # Create engine
     engine = AgentEngine(

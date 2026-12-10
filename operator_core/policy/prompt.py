@@ -9,6 +9,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from operator_core.policy.display import visible, visible_lines
+
 
 class PromptResponse(str, Enum):
     """User response to an approval prompt."""
@@ -31,9 +33,9 @@ def _build_panel_content(
     """Build the content for the approval panel."""
     content = Text()
     content.append("Operation: ", style="bold")
-    content.append(f"{operation}\n")
+    content.append(f"{visible(operation)}\n")
     content.append("Details: ", style="bold")
-    content.append(f"{details}\n")
+    content.append(f"{visible_lines(details)}\n")
     content.append("Reason: ", style="bold")
     content.append(", ".join(reason_codes), style="yellow")
     return content

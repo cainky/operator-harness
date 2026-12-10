@@ -39,6 +39,7 @@ from operator_core.events import (
     ToolCallEvent,
     ToolResultEvent,
 )
+from operator_core.policy.display import content_preview, show_command, visible
 from operator_core.policy.engine import PolicyDecision, PolicyEngine
 from operator_core.provider import (
     FinishReason,
@@ -400,7 +401,8 @@ Rules:
         ]
 
     async def _policy_gate(
-        self, tool: str, policy_result: Any, default_prompt: str, noun: str
+        self, tool: str, policy_result: Any, default_prompt: str, noun: str,
+        details: str = "",
     ) -> tuple[str, str] | None:
         """Log a policy decision and resolve it (prompting if needed).
 
@@ -423,9 +425,12 @@ Rules:
         if decision == PolicyDecision.PROMPT:
             if not self.confirmation_callback:
                 return ("POLICY_DENIED", "Confirmation required but no callback available")
-            allowed = await self.confirmation_callback(
-                tool, policy_result.prompt_message or default_prompt
-            )
+            # The approver must see exactly what runs: the full, escaped details
+            # always follow the policy's one-line question.
+            message = policy_result.prompt_message or default_prompt
+            if details:
+                message = f"{message}\n{details}"
+            allowed = await self.confirmation_callback(tool, message)
             if not allowed:
                 return ("USER_DENIED", f"User denied {noun.lower()}")
         return None
@@ -549,8 +554,11 @@ Rules:
             if not self.confirmation_callback:
                 return denied("POLICY_DENIED", "Confirmation required but no callback available",
                               _spend.DECISION_DENY)
-            message = (f"Pay ${quote.quoted_usd:.4f} ({quote.network}) to {quote.pay_to} for "
-                       f"{quote.url}? Verdict: {quote.verdict}")
+            message = (f"Pay ${quote.quoted_usd:.4f} ({visible(quote.network)}) to "
+                       f"{visible(quote.pay_to)} for {visible(quote.url)}? "
+                       f"Verdict: {visible(quote.verdict)}")
+            if quote.findings:
+                message += "\nFindings: " + ", ".join(visible(f) for f in quote.findings)
             if not await self.confirmation_callback("x402_pay", message):
                 return denied("USER_DENIED", "User denied payment", _spend.DECISION_PROMPT_DENIED)
             decision = _spend.DECISION_PROMPT_APPROVED
@@ -758,6 +766,9 @@ Rules:
             blocked = await self._policy_gate(
                 "write_file", self.policy.check_filesystem_tool("write_file"),
                 "Allow write operation?", "Operation",
+                details=(f"Path: {visible(args.get('path', ''))}\n"
+                         f"Content ({len(str(args.get('content', '')))} characters):\n"
+                         f"{content_preview(args.get('content', ''))}"),
             )
             if blocked:
                 result = WriteResult(success=False, error_code=blocked[0], error_message=blocked[1])
@@ -780,6 +791,7 @@ Rules:
             blocked = await self._policy_gate(
                 "delete_file", self.policy.check_filesystem_tool("delete_file"),
                 "Allow delete operation?", "Operation",
+                details=f"Path: {visible(args.get('path', ''))}",
             )
             if blocked:
                 result = DeleteResult(success=False, error_code=blocked[0], error_message=blocked[1])
@@ -794,6 +806,8 @@ Rules:
             blocked = await self._policy_gate(
                 "apply_patch", self.policy.check_filesystem_tool("apply_patch"),
                 "Allow patch operation?", "Operation",
+                details=(f"Path: {visible(args.get('path', ''))}\n"
+                         f"Patch:\n{content_preview(args.get('patch', ''))}"),
             )
             if blocked:
                 result = ApplyPatchResult(
@@ -822,7 +836,8 @@ Rules:
             else:
                 blocked = await self._policy_gate(
                     "run_cmd", self.policy.check_command(cmd),
-                    f"Allow command: {' '.join(cmd)}?", "Command",
+                    "Allow command?", "Command",
+                    details=f"Command: {show_command(cmd)}\nIn: {visible(cwd_arg)}",
                 )
                 if blocked:
                     result = CmdResult(success=False, error_code=blocked[0], error_message=blocked[1])

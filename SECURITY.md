@@ -176,6 +176,10 @@ The workspace is bind-mounted read-write at `/workspace`. The container is reuse
 | **Normal** | Day-to-day work | Allow | Allow (allowlisted) | Prompt |
 | **YOLO** | Trusted automation | Allow | Allow | Prompt (denied when non-interactive) |
 
+### Approval prompts
+
+A prompt shows exactly what will happen: the full command (every argument, quoted) and its working directory, the path for writes, patches and deletes, the content or patch text (content longer than 2,000 characters is cut, and the prompt says how much is not shown), and the amount, network, recipient, URL and findings for payments. Every model-chosen value is printed as plain text, never as terminal markup, and control or invisible characters (escape sequences, carriage returns, newlines inside an argument, bidirectional overrides, zero-width characters) are shown as visible escapes such as `\x1b` or `\u202e`, so a model cannot hide or redraw part of a prompt.
+
 ### Hard-deny list
 
 Some executables are **always blocked** regardless of mode (`HARD_DENY_EXECUTABLES` in `operator_core/policy/classifier.py`):
