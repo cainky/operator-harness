@@ -308,7 +308,7 @@ The version is emitted in `run_start` events, reported by `operator-harness doct
 - Determinism tests (byte-identical output)
 - Crash recovery and timeout/taint tests
 - Concurrency smoke tests for sandbox serialization
-- Run log integrity verification (`operator-harness replay --verify`)
+- Run log integrity verification (`operator-harness replay --verify`): hash chain over run.jsonl, head printed at run end and anchored outside the workspace (`operator_core/chain.py`)
 
 ---
 

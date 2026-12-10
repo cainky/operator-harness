@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, TextIO
 
+from operator_core import chain as _chain
 from operator_core.events import BaseEvent
 
 
@@ -30,9 +31,12 @@ class RunLog:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(exist_ok=True)
 
-        # Create empty log file
+        # Create empty log file. The hash chain is kept in memory: it covers what the
+        # harness wrote, whatever later happens to the file (see operator_core.chain).
         self._log_path = self.run_dir / "run.jsonl"
         self._log_path.touch()
+        self._chain = _chain.genesis(run_id)
+        self._chained = 0
 
         # Write config if provided
         if config is not None:
@@ -47,12 +51,23 @@ class RunLog:
     def write(self, event: BaseEvent) -> None:
         """Append event to log file."""
         line = event.to_jsonl()
+        self._chain = _chain.extend(self._chain, line)
+        self._chained += 1
         with open(self._log_path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
             f.flush()
         if self._echo is not None:
             self._echo.write(line + "\n")
             self._echo.flush()
+
+    @property
+    def chain_head(self) -> str:
+        """Hex head of the hash chain over every event written so far."""
+        return self._chain.hex()
+
+    def seal(self) -> Path:
+        """Save the chain head as an anchor outside the workspace. Returns its path."""
+        return _chain.write_anchor(self.run_id, self.chain_head, self._chained, self._log_path)
 
     def write_artifact(self, name: str, content: bytes) -> Path:
         """Write artifact file and return path."""
