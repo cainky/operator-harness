@@ -53,7 +53,8 @@ class TestMcpServerEnvelope:
     def _client(self, token="tok"):
         rt = AsyncMock()
         return TestClient(MCPServer(runtime=rt, bearer_token=token).create_app(),
-                          raise_server_exceptions=False), {"Authorization": f"Bearer {token}"}
+                          raise_server_exceptions=False), {"Authorization": f"Bearer {token}",
+                                                           "Content-Type": "application/json"}
 
     def test_empty_bearer_token_rejected_at_construction(self):
         for bad in ("", "   "):

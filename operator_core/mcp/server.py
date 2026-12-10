@@ -99,6 +99,20 @@ class _RateLimiterPool:
             del self._buckets[k]
 
 
+def _host_name(host_header: str) -> str:
+    """Host header -> lowercase host name without port ("[::1]:8741" -> "::1")."""
+    h = host_header.strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end != -1 else h
+    if h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h
+
+
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
 # ---------------------------------------------------------------------------
 # MCP Server
 # ---------------------------------------------------------------------------
@@ -124,6 +138,8 @@ class MCPServer:
         rate_limit_rps: float = 10.0,
         rate_limit_burst: int = 20,
         max_request_bytes: int = 1_000_000,  # 1 MB
+        allowed_hosts: frozenset[str] | set[str] | None = None,
+        allowed_origins: frozenset[str] | set[str] = frozenset(),
     ) -> None:
         if runtime is None and sandbox is None:
             raise ValueError("At least one of runtime or sandbox must be provided")
@@ -143,6 +159,13 @@ class MCPServer:
             burst=rate_limit_burst,
         )
         self._max_request_bytes = max_request_bytes
+        # Browser defences. A web page can POST to a local server (a text/plain body
+        # needs no CORS preflight) and, via DNS rebinding, under a foreign Host name.
+        # None = no Host check (only safe when a bearer token is required).
+        self._allowed_hosts = (
+            None if allowed_hosts is None else frozenset(h.lower() for h in allowed_hosts)
+        )
+        self._allowed_origins = frozenset(o.rstrip("/").lower() for o in allowed_origins)
 
         # Build merged tool schemas and handler routing
         self._tool_schemas: list[dict] = []
@@ -176,6 +199,19 @@ class MCPServer:
 
     async def _handle_mcp(self, request: Request) -> Response:
         """Handle MCP JSON-RPC POST requests."""
+        # --- Browser checks (before auth: a page must not even probe tokens) ---
+        origin = request.headers.get("origin")
+        if origin is not None and origin.rstrip("/").lower() not in self._allowed_origins:
+            return JSONResponse({"error": "Origin not allowed"}, status_code=403)
+        if self._allowed_hosts is not None:
+            if _host_name(request.headers.get("host", "")) not in self._allowed_hosts:
+                return JSONResponse({"error": "Host not allowed"}, status_code=403)
+        media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if media_type != "application/json":
+            return JSONResponse(
+                {"error": "Content-Type must be application/json"}, status_code=415
+            )
+
         # --- Auth check ---
         client_key = "_anonymous"
         if self.bearer_token is not None:

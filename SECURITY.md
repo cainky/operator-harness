@@ -32,6 +32,10 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 | Output flooding | Ring buffer caps at 1MB per stream |
 | Container escape | Docker: `--cap-drop ALL`, `--no-new-privileges`, `--read-only`, `--network none` |
 
+## Workspace roots
+
+`run --workspace` and `mcp-serve --sandbox-workspace` refuse a filesystem root, a system folder, your home folder, and any folder that contains your home folder. The denylist below guards the harness's file tools only: with the Docker runner or the MCP sandbox, the whole workspace is mounted into the container, and commands there can read every file in it. Point the workspace at a project folder.
+
 ## Sensitive path protection
 
 Operator includes a built-in denylist of sensitive file patterns that are blocked by default, regardless of policy mode:
@@ -220,9 +224,18 @@ The MCP server (`operator-harness mcp-serve`) exposes chat completion and/or san
 
 ### Authentication
 
-- Bearer token auth required in production (`--token`)
-- Without a token, the server logs a warning and allows all requests
-- Tokens are compared in constant time with `hmac.compare_digest`
+- Binds 127.0.0.1 by default. `mcp-serve` refuses to start on any non-loopback address without a bearer token.
+- The token comes from `OPERATOR_HARNESS_MCP_TOKEN` (preferred) or `--token`; a command-line token is visible to other local users in the process list.
+- Without a token (loopback only), any local process can call the server, and the server prints a notice saying so.
+- Tokens are compared in constant time with `hmac.compare_digest`.
+
+### Browser requests
+
+A web page can send a POST to a local server: a `text/plain` body needs no CORS preflight, and DNS rebinding lets a page reach 127.0.0.1 under its own domain name. Before auth, the server refuses:
+
+- any request carrying an `Origin` header that is not allowed with `--allow-origin` (non-browser clients send none);
+- any `Content-Type` other than `application/json`;
+- when running without a token on loopback, any `Host` header other than `localhost`, `127.0.0.1` or `::1`.
 
 ### Rate limiting
 
