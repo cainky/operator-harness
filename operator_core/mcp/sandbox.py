@@ -23,6 +23,8 @@ from operator_core.path_jail import PathJailError, is_reparse_point, validate_pa
 from operator_core.redaction import Redactor
 from operator_core.runners.docker.runner import DockerRunner
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
+from operator_core.tools._safe_read import FileTooLargeError, read_regular_file
+from operator_core.tools.filesystem import MAX_PATCH_FILE_BYTES
 from operator_core.workspace_guard import dangerous_workspace_reason
 
 logger = logging.getLogger(__name__)
@@ -245,16 +247,13 @@ async def handle_sandbox_read(sandbox: SandboxManager, arguments: dict) -> dict:
             return _mcp_error(f"Path is a directory: {path}")
 
         try:
-            data = validated.read_bytes()
+            data = read_regular_file(validated, MAX_READ_BYTES)
+        except FileTooLargeError as e:
+            return _mcp_error(str(e), total_bytes=e.size)
         except OSError as e:
             return _mcp_error(f"Read error: {e}")
 
     total_bytes = len(data)
-    if total_bytes > MAX_READ_BYTES:
-        return _mcp_error(
-            f"File too large: {total_bytes} bytes (max {MAX_READ_BYTES})",
-            total_bytes=total_bytes,
-        )
 
     # Binary detection: NUL in first 8KB
     if b"\x00" in data[:8192]:
@@ -472,7 +471,9 @@ async def handle_sandbox_patch(sandbox: SandboxManager, arguments: dict) -> dict
             return _mcp_error(f"Path is a directory: {path}")
 
         try:
-            data = validated.read_bytes()
+            data = read_regular_file(validated, MAX_PATCH_FILE_BYTES)
+        except FileTooLargeError as e:
+            return _mcp_error(str(e), total_bytes=e.size)
         except OSError as e:
             return _mcp_error(f"Read error: {e}")
 

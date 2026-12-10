@@ -12,7 +12,11 @@ from pydantic import BaseModel
 
 from operator_core.path_jail import PathJailError, SensitivePathError, validate_path
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
+from operator_core.tools._safe_read import FileTooLargeError, read_regular_file
 from operator_core.tools.base import ToolResult
+
+# Largest file apply_patch will load (it holds the old and new text in memory).
+MAX_PATCH_FILE_BYTES = 4 * 1024 * 1024
 
 # Error codes
 NOT_FOUND = "NOT_FOUND"
@@ -174,29 +178,18 @@ def read_file(
         )
 
     try:
-        # Check the size from metadata first so a huge file is never loaded into memory
-        size_on_disk = validated_path.stat().st_size
-        if size_on_disk > max_bytes:
+        # Regular files only (a FIFO the model made would block forever), size checked
+        # on the open handle, never more than max_bytes + 1 read.
+        try:
+            data = read_regular_file(validated_path, max_bytes)
+        except FileTooLargeError as e:
             return ReadResult(
                 success=False,
                 error_code=TOO_LARGE,
-                error_message=f"File too large: {size_on_disk} bytes (max {max_bytes})",
-                total_bytes=size_on_disk,
+                error_message=str(e),
+                total_bytes=e.size,
             )
-
-        # Read file content (bounded: the file may have grown since the stat above)
-        with open(validated_path, "rb") as fh:
-            data = fh.read(max_bytes + 1)
         total_bytes = len(data)
-
-        # Check size limit
-        if total_bytes > max_bytes:
-            return ReadResult(
-                success=False,
-                error_code=TOO_LARGE,
-                error_message=f"File too large: {total_bytes} bytes (max {max_bytes})",
-                total_bytes=total_bytes,
-            )
 
         # Compute hash of full file
         content_hash = _compute_hash(data)
@@ -643,8 +636,13 @@ def apply_patch(
         )
 
     try:
-        # Read file content
-        data = validated_path.read_bytes()
+        data = read_regular_file(validated_path, MAX_PATCH_FILE_BYTES)
+    except FileTooLargeError as e:
+        return ApplyPatchResult(
+            success=False,
+            error_code=TOO_LARGE,
+            error_message=str(e),
+        )
     except OSError as e:
         return ApplyPatchResult(
             success=False,
