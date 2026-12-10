@@ -267,6 +267,7 @@ A web page can send a POST to a local server: a `text/plain` body needs no CORS 
 - Content-Length validation: rejects malformed, negative, or oversized values
 - Request body capped at 1MB
 - JSON parse errors return proper JSON-RPC error codes, not 500s
+- Non-finite numbers (including exponent overflow), unpaired Unicode surrogates, and invalid JSON-RPC envelopes are rejected before a tool runs. A malformed request ID cannot cause a write or model call followed by a response-serialization failure.
 
 ### Budget enforcement
 
