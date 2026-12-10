@@ -121,8 +121,9 @@ Operator validates paths before operations and checks for reparse points, but ca
 - Case-insensitive containment checks (Windows)
 - Atomic writes via `Path.replace()` semantics
 - Conservative denial of all suspicious path patterns
+- Reads open the final path without following a symlink and without blocking, accept only a regular file (never a FIFO or device the model created), and check the size on the open handle, so a swapped-in symlink, a pipe or a huge file cannot hang or exhaust the host process
 
-The Docker runner eliminates most TOCTOU concerns because the container's filesystem is the isolation boundary, not path validation.
+A symlink swapped into an intermediate directory between the check and the use is still not caught. Commands in the Docker runner act inside the container, but the harness's file tools (and the MCP sandbox's `sandbox_read`, `sandbox_write` and `sandbox_patch`) run on the host against files that code in the container can change, so this race applies to them too.
 
 ### Network isolation
 
