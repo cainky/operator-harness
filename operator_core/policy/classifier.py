@@ -510,7 +510,105 @@ def _resolve_executable(argv: list[str]) -> str | None:
         return None
 
 
+# Options that take a separate value, per launcher (anything else starting with "-"
+# is treated as a flag; "--opt=value" is always one token).
+_UV_RUN_VALUE_OPTS = frozenset({
+    "--with", "--with-editable", "--with-requirements", "--python", "-p", "--project",
+    "--directory", "--env-file", "--extra", "--group", "--only-group", "--no-group",
+    "--package", "--index", "--index-url", "--default-index", "--extra-index-url",
+    "--find-links", "-f", "--from", "--cache-dir", "--config-file", "--color",
+    "--python-platform", "--exclude-newer", "--prerelease", "--resolution",
+    "--index-strategy", "--keyring-provider", "--link-mode", "--refresh-package",
+    "--reinstall-package", "--upgrade-package", "-P", "--config-setting", "-C",
+    "--no-binary-package", "--no-build-package", "--allow-insecure-host",
+})
+_NPX_VALUE_OPTS = frozenset({
+    "-p", "--package", "--cache", "--userconfig", "--registry", "-w", "--workspace",
+    "--loglevel", "--prefix",
+})
+_NPX_SHELL_OPTS = frozenset({"-c", "--call"})
+
+_SEVERITY = {
+    CommandCategory.ALLOWLISTED: 0,
+    CommandCategory.UNKNOWN: 1,
+    CommandCategory.DANGEROUS: 2,
+    CommandCategory.HARD_DENY: 3,
+}
+
+
+def _after_options(args: list[str], value_opts: frozenset[str],
+                   shell_opts: frozenset[str] = frozenset()) -> list[str] | None:
+    """The command a launcher will start: args after its own options.
+
+    A shell-string option (npx -c "...") is returned as ["sh", "-c", value]; None
+    means the launcher starts nothing (e.g. bare `uv run`).
+    """
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return args[i + 1:] or None
+        if a in shell_opts:
+            return ["sh", "-c", args[i + 1] if i + 1 < len(args) else ""]
+        if any(a.startswith(o + "=") for o in shell_opts):
+            return ["sh", "-c", a.split("=", 1)[1]]
+        if a in value_opts:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return args[i:]
+    return None
+
+
+def _launched_argv(argv: list[str]) -> list[str] | None:
+    """For a launcher (uv run, uv tool run, uvx, npx, npm exec/x), the argv it starts."""
+    exe = _base_exe(argv[0])
+    args = argv[1:]
+    inner: list[str] | None = None
+    if exe == "uv" and args:
+        sub = args[0].lower()
+        if sub == "run":
+            inner = _after_options(args[1:], _UV_RUN_VALUE_OPTS)
+        elif sub == "tool" and len(args) > 1 and args[1].lower() == "run":
+            inner = _after_options(args[2:], _UV_RUN_VALUE_OPTS)
+    elif exe == "uvx":
+        inner = _after_options(args, _UV_RUN_VALUE_OPTS)
+    elif exe == "npx":
+        inner = _after_options(args, _NPX_VALUE_OPTS, _NPX_SHELL_OPTS)
+    elif exe == "npm" and args and args[0].lower() in ("exec", "x"):
+        inner = _after_options(args[1:], _NPX_VALUE_OPTS, _NPX_SHELL_OPTS)
+    if inner and _base_exe(inner[0]) != "python" and inner[0].lower().endswith(".py"):
+        inner = ["python", *inner]  # `uv run script.py` runs it with python
+    return inner
+
+
 def classify_command(argv: list[str]) -> ClassificationResult:
+    """Classify a command, including whatever a launcher (uv run, npx, ...) starts.
+
+    The stricter of the launcher's own classification and the launched command's
+    wins, so `uv run pytest` stays allowlisted but `uv run bash -c ...` is dangerous
+    and `uv run shutdown` is hard-denied.
+    """
+    outer = _classify_flat(argv)
+    if not argv:
+        return outer
+    inner_argv = _launched_argv(argv)
+    if not inner_argv:
+        return outer
+    inner = classify_command(inner_argv)
+    if _SEVERITY[inner.category] <= _SEVERITY[outer.category]:
+        return outer
+    launcher = _base_exe(argv[0])
+    return ClassificationResult(
+        category=inner.category,
+        reason_codes=[f"launched_by:{launcher}", *inner.reason_codes],
+        resolved_executable=outer.resolved_executable,
+    )
+
+
+def _classify_flat(argv: list[str]) -> ClassificationResult:
     """
     Classify a command based on its argv.
 

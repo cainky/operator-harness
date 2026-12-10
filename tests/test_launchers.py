@@ -1,0 +1,81 @@
+"""Commands started through an allowlisted launcher are classified too.
+
+Measured before the fix (normal mode): `uv run shutdown /s` and `npx shutdown` were
+ALLOWED (hard-deny bypass), `uv run bash -c ...`, `npm exec -- bash -c ...` and
+`npx -c "..."` ran with no prompt, and `uv run build.bat 'x"&calc&"'` reopened the
+batch-file injection. The classifier only looked at argv[0] = uv / npx / npm.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from operator_core.policy import Mode, PolicyEngine
+from operator_core.policy.classifier import CommandCategory, classify_command
+from operator_core.policy.engine import PolicyDecision
+
+HARD = CommandCategory.HARD_DENY
+DANGER = CommandCategory.DANGEROUS
+UNKNOWN = CommandCategory.UNKNOWN
+OK = CommandCategory.ALLOWLISTED
+
+
+@pytest.mark.parametrize("argv,expected", [
+    # hard-deny through a launcher
+    (["uv", "run", "shutdown", "/s"], HARD),
+    (["uv", "run", "--python", "3.12", "shutdown"], HARD),
+    (["uv", "tool", "run", "shutdown"], HARD),
+    (["uvx", "--from", "x", "reboot"], HARD),
+    (["npx", "shutdown"], HARD),
+    (["npx", "-y", "--package", "p", "shutdown"], HARD),
+    (["npm", "exec", "--", "shutdown"], HARD),
+    (["npm", "x", "diskpart"], HARD),
+    (["uv", "run", "build.bat", 'x"&calc&"'], HARD),
+    (["uv", "run", "npx", "shutdown"], HARD),  # nested launchers
+    # dangerous through a launcher
+    (["uv", "run", "bash", "-c", "rm -rf ~"], DANGER),
+    (["uv", "run", "python", "-c", "import os"], DANGER),
+    (["uv", "run", "cmd", "/c", "x"], DANGER),
+    (["uv", "run", "rm", "-rf", "build"], DANGER),
+    (["uv", "tool", "run", "curl", "http://x"], DANGER),
+    (["npx", "-c", "rm -rf /"], DANGER),
+    (["npx", "--call=rm -rf /"], DANGER),
+    (["npm", "exec", "-c", "whoami"], DANGER),
+    (["npm", "exec", "--", "bash", "-c", "x"], DANGER),
+    (["uv", "run", "git", "push", "--force"], DANGER),
+    # unknown programs through a launcher prompt like any unknown program
+    (["uv", "run", "mytool"], UNKNOWN),
+    (["npx", "-y", "rimraf", "/"], UNKNOWN),
+    # ordinary use is unchanged
+    (["uv", "run", "pytest", "-q"], OK),
+    (["uv", "run", "--with", "pytest-xdist", "pytest"], OK),
+    (["uv", "run", "script.py"], OK),
+    (["uv", "run", "ruff", "check", "."], OK),
+    (["uv", "run", "python", "manage.py", "test"], OK),
+    (["uv", "sync"], OK),
+    (["uv", "pip", "install", "requests"], OK),
+    (["uv", "run"], OK),
+    (["npm", "test"], OK),
+    (["npm", "run", "build"], OK),
+    (["npx", "tsc", "--noEmit"], UNKNOWN),
+])
+def test_launched_command_is_classified(argv, expected):
+    assert classify_command(argv).category == expected, (argv, classify_command(argv))
+
+
+def test_reason_names_the_launcher():
+    r = classify_command(["uv", "run", "shutdown"])
+    assert "launched_by:uv" in r.reason_codes
+    assert "hard_deny_executable:shutdown" in r.reason_codes
+
+
+@pytest.mark.parametrize("argv", [["uv", "run", "bash", "-c", "x"], ["npx", "-c", "x"]])
+def test_yolo_still_prompts_for_dangerous_launched_commands(argv):
+    p = PolicyEngine(mode=Mode.YOLO, interactive=True).check_command(argv)
+    assert p.decision == PolicyDecision.PROMPT
+
+
+@pytest.mark.parametrize("mode", [Mode.YOLO, Mode.NORMAL, Mode.SAFE])
+def test_hard_deny_through_launcher_in_every_mode(mode):
+    p = PolicyEngine(mode=mode, interactive=True).check_command(["uv", "run", "shutdown", "/s"])
+    assert p.decision == PolicyDecision.HARD_DENY
