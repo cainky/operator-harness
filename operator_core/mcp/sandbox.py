@@ -14,8 +14,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
-import sys
 import tempfile
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -25,6 +23,7 @@ from operator_core.path_jail import PathJailError, is_reparse_point, validate_pa
 from operator_core.redaction import Redactor
 from operator_core.runners.docker.runner import DockerRunner
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
+from operator_core.workspace_guard import dangerous_workspace_reason
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +38,6 @@ MAX_CMD_ITEMS = 32
 MAX_CMD_ITEM_LEN = 4096
 
 # Dangerous workspace roots (platform-specific)
-_DANGEROUS_ROOTS_POSIX = frozenset(
-    {"/", "/root", "/home", "/etc", "/var", "/tmp", "/usr", "/bin", "/sbin"}
-)
-_DANGEROUS_ROOTS_WIN = frozenset()  # Built dynamically from drive roots
-
-
 def _compute_hash(data: bytes) -> str:
     """SHA-256 truncated to 12 hex chars."""
     return hashlib.sha256(data).hexdigest()[:12]
@@ -98,27 +91,13 @@ class SandboxManager:
             raise ValueError(f"Workspace root is a symlink: {workspace}")
 
         self.workspace = workspace.resolve()
-        ws_str = str(self.workspace)
 
-        # Safety: reject dangerous roots (platform-aware)
-        if sys.platform == "win32":
-            # Reject drive roots (C:\, D:\) and Windows system dirs
-            ws_norm = os.path.normcase(ws_str)
-            if re.match(r"^[a-z]:\\?$", ws_norm):
-                raise ValueError(f"Refusing dangerous workspace root: {ws_str}")
-            win_dangerous = {
-                os.path.normcase(p)
-                for p in [
-                    os.environ.get("SYSTEMROOT", r"C:\Windows"),
-                    os.environ.get("PROGRAMFILES", r"C:\Program Files"),
-                    os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
-                ]
-            }
-            if ws_norm in win_dangerous:
-                raise ValueError(f"Refusing dangerous workspace root: {ws_str}")
-        else:
-            if ws_str in _DANGEROUS_ROOTS_POSIX:
-                raise ValueError(f"Refusing dangerous workspace root: {ws_str}")
+        # Safety: the whole workspace is mounted into the container, where the
+        # sensitive-path denylist does not apply. Refuse roots, system folders and
+        # the home folder (or anything above it).
+        reason = dangerous_workspace_reason(self.workspace)
+        if reason:
+            raise ValueError(f"Refusing dangerous workspace root: {self.workspace} ({reason})")
 
         self.workspace.mkdir(parents=True, exist_ok=True)
 

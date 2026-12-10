@@ -184,17 +184,19 @@ operator-harness replay 20261210_143022_a1b2c3
 ### Start the MCP server
 
 ```bash
-operator-harness mcp-serve --token mysecret --model ollama/qwen2.5-coder:14b
+operator-harness mcp-serve --model ollama/qwen2.5-coder:14b
 ```
+
+This listens on 127.0.0.1 only. To serve other machines, set a token in `OPERATOR_HARNESS_MCP_TOKEN` and pass `--host`; without a token a non-loopback bind is refused.
 
 ### Use with a different provider
 
 ```bash
 # OpenAI
-operator-harness mcp-serve --token mysecret --model openai/gpt-4o --api-key sk-...
+operator-harness mcp-serve --model openai/gpt-4o --api-key sk-...
 
 # Anthropic
-operator-harness mcp-serve --token mysecret --model anthropic/claude-3-5-sonnet --api-key sk-ant-...
+operator-harness mcp-serve --model anthropic/claude-3-5-sonnet --api-key sk-ant-...
 ```
 
 ### Connect from Claude Code
@@ -280,7 +282,12 @@ mkdir -p ~/operator-sandbox
 python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-Save the output — you'll need it for both the server and client config.
+Save the output — you'll need it for both the server and client config. Put it in a file only your user can read, so it never appears on a command line:
+
+```bash
+printf 'OPERATOR_HARNESS_MCP_TOKEN=%s\n' "<token>" | sudo tee /etc/operator-mcp.env >/dev/null
+sudo chmod 600 /etc/operator-mcp.env   # systemd reads it as root
+```
 
 ### 5) Create systemd service
 
@@ -297,10 +304,10 @@ Type=simple
 User=your-user
 Group=your-user
 WorkingDirectory=/home/your-user/operator
+EnvironmentFile=/etc/operator-mcp.env
 Environment=PATH=/home/your-user/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/home/your-user/.local/bin/uv run operator-harness mcp-serve \
   --sandbox-workspace /home/your-user/operator-sandbox \
-  --token YOUR_TOKEN_HERE \
   --host 0.0.0.0 \
   --port 8741
 Restart=on-failure
@@ -372,4 +379,4 @@ See `SECURITY.md` for the full Docker security defaults and supported configurat
 3. **Set appropriate timeouts**: Long-running tests need `--timeout 600` or more
 4. **Review run logs**: Check `tool_result` events in `run.jsonl` when commands fail
 5. **Use JSON output in scripts**: `--json` gives machine-parseable output
-6. **MCP server auth**: Always use `--token` in production to prevent unauthorized access
+6. **MCP server auth**: The server is loopback-only unless you set `OPERATOR_HARNESS_MCP_TOKEN` and `--host`

@@ -376,22 +376,25 @@ ollama serve
 
 Operator includes an MCP (Model Context Protocol) server that exposes chat completions and/or sandbox tools, allowing other AI agents (like Claude Code) to use your local LLMs and get a sandboxed workspace.
 
+The server listens on 127.0.0.1 by default. Binding any other address (`--host 0.0.0.0`) requires a bearer token; pass it in the `OPERATOR_HARNESS_MCP_TOKEN` environment variable rather than `--token`, because command lines are visible to other local users. Requests with a browser `Origin` header (unless allowed with `--allow-origin`) or a non-JSON content type are refused, so a web page cannot drive the server.
+
 ### Chat mode (LLM proxy)
 
 ```bash
-operator-harness mcp-serve --token YOUR_SECRET --model ollama/qwen2.5-coder:14b
+export OPERATOR_HARNESS_MCP_TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+operator-harness mcp-serve --model ollama/qwen2.5-coder:14b
 ```
 
 ### Sandbox mode (Claude Code workspace)
 
 ```bash
-operator-harness mcp-serve --token YOUR_SECRET --sandbox-workspace /opt/operator/sandbox
+operator-harness mcp-serve --sandbox-workspace /opt/operator/sandbox
 ```
 
 ### Both (chat + sandbox)
 
 ```bash
-operator-harness mcp-serve --token YOUR_SECRET \
+operator-harness mcp-serve \
   --model ollama/qwen2.5-coder:14b \
   --sandbox-workspace /opt/operator/sandbox
 ```
@@ -442,20 +445,23 @@ See `docs/usage.md` for a full deployment walkthrough.
 
 ### Features
 
-- **Bearer token auth** (required in production)
+- **Loopback by default**; any other bind address requires a bearer token
+- **Bearer token auth** (`OPERATOR_HARNESS_MCP_TOKEN` or `--token`), compared in constant time
+- **Browser guard**: foreign `Origin`, non-JSON `Content-Type` and (tokenless loopback) foreign `Host` headers are refused, which blocks cross-site requests and DNS rebinding
 - **Per-client rate limiting** (token bucket, keyed by client)
 - **Three-layer budget enforcement**: per-request (byte cap), per-session (token + turn caps), per-provider (rolling token cap with planned-spend pre-check)
 - **Context management**: deterministic message pruning (keeps system + most recent N messages), token budget trimming
 - **Session bounds**: max 200 sessions, 24h TTL, LRU eviction with deterministic tie-breaking
 - **Sandbox serialization**: asyncio.Lock prevents interleaved writes and race conditions
-- **Workspace safety**: symlink rejection, dangerous root rejection (platform-aware)
+- **Workspace safety**: symlink rejection; roots, system folders and your home folder (or anything above it) are refused as workspaces
 
 ### Server options
 
 ```
 --port              Server port (default: 8741)
---host              Bind address (default: 0.0.0.0)
---token             Bearer token for auth
+--host              Bind address (default: 127.0.0.1; anything else needs a token)
+--token             Bearer token (env: OPERATOR_HARNESS_MCP_TOKEN, preferred)
+--allow-origin      Browser origin allowed to call the server (repeatable)
 --model             Default model (enables chat tools)
 --base-url          Override provider base URL
 --api-key           API key for provider

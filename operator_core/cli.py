@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import math
@@ -23,6 +24,7 @@ from operator_core.provider.factory import create_provider
 from operator_core.run_log import RunLog
 from operator_core.runners import NativeRunner, Runner
 from operator_core.spend import MockLedgerSigner, SignerBackend
+from operator_core.workspace_guard import dangerous_workspace_reason
 
 log = logging.getLogger(__name__)
 
@@ -160,8 +162,15 @@ def _generate_run_id() -> str:
 
 def _create_workspace(base: Path | None) -> Path:
     """Create or validate workspace directory."""
-    if base is not None:
+    if base:
         workspace = Path(base).resolve()
+        reason = dangerous_workspace_reason(workspace)
+        if reason:
+            typer.echo(
+                f"Error: refusing workspace {workspace}: {reason}. Use a project folder.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
         workspace.mkdir(parents=True, exist_ok=True)
         return workspace
 
@@ -786,12 +795,31 @@ def doctor(
         raise typer.Exit(code=1)
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip().strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
 @app.command(name="mcp-serve")
 def mcp_serve(
     port: int = typer.Option(8741, "--port", "-p", help="Server port"),
-    host: str = typer.Option("0.0.0.0", "--host", help="Bind address"),
+    host: str = typer.Option(
+        "127.0.0.1", "--host",
+        help="Bind address (default loopback). Any other address requires a token.",
+    ),
     token: str | None = typer.Option(
-        None, "--token", help="Bearer token for auth (required in production)"
+        None, "--token", envvar="OPERATOR_HARNESS_MCP_TOKEN",
+        help="Bearer token (prefer the OPERATOR_HARNESS_MCP_TOKEN env var: "
+             "command lines are visible to other local users)",
+    ),
+    allow_origin: list[str] = typer.Option(
+        [], "--allow-origin",
+        help="Browser origin allowed to call the server (repeatable). "
+             "Requests carrying any other Origin header are refused.",
     ),
     model: str | None = typer.Option(
         None, "--model", "-m", help="Default model (enables chat tools)"
@@ -837,7 +865,7 @@ def mcp_serve(
 ) -> None:
     """Start the MCP server exposing chat and/or sandbox tools."""
     try:
-        from operator_core.mcp.server import MCPServer
+        from operator_core.mcp.server import LOOPBACK_HOSTS, MCPServer
     except ImportError as e:
         typer.echo(
             f"Error: MCP dependencies not installed. Run: pip install operator[mcp]\n{e}",
@@ -853,8 +881,18 @@ def mcp_serve(
     log_level = logging.DEBUG if log_prompts else logging.INFO
     logging.basicConfig(level=log_level, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
+    loopback = _is_loopback_host(host)
+    if not token and not loopback:
+        typer.echo(
+            f"Error: --host {host} exposes the server beyond this machine; "
+            "a bearer token is required (--token or OPERATOR_HARNESS_MCP_TOKEN).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     if not token:
-        console.print("[yellow]Warning: No bearer token set. Use --token for production.[/yellow]")
+        console.print(
+            "[yellow]No bearer token: any local process can call this server.[/yellow]"
+        )
 
     # Must enable at least one of chat or sandbox
     if model is None and sandbox_workspace is None:
@@ -901,6 +939,10 @@ def mcp_serve(
         sandbox=sandbox,
         bearer_token=token,
         rate_limit_rps=rate_limit,
+        # Loopback without a token: pin the Host header so a DNS-rebinding page
+        # can't reach the server under its own domain name.
+        allowed_hosts=None if token else LOOPBACK_HOSTS | {host.lower()},
+        allowed_origins=set(allow_origin),
     )
 
     app_instance = server.create_app()
