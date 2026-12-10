@@ -170,3 +170,10 @@ def test_cli_prints_head_and_verify_detects_tampering(tmp_path):
     bad = runner.invoke(app, ["replay", run_dir.name, "--verify", "--runs-dir", runs])
     assert bad.exit_code == 1
     assert "DOES NOT match" in bad.output
+
+
+def test_renamed_run_directory_still_verifies(tmp_path):
+    log = _sealed_log(tmp_path)
+    moved = log.run_dir.rename(log.run_dir.parent / "archived-copy")
+    report = verify_run(moved)
+    assert report.chain_status == "verified" and report.ok

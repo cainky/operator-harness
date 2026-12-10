@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 from functools import lru_cache
 
+from operator_core import _subproc
+
 
 class WSLPathError(Exception):
     """Error translating paths between Windows and WSL."""
@@ -38,7 +40,7 @@ def windows_abs_to_wsl(path_str: str, distro: str | None = None) -> str:
     cmd += ["--", "wslpath", "-a", "-u", path_normalized]
 
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             cmd,
             capture_output=True,
             text=True,
@@ -83,7 +85,7 @@ def wsl_to_windows_abs(wsl_path: str, distro: str | None = None) -> str:
     cmd += ["--", "wslpath", "-a", "-w", wsl_path]
 
     try:
-        result = subprocess.run(
+        result = _subproc.run(
             cmd,
             capture_output=True,
             text=True,
