@@ -191,6 +191,8 @@ Some executables are **always blocked** regardless of mode (`HARD_DENY_EXECUTABL
 
 Hard-deny also applies after wrapper commands (`env`, `nohup`, `timeout`, `nice`, `xargs`, `find -exec`, `start`, `cmd /c`) and to Windows name variants (trailing dot or space, `.exe` suffix, `::$DATA`).
 
+Batch files (`.bat`, `.cmd`, in any spelling Windows accepts) run through `cmd.exe`, which re-parses their arguments; Python does not escape them for it, so an argument like `x"&shutdown /s&"` would start a second command. Naming a batch file is classified dangerous (it always prompts, even in YOLO), and a batch file with any of ``& | < > ^ % ! "`` or a newline in a later argument is hard-denied. `npm` and `npx` on Windows run as `node npm-cli.js` / `node npx-cli.js`, so they never go through `cmd.exe`.
+
 `rm -rf /` and the fork bomb are not hard-deny. They are classified dangerous: they always prompt, and are denied in non-interactive runs.
 
 ### Process handling

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -220,6 +221,36 @@ def _kill_process_tree(proc: subprocess.Popen) -> list[str]:
     return methods_used
 
 
+_NODE_SHIMS = {"npm": "npm-cli.js", "npx": "npx-cli.js"}
+
+
+def _windows_node_shim(cmd: list[str], path: str | None) -> list[str]:
+    """On Windows, run npm/npx as `node <npm>/bin/npm-cli.js ...`.
+
+    npm and npx ship as .cmd shims, which CreateProcess cannot start by bare name
+    ("Command not found") and which would run through cmd.exe, re-parsing the
+    model's arguments. Calling node directly is what the shim does, minus cmd.exe.
+    """
+    if sys.platform != "win32" or not cmd:
+        return cmd
+    token = cmd[0]
+    if "/" in token or "\\" in token:
+        return cmd
+    name = token.lower().rstrip(" .")
+    if name.endswith(".cmd"):
+        name = name[:-4]
+    script = _NODE_SHIMS.get(name)
+    if script is None:
+        return cmd
+    node = shutil.which("node", path=path)
+    if node is None:
+        return cmd
+    cli = Path(node).parent / "node_modules" / "npm" / "bin" / script
+    if not cli.is_file():
+        return cmd
+    return [node, str(cli), *cmd[1:]]
+
+
 def run_cmd(
     cmd: list[str],
     workspace_root: Path,
@@ -287,6 +318,8 @@ def run_cmd(
     # Set up output buffers
     stdout_buf = OutputBuffer(max_output_bytes)
     stderr_buf = OutputBuffer(max_output_bytes)
+
+    cmd = _windows_node_shim(cmd, env.get("PATH"))
 
     # Windowless, in its own group/session, and (Windows) started suspended so it can be
     # placed in a kill-on-close job before it runs any code. See _proctree.
