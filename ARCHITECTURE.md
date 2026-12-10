@@ -34,7 +34,7 @@ It supports:
 
 4. **Auditability**
    - Event-sourced logs
-   - Explicit CompactionEvent, ErrorEvent, ToolEvent
+   - Explicit CompactionEvent, ErrorEvent, ToolCallEvent, ToolResultEvent
    - Deterministic outputs for identical inputs
 
 ---
@@ -209,7 +209,7 @@ Strict `>` semantics: exactly at threshold does not trigger.
 
 ```bash
 operator-harness run "task" --runner docker
-operator-harness run "task" --ci   # Forces docker + safe mode + tight budgets
+operator-harness run "task" --ci   # docker (unless --runner is set) + safe mode + JSON output + tight budgets
 ```
 
 ---
@@ -301,7 +301,7 @@ The version is emitted in `run_start` events, reported by `operator-harness doct
 
 ## Testing
 
-- ~1000 tests total
+- 1,300+ tests total
 - 76+ adversarial security tests (path fuzzing, policy bypass, prompt injection)
 - Provider conformance harness (`operator-harness provider-validate`)
 - Docker integration tests auto-skip if unavailable
