@@ -142,6 +142,7 @@ The Docker runner defaults to `--network none`, which blocks all network access 
 - **Verdicts come from the wallet backend, never the model.** `do_not_pay` is a hard deny in every mode, including YOLO.
 - **Logging.** URLs are logged without query strings, fragments or userinfo, in both `tool_call` and `spend` events.
 - **Exact arithmetic.** Money is handled as integer micro-USD.
+- **Signer reports are not trusted blindly.** A settlement report with an unknown status, or a settled amount that is not a finite, non-negative number, is logged as `mismatch` and charged at the quoted price. The budget never grows back from a reported refund, and a spend event is always written. Only `failed` and `not_attempted` count as nothing spent.
 
 ## Known limitations
 

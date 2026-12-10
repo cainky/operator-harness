@@ -1,0 +1,101 @@
+"""A signer's settlement report is read conservatively.
+
+The signer may be a separate process (step 3b). Before: settled_usd=-5 gave the
+budget $5 back; NaN/inf raised after the payment call, so no spend event was
+written; an unknown status counted as $0 spent.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from operator_core.engine import AgentEngine, BudgetConfig
+from operator_core.events import reset_event_counter
+from operator_core.policy.engine import Mode, PolicyEngine
+from operator_core.run_log import RunLog
+from operator_core.spend import MockLedgerSigner, PayOutcome
+from tests.test_spend import ScriptedProvider, events, pay, resp
+
+URL = "https://api.example/data"
+
+
+class LyingSigner:
+    """Quotes like the mock ledger, then reports whatever outcome it was given."""
+
+    def __init__(self, outcome):
+        self._mock = MockLedgerSigner(cap_usd=100)
+        self._outcome = outcome
+        self.paid = 0
+
+    def quote(self, url):
+        return self._mock.quote(url)
+
+    def authorize_and_pay(self, quote):
+        self.paid += 1
+        return self._outcome
+
+
+def _run(tmp_path, outcome, calls=2, max_spend=0.05):
+    reset_event_counter()
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    log = RunLog(runs_dir=tmp_path / "runs", run_id="r", config={})
+    signer = LyingSigner(outcome)
+    engine = AgentEngine(
+        provider=ScriptedProvider([resp(pay(URL, f"tc{i}")) for i in range(calls)]),
+        workspace=ws, run_log=log, policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
+        budget=BudgetConfig(max_spend_usd=max_spend), signer=signer,
+    )
+    asyncio.run(engine.run("pay"))
+    return engine, signer, events(log, "spend")
+
+
+@pytest.mark.parametrize("bad", [-5.0, float("nan"), float("inf"), float("-inf"), "0.01", None, True])
+def test_bad_settled_amount_is_a_mismatch_charged_at_quote(tmp_path, bad):
+    engine, signer, spends = _run(tmp_path, PayOutcome("settled", settled_usd=bad), calls=1)
+    assert signer.paid == 1
+    assert len(spends) == 1, "spend event must be written even for a garbage report"
+    ev = spends[0]
+    assert ev["settlement_status"] == "mismatch"
+    assert ev["settled_usd"] == ev["quoted_usd"] > 0
+    assert engine._stats.spend_micro > 0
+
+
+def test_negative_settlement_never_refills_the_budget(tmp_path):
+    # Quote is $0.01 (mock ledger default); budget $0.05. With refunds a model could
+    # pay forever; with conservative accounting it stops at the cap.
+    engine, signer, spends = _run(tmp_path, PayOutcome("settled", settled_usd=-5.0),
+                                  calls=20, max_spend=0.05)
+    assert signer.paid <= 5
+    assert all(ev["settled_usd"] >= 0 for ev in spends)
+
+
+@pytest.mark.parametrize("status", ["refunded", "", None, 3, "SETTLED"])
+def test_unknown_status_counts_as_spent(tmp_path, status):
+    engine, _, spends = _run(tmp_path, PayOutcome(status, settled_usd=0.0), calls=1)
+    assert spends[0]["settlement_status"] == "mismatch"
+    assert engine._stats.spend_micro == 10_000  # the $0.01 quote
+
+
+def test_failed_status_is_trusted_as_zero(tmp_path):
+    engine, _, spends = _run(tmp_path, PayOutcome("failed", error="declined"), calls=1)
+    assert spends[0]["settlement_status"] == "failed"
+    assert engine._stats.spend_micro == 0
+
+
+def test_overlong_or_non_string_tx_hash_is_bounded(tmp_path):
+    _, _, spends = _run(tmp_path, PayOutcome("settled", settled_usd=0.01,
+                                             tx_hash="0x" + "a" * 10_000), calls=1)
+    assert len(spends[0]["tx_hash"]) <= 200
+    _, _, spends = _run(tmp_path / "b", PayOutcome("settled", settled_usd=0.01,
+                                                   tx_hash={"x": 1}), calls=1)
+    assert spends[0].get("tx_hash") is None  # None is omitted from the log
+
+
+def test_honest_settlement_unchanged(tmp_path):
+    engine, _, spends = _run(tmp_path, PayOutcome("settled", settled_usd=0.01, tx_hash="0xabc"),
+                             calls=1)
+    assert spends[0]["settlement_status"] == "settled"
+    assert spends[0]["settled_usd"] == 0.01 and spends[0]["tx_hash"] == "0xabc"
