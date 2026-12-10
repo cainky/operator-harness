@@ -153,6 +153,9 @@ def _compute_tool_call_hash(tool_name: str, args: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
+_LOOP_WINDOW = 6  # enough for 3 repetitions of a 2-step cycle
+
+
 class AgentEngine:
     """Agent engine that orchestrates the step loop."""
 
@@ -211,7 +214,7 @@ class AgentEngine:
         self._state = EngineState.INIT
         self._stats = EngineStats()
         self._messages: list[Message] = []
-        self._recent_tool_hashes: list[str] = []  # Last 3 for loop detection
+        self._recent_tool_hashes: list[str] = []  # Last _LOOP_WINDOW steps
         self._exit_code: ExitCode | None = None
         self._budget_reason: str | None = None
         self._final_message: str | None = None
@@ -629,7 +632,7 @@ Rules:
     def _detect_loop(self, tool_calls: list[ToolCall]) -> bool:
         """Check if we're in a tool call loop.
 
-        Detects if the same tool call pattern appears 3 times consecutively.
+        Detects the same step 3 times in a row, or a 2-step cycle repeated 3 times.
 
         Args:
             tool_calls: List of tool calls to check.
@@ -647,16 +650,15 @@ Rules:
         )
         current_hash = hashlib.sha256(combined.encode()).hexdigest()[:16]
 
-        # Add to recent hashes
+        # A loop is the same step 3 times in a row (A A A) or the same 2-step cycle 3
+        # times in a row (A B A B A B). Arguments must match exactly, so a model that
+        # is making progress (different paths, edits, commands) never trips this.
         self._recent_tool_hashes.append(current_hash)
-
-        # Keep only last 3
-        if len(self._recent_tool_hashes) > 3:
-            self._recent_tool_hashes.pop(0)
-
-        # Check if all 3 are the same
-        if len(self._recent_tool_hashes) == 3:
-            if len(set(self._recent_tool_hashes)) == 1:
+        del self._recent_tool_hashes[:-_LOOP_WINDOW]
+        recent = self._recent_tool_hashes
+        for period in (1, 2):
+            window = recent[-3 * period:]
+            if len(window) == 3 * period and window == window[:period] * 3:
                 return True
 
         return False
