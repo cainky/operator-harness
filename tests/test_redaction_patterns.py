@@ -80,3 +80,82 @@ def test_ordinary_text_is_untouched():
     text = "task-force skill sk-learn bearer of news; api key rotation postgresql is a database"
     out, counts = redact(text)
     assert out == text and counts == {}
+
+
+# --- Round 2: formats measured as leaking before (each failed on 74ce632) -----------
+
+PGP_BODY = "lQOYBGJ4abc" + "A1b2C3d4E5" * 40 + "=ab12"
+
+
+@pytest.mark.parametrize("header", [
+    "Version: GnuPG v2.0.22 (GNU/Linux)",
+    "Comment: Alice's key.",
+    "Charset: UTF-8",
+])
+def test_pgp_private_key_blocks_with_armor_headers(header):
+    block = (
+        f"-----BEGIN PGP PRIVATE KEY BLOCK-----\n{header}\n\n{PGP_BODY}\n"
+        "-----END PGP PRIVATE KEY BLOCK-----"
+    )
+    out, counts = redact(f"x\n{block}\ny")
+    assert counts.get("PGP_BLOCK", 0) + counts.get("PEM", 0) == 1  # whichever matches first
+    assert PGP_BODY[:40] not in out and header not in out
+    assert out.startswith("x\n") and out.endswith("\ny")
+
+
+@pytest.mark.parametrize("secret,label", [
+    ("sk_live_" + "A1b2C3d4E5f6G7h8I9j0K1l2", "VENDOR_TOKEN"),
+    ("rk_live_" + "A1b2C3d4E5f6G7h8I9j0K1l2", "VENDOR_TOKEN"),
+    ("npm_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "VENDOR_TOKEN"),
+    ("glpat-" + "A1b2C3d4E5f6G7h8I9j0", "VENDOR_TOKEN"),
+    ("hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7", "VENDOR_TOKEN"),
+    ("SG." + "A1b2C3d4E5f6G7h8I9j0K1" + "." + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4", "VENDOR_TOKEN"),
+    ("Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Njc4OQ==", "AUTH_HEADER"),
+    ("Authorization: token S3cr3tValueXYZ98765abcdef", "AUTH_HEADER"),
+    ("AccountKey=" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0==", "AZURE_KEY"),
+    ("PASSWORD=S3cr3tValueXYZ98765abcdef", "NAMED_SECRET"),
+    ('{"db_password": "S3cr3tValueXYZ98765abcdef"}', "NAMED_SECRET"),
+    ("CLIENT_SECRET: S3cr3tValueXYZ98765abcdef", "NAMED_SECRET"),
+    ("AUTH_TOKEN=S3cr3tValueXYZ98765abcdef", "NAMED_SECRET"),
+])
+def test_more_credential_formats(secret, label):
+    out, counts = redact(f"before {secret} after")
+    assert label in counts, (out, counts)
+    tail = secret[-12:].rstrip('"}=')
+    assert tail not in out
+    assert "before" in out and "after" in out
+
+
+@pytest.mark.parametrize("url,host", [
+    ("https://deploy:S3cr3tValueXYZ@git.example.com/x.git", "git.example.com/x.git"),
+    ("ftp://admin:S3cr3tValueXYZ@10.0.0.5/", "10.0.0.5/"),
+    ("ssh://git:S3cr3tValueXYZ@host.example/repo", "host.example/repo"),
+])
+def test_url_credentials_redacted_host_kept(url, host):
+    out, counts = redact(f"origin {url} (fetch)")
+    assert counts.get("URL_CREDENTIALS") == 1 and "S3cr3tValueXYZ" not in out
+    assert host in out
+
+
+def test_many_cert_begin_lines_stay_fast_at_one_megabyte():
+    # Measured on 74ce632: 38000 BEGIN lines (1 MB) took 5.2 s in the PEM pattern alone.
+    blob = "-----BEGIN CERTIFICATE-----\n" * 38000
+    t0 = time.perf_counter()
+    Redactor().redact(blob)
+    assert time.perf_counter() - t0 < 1.5
+
+
+@pytest.mark.parametrize("text", [
+    "max_tokens=4096 token_count: 123456789012345 tokens: 50000",
+    "http://localhost:8080/api/v1/users?email=a@b.com",
+    "ssh://git@github.com/x/y.git git@github.com:cainky/operator.git",
+    "secret_name=my-secret-ref ok",
+    "password: required",
+    "my_password = get_password_from_vault_service()",
+    "PASSWORD_FILE=/run/secrets/pw",
+    "Authorization: required for this endpoint",
+    "npm_config_cache=/tmp/x sk_live is the Stripe prefix hf_ glpat docs",
+])
+def test_new_patterns_leave_ordinary_output_alone(text):
+    out, counts = redact(text)
+    assert out == text and counts == {}
