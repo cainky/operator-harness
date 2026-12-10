@@ -158,6 +158,7 @@ class TestEnginePayments:
         assert events(run_log, "run_end")[0]["total_spend_usd"] == 0.01
         # secret query string must not appear anywhere in run.jsonl
         assert "TOPSECRET" not in (run_log.run_dir / "run.jsonl").read_text(encoding="utf8")
+        run_log.seal()
         assert verify_run(run_log.run_dir, strict=True).ok
 
         rep = generate_report(run_log.run_dir)
@@ -266,6 +267,7 @@ class TestEnginePayments:
         [end] = events(log, "run_end")
         assert "total_spend_usd" not in end
         assert "spend" not in generate_report(log.run_dir).to_dict()
+        log.seal()
         assert verify_run(log.run_dir, strict=True).ok
 
     @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from operator_core.chain import chain_of_file
 from operator_core.verify import verify_run
 
 # ---------------------------------------------------------------------------
@@ -271,7 +272,8 @@ class TestVerifyApiVersion:
         events = _minimal_events()
         events[0]["core_api_version"] = 1
         _write_run(run_dir, events)
-        report = verify_run(run_dir, strict=True)
+        head, _ = chain_of_file(run_dir / "run.jsonl", run_dir.name)
+        report = verify_run(run_dir, strict=True, expect_head=head)
         assert report.ok
         assert report.core_api_version == 1
 
@@ -300,7 +302,8 @@ class TestVerifyApiVersion:
         events = _minimal_events()
         # No core_api_version field
         _write_run(run_dir, events)
-        report = verify_run(run_dir, strict=True)
+        head, _ = chain_of_file(run_dir / "run.jsonl", run_dir.name)
+        report = verify_run(run_dir, strict=True, expect_head=head)
         assert report.ok
         assert report.core_api_version is None
 

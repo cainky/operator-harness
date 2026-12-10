@@ -51,11 +51,13 @@ class RunLog:
     def write(self, event: BaseEvent) -> None:
         """Append event to log file."""
         line = event.to_jsonl()
-        self._chain = _chain.extend(self._chain, line)
-        self._chained += 1
         with open(self._log_path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
             f.flush()
+        # Extend the chain only once the line is on disk, so a failed write can't
+        # make an honest log look tampered with.
+        self._chain = _chain.extend(self._chain, line)
+        self._chained += 1
         if self._echo is not None:
             self._echo.write(line + "\n")
             self._echo.flush()
