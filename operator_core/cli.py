@@ -443,6 +443,9 @@ def run(
     if mode.lower() not in ("normal", "safe", "yolo"):
         typer.echo(f"Error: unknown --mode {mode!r} (use normal, safe or yolo)", err=True)
         raise typer.Exit(code=1)
+    if yes and mode.lower() == "safe":
+        typer.echo("Error: --yes (YOLO) and --mode safe are contradictory", err=True)
+        raise typer.Exit(code=1)
     if mode.lower() == "yolo" and not yes:
         typer.echo("Error: --mode yolo needs --yes to confirm", err=True)
         raise typer.Exit(code=1)
