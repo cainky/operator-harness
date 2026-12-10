@@ -447,6 +447,7 @@ See `docs/usage.md` for a full deployment walkthrough.
 
 - **Loopback by default**; any other bind address requires a bearer token
 - **Bearer token auth** (`OPERATOR_HARNESS_MCP_TOKEN` or `--token`), compared in constant time
+- **Model pinning**: clients get the operator's `--model` (plus any `--allow-model`), never a provider of their choosing, so they cannot spend an API key found in the server's environment
 - **Browser guard**: foreign `Origin`, non-JSON `Content-Type` and (tokenless loopback) foreign `Host` headers are refused, which blocks cross-site requests and DNS rebinding
 - **Per-client rate limiting** (token bucket, keyed by client)
 - **Three-layer budget enforcement**: per-request (byte cap), per-session (token + turn caps), per-provider (rolling token cap with planned-spend pre-check)
@@ -465,6 +466,7 @@ See `docs/usage.md` for a full deployment walkthrough.
 --model             Default model (enables chat tools)
 --base-url          Override provider base URL
 --api-key           API key for provider
+--allow-model       Extra provider/model clients may request (repeatable; default: only --model)
 --rate-limit        Requests per second limit (default: 10)
 --max-context-messages  Max conversation messages to send (default: 12)
 --log-prompts       Log raw prompt content (debug only)

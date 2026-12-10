@@ -830,6 +830,11 @@ def mcp_serve(
     api_key: str | None = typer.Option(
         None, "--api-key", help="API key for provider"
     ),
+    allow_model: list[str] = typer.Option(
+        [], "--allow-model",
+        help="Extra provider/model spec clients may request (repeatable). "
+             "By default clients can use only --model.",
+    ),
     rate_limit: float = typer.Option(
         10.0, "--rate-limit", help="Requests per second limit"
     ),
@@ -912,6 +917,7 @@ def mcp_serve(
             base_url=base_url,
             api_key=api_key,
             max_context_messages=max_context_messages,
+            allowed_models=allow_model,
         )
 
     # Create sandbox if workspace specified
