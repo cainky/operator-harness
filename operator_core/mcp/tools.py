@@ -10,9 +10,9 @@ TOOL_SCHEMAS = [
     {
         "name": "ask_model",
         "description": (
-            "Send a prompt to an LLM and get a response. "
-            "Supports multiple providers (Ollama, OpenAI, Anthropic) and "
-            "maintains conversation context within a session."
+            "Send a prompt to an LLM and get a response, keeping conversation "
+            "context within a session. Uses the server's model unless provider/model "
+            "name another model the server allows (see model_status)."
         ),
         "inputSchema": {
             "type": "object",
@@ -23,7 +23,8 @@ TOOL_SCHEMAS = [
                 },
                 "provider": {
                     "type": "string",
-                    "description": "Provider name (ollama, openai, anthropic). Optional.",
+                    "description": "Provider name (ollama, openai, anthropic). Optional; "
+                    "provider/model must be one the server allows.",
                 },
                 "model": {
                     "type": "string",

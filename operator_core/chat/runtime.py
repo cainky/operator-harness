@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections.abc import Iterable
 
 from operator_core.provider import (
     CompletionResult,
@@ -50,8 +51,14 @@ class ChatRuntime:
         budget_policy: BudgetPolicy | None = None,
         max_context_messages: int = 12,
         max_context_tokens: int | None = None,
+        allowed_models: Iterable[str] = (),
     ) -> None:
         self._default_provider = default_provider
+        # Callers (MCP clients) may only pick the operator's model or ones the
+        # operator listed: otherwise a client could choose a paid provider that
+        # picks up an API key from the server's environment, or send --api-key
+        # to another vendor's endpoint.
+        self._allowed_specs = frozenset({default_provider, *allowed_models})
         self._base_url = base_url
         self._api_key = api_key
         self._timeout = timeout
@@ -116,6 +123,12 @@ class ChatRuntime:
             raise ChatError("temperature must be a finite number", code="INVALID_ARGS")
 
         model_spec = self._build_model_spec(provider, model)
+        if model_spec is not None and model_spec not in self._allowed_specs:
+            raise ChatError(
+                f"Model {model_spec!r} is not allowed on this server; allowed: "
+                + ", ".join(sorted(self._allowed_specs)),
+                code="MODEL_NOT_ALLOWED",
+            )
         llm_provider, model_name, provider_key = self._get_provider(model_spec)
 
         # Get or create session (returns session + its lock)
@@ -238,6 +251,7 @@ class ChatRuntime:
 
         return {
             "default_provider": self._default_provider,
+            "allowed_models": sorted(self._allowed_specs),
             "active_sessions": self._sessions.count,
             "max_sessions": self._sessions.max_sessions,
             "session_ttl_s": self._sessions.session_ttl_s,

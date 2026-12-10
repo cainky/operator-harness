@@ -230,6 +230,10 @@ The MCP server (`operator-harness mcp-serve`) exposes chat completion and/or san
 - Without a token (loopback only), any local process can call the server, and the server prints a notice saying so.
 - Tokens are compared in constant time with `hmac.compare_digest`.
 
+### Model choice
+
+`ask_model` accepts `provider` and `model` arguments, but the server answers only with the model given by `--model` and any listed with `--allow-model`; anything else is refused with `MODEL_NOT_ALLOWED` before a provider client is built. Without this, a client could pick a paid provider whose API key the server would read from its environment, or have the server send `--api-key` to another vendor.
+
 ### Browser requests
 
 A web page can send a POST to a local server: a `text/plain` body needs no CORS preflight, and DNS rebinding lets a page reach 127.0.0.1 under its own domain name. Before auth, the server refuses:
