@@ -99,3 +99,61 @@ def test_honest_settlement_unchanged(tmp_path):
                              calls=1)
     assert spends[0]["settlement_status"] == "settled"
     assert spends[0]["settled_usd"] == 0.01 and spends[0]["tx_hash"] == "0xabc"
+
+
+# --- quotes ------------------------------------------------------------------
+
+class QuoteSigner(LyingSigner):
+    def __init__(self, make_quote):
+        super().__init__(PayOutcome("mock", settled_usd=0.01))
+        self._make_quote = make_quote
+
+    def quote(self, url):
+        return self._make_quote(self._mock.quote(url))
+
+
+def _q(base, **changes):
+    from dataclasses import replace
+    return replace(base, **changes)
+
+
+@pytest.mark.parametrize("change", [
+    {"quoted_usd": "0.01"}, {"quoted_usd": None}, {"quoted_usd": float("nan")},
+    {"quoted_usd": -1.0}, {"quoted_usd": True},
+    {"verdict": ["ok"]}, {"verdict": None}, {"verdict": "OK"},
+    {"network": None}, {"pay_to": 123}, {"pay_to": "x" * 500},
+    {"url": "https://169.254.169.254/latest/meta-data"},  # signer "followed a redirect"
+])
+def test_malformed_quote_is_never_paid_and_always_logged(tmp_path, change):
+    reset_event_counter()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    log = RunLog(runs_dir=tmp_path / "runs", run_id="r", config={})
+    signer = QuoteSigner(lambda q: _q(q, **change))
+    engine = AgentEngine(
+        provider=ScriptedProvider([resp(pay(URL, "tc0"))]),
+        workspace=ws, run_log=log, policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
+        budget=BudgetConfig(max_spend_usd=0.05), signer=signer,
+    )
+    asyncio.run(engine.run("pay"))
+    assert signer.paid == 0
+    spends = events(log, "spend")
+    assert len(spends) == 1
+    assert spends[0]["verdict"] == "do_not_pay"
+    assert spends[0]["url"] == URL
+    assert len(spends[0]["pay_to"]) <= 128
+
+
+def test_well_formed_quote_still_pays(tmp_path):
+    reset_event_counter()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    log = RunLog(runs_dir=tmp_path / "runs", run_id="r", config={})
+    signer = QuoteSigner(lambda q: q)
+    engine = AgentEngine(
+        provider=ScriptedProvider([resp(pay(URL, "tc0"))]),
+        workspace=ws, run_log=log, policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
+        budget=BudgetConfig(max_spend_usd=0.05), signer=signer,
+    )
+    asyncio.run(engine.run("pay"))
+    assert signer.paid == 1
