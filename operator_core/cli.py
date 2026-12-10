@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import secrets
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -121,9 +123,42 @@ app = typer.Typer(
 console = Console()
 
 
+def _status_glyphs(encoding: str | None) -> tuple[str, str, str]:
+    """Check/cross/circle glyphs, or ASCII when the console can't encode them."""
+    glyphs = ("\u2713", "\u2717", "\u25cb")
+    try:
+        "".join(glyphs).encode(encoding or "ascii")
+    except (LookupError, UnicodeEncodeError):
+        return ("+", "x", "-")
+    return glyphs
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        from operator_core.version import CORE_API_VERSION, PACKAGE_VERSION
+
+        typer.echo(f"operator-harness {PACKAGE_VERSION} (core API v{CORE_API_VERSION})")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main(
+    version: bool = typer.Option(
+        False, "--version", callback=_version_callback, is_eager=True,
+        help="Show the version and exit.",
+    ),
+) -> None:
+    """Local-first AI agent runtime"""
+
+
 def _generate_run_id() -> str:
-    """Generate a unique run ID."""
-    return datetime.now().strftime("%Y%m%d_%H%M%S")
+    """Generate a unique run ID: timestamp plus a random suffix.
+
+    The timestamp alone has one-second resolution, so two runs started in the same
+    second (parallel CI jobs, a script looping over tasks) would share a run directory
+    and interleave their run.jsonl.
+    """
+    return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
 
 
 def _create_workspace(base: Path | None) -> Path:
@@ -134,8 +169,7 @@ def _create_workspace(base: Path | None) -> Path:
         return workspace
 
     # Create timestamped workspace in current directory
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    workspace = Path.cwd() / f".agent_workspace_{timestamp}"
+    workspace = Path.cwd() / f".agent_workspace_{_generate_run_id()}"
     workspace.mkdir(parents=True, exist_ok=True)
     return workspace
 
@@ -414,6 +448,9 @@ def run(
     # Determine runs directory
     runs_dir = ws / ".runs"
 
+    if max_spend_usd is not None and not math.isfinite(max_spend_usd):
+        typer.echo("Error: --max-spend-usd must be a finite number", err=True)
+        raise typer.Exit(code=1)
     if spend_backend not in ("mock", "paycheck"):
         typer.echo("Error: --spend-backend must be 'mock' or 'paycheck'", err=True)
         raise typer.Exit(code=1)
@@ -688,11 +725,12 @@ def doctor(
     passed = 0
     total = len(checks)
 
+    ok, fail, skip = _status_glyphs(getattr(console.file, "encoding", None))
     status_symbols = {
-        CheckStatus.OK: ("[green]\\u2713[/green]", "green"),
+        CheckStatus.OK: (f"[green]{ok}[/green]", "green"),
         CheckStatus.WARN: ("[yellow]![/yellow]", "yellow"),
-        CheckStatus.FAIL: ("[red]\\u2717[/red]", "red"),
-        CheckStatus.SKIP: ("[dim]\\u25cb[/dim]", "dim"),
+        CheckStatus.FAIL: (f"[red]{fail}[/red]", "red"),
+        CheckStatus.SKIP: (f"[dim]{skip}[/dim]", "dim"),
     }
 
     for check in checks:
