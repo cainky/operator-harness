@@ -539,3 +539,25 @@ def test_model_request_logs_provider_name():
     assert _provider_name(provider) == "ollama"
     assert _provider_name(create_provider("anthropic/claude-x", api_key="k")[0]) == "anthropic"
     assert _provider_name(object()) == "unknown"
+
+
+class TestModeAndRunnerFlags:
+    def test_ci_respects_explicit_native(self):
+        assert apply_ci_preset(RunOptions(ci=True, runner_type="native")).runner_type == "native"
+
+    def test_ci_defaults_to_docker(self):
+        assert apply_ci_preset(RunOptions(ci=True)).runner_type == "docker"
+
+    @pytest.mark.parametrize("args", [["--mode", "saf"], ["--mode", "yolo"]])
+    def test_bad_mode_errors(self, args, tmp_path):
+        with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
+            result = runner.invoke(app, ["run", "x", "--workspace", str(tmp_path), *args])
+        assert result.exit_code == 1
+        mock_run.assert_not_called()
+
+    def test_yolo_with_yes_runs(self, tmp_path):
+        with patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as m:
+            result = runner.invoke(app, ["run", "x", "--workspace", str(tmp_path),
+                                         "--mode", "yolo", "--yes"])
+        assert result.exit_code == 0
+        m.assert_called_once()
