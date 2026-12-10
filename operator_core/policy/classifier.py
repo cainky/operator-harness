@@ -162,26 +162,6 @@ SHELL_EXECUTABLES = frozenset({
     "wsl.exe",
 })
 
-# Interpreter flags that enable inline code execution (dangerous payload carrier)
-# Even if the interpreter is allowlisted, these flags allow arbitrary code execution
-DANGEROUS_INTERPRETER_FLAGS = {
-    # Python
-    "python": {"-c", "-m"},
-    "python3": {"-c", "-m"},
-    "python.exe": {"-c", "-m"},
-    "python3.exe": {"-c", "-m"},
-    # Node
-    "node": {"-e", "--eval", "-p", "--print"},
-    "node.exe": {"-e", "--eval", "-p", "--print"},
-    # Ruby
-    "ruby": {"-e"},
-    "ruby.exe": {"-e"},
-    # Perl
-    "perl": {"-e"},
-    "perl.exe": {"-e"},
-}
-
-
 _EXE_SUFFIXES = (".exe", ".com", ".bat", ".cmd")
 
 

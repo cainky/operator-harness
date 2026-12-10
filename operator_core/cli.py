@@ -32,7 +32,6 @@ class CIPresetError(Exception):
 
 # CI budget defaults (tight but reasonable for automated jobs)
 CI_MAX_STEPS = 20
-CI_MAX_TOOL_CALLS = 60
 CI_TIMEOUT = 300  # 5 minutes
 
 
@@ -324,9 +323,6 @@ def run(
     ),
     ci: bool = typer.Option(
         False, "--ci", help="CI preset: docker runner, safe mode, non-interactive, tight budgets"
-    ),
-    dry_run: bool = typer.Option(
-        False, "--dry-run", help="Simulate mutations"
     ),
     max_steps: int = typer.Option(
         50, "--max-steps", help="Maximum number of steps"
