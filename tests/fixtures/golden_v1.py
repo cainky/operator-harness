@@ -147,6 +147,12 @@ def write_golden_run(base_dir: Path) -> Path:
         for ev in GOLDEN_EVENTS:
             f.write(json.dumps(ev) + "\n")
 
+    # Anchor it the way a sealed run is (into the test's isolated anchor dir).
+    from operator_core import chain
+
+    head, count = chain.chain_of_file(run_dir / "run.jsonl", GOLDEN_RUN_ID)
+    chain.write_anchor(GOLDEN_RUN_ID, head, count, run_dir / "run.jsonl")
+
     # Write config
     with open(run_dir / "config.json", "w") as f:
         json.dump(GOLDEN_CONFIG, f)

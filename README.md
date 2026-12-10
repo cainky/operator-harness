@@ -281,7 +281,7 @@ Every event line extends a SHA-256 hash chain that the harness keeps in memory a
 run 20261210_143022_a1b2c3 log chain head 9f2c...e1 (anchor: ...)
 ```
 
-`replay --verify` recomputes the chain and compares it with the anchor, or with the head you kept (`--expect-head 9f2c...e1`). Any edited, deleted, reordered or added line, including a model command rewriting `run.jsonl` during the run, makes it fail. With the native or WSL runner the anchor directory belongs to the same OS user as model commands, so the printed head (your terminal or CI log) is the copy to trust; with `--runner docker` the anchor is out of reach too.
+`replay --verify` recomputes the chain and compares it with the anchor, or with the head you kept (`--expect-head 9f2c...e1`). Any edited, deleted, reordered or added line, including a model command rewriting `run.jsonl` during the run, makes it fail. If there is neither an anchor nor `--expect-head`, verify says integrity was NOT verified (and `--strict` fails), so deleting the anchor never makes a modified log look clean. With the native or WSL runner the anchor directory belongs to the same OS user as model commands, so the printed head (your terminal or CI log) is the copy to trust; with `--runner docker` the anchor is out of reach too.
 
 ## Configuration
 

@@ -74,11 +74,28 @@ def test_crlf_line_endings_do_not_matter(tmp_path):
     assert verify_run(log.run_dir).chain_status == "verified"
 
 
-def test_no_anchor_is_reported_not_failed(tmp_path, monkeypatch):
+def test_deleted_anchor_never_looks_clean(tmp_path, monkeypatch):
+    """Tamper, then delete the anchor: verify must not report a clean OK."""
     log = _sealed_log(tmp_path)
+    _put(log, [ln.replace('"success"', '"error"') for ln in _lines(log)])
     monkeypatch.setenv(chain.ANCHOR_DIR_ENV, str(tmp_path / "empty"))
-    report = verify_run(log.run_dir, strict=True)
-    assert report.ok and report.chain_status == "unanchored"
+    lax = verify_run(log.run_dir)
+    assert lax.chain_status == "unanchored"
+    assert any("Integrity NOT checked" in str(i) for i in lax.warnings)
+    assert "integrity NOT verified" in lax.format_text()
+    assert "  OK (" not in lax.format_text()
+    assert not verify_run(log.run_dir, strict=True).ok
+
+
+def test_failed_write_does_not_poison_chain(tmp_path):
+    log = _sealed_log(tmp_path)
+    before = log.chain_head
+    (log.run_dir / "run.jsonl").unlink()
+    (log.run_dir / "run.jsonl").mkdir()  # next append fails
+    with pytest.raises(OSError):
+        log.write(RunEndEvent(run_id="r1", stop_reason="error", total_steps=1,
+                              total_tool_calls=0, total_tokens=0, wall_time_s=0.1))
+    assert log.chain_head == before
 
 
 def test_expect_head_overrides_anchor(tmp_path):

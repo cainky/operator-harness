@@ -85,8 +85,11 @@ class VerifyReport:
     def format_text(self) -> str:
         lines = [f"Verify: {self.run_id}"]
 
-        if self.ok:
-            lines.append(f"  OK ({self.total_events} events)")
+        if self.ok and self.chain_status == "unanchored":
+            lines.append(f"  Structure OK ({self.total_events} events); "
+                         "integrity NOT verified (no anchor, no --expect-head)")
+        elif self.ok:
+            lines.append(f"  OK ({self.total_events} events, hash chain verified)")
         else:
             lines.append(f"  FAILED ({len(self.errors)} errors, {len(self.warnings)} warnings)")
 
@@ -358,6 +361,14 @@ def verify_run(
                 f"Hash chain mismatch: log hashes to {report.chain_head}, "
                 f"expected {expect_head.strip().lower()} (the log was modified)",
             ))
+    else:
+        # No anchor and no --expect-head: nothing proves the log is unmodified. Deleting
+        # the anchor must not turn a tampered log into a clean "OK", so this is a
+        # warning (an error with --strict), never silence.
+        report.issues.append(VerifyIssue(
+            "error" if strict else "warning", 0, None,
+            "Integrity NOT checked: no saved anchor for this run and no --expect-head",
+        ))
 
     # Structural checks
     if not report.has_run_start:
