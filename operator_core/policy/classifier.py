@@ -622,7 +622,11 @@ def classify_command(argv: list[str]) -> ClassificationResult:
     outer = _classify_flat(argv)
     if not argv:
         return outer
+    # Everything that may start a command: a launcher's target (uv run X, npx X) and
+    # each command position after a wrapper (env X, nohup X, timeout 5 X, xargs X,
+    # find -exec X). Each is classified as a whole command, recursively.
     candidates = _launched_argvs(argv)
+    candidates += [argv[i:] for i in sorted(_command_positions(argv)) if i > 0]
     if not candidates:
         return outer
     inner = max((classify_command(c) for c in candidates),

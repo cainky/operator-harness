@@ -195,7 +195,7 @@ Some executables are **always blocked** regardless of mode (`HARD_DENY_EXECUTABL
 
 Commands started by a launcher (`uv run`, `uv tool run`, `uvx`, `npx`, `npm exec`/`npm x`) are classified as well, and the stricter result wins: `uv run pytest` stays allowlisted, `uv run mytool` prompts like any unknown command, `uv run bash -c ...` and `npx -c "..."` are dangerous, and `uv run shutdown` is hard-denied.
 
-Hard-deny also applies after wrapper commands (`env`, `nohup`, `timeout`, `nice`, `xargs`, `find -exec`, `start`, `cmd /c`) and to Windows name variants (trailing dot or space, `.exe` suffix, `::$DATA`).
+Every check (hard-deny and dangerous alike) also applies to the command after a wrapper (`env`, `nohup`, `timeout`, `nice`, `xargs`, `find -exec`, `start`, `cmd /c`) and to Windows name variants (trailing dot or space, `.exe` suffix, `::$DATA`).
 
 Batch files (`.bat`, `.cmd`, in any spelling Windows accepts) run through `cmd.exe`, which re-parses their arguments; Python does not escape them for it, so an argument like `x"&shutdown /s&"` would start a second command. Naming a batch file is classified dangerous (it always prompts, even in YOLO), and a batch file with any of ``& | < > ^ % ! "`` or a newline in a later argument is hard-denied. `npm` and `npx` on Windows run as `node npm-cli.js` / `node npx-cli.js`, so they never go through `cmd.exe`.
 
