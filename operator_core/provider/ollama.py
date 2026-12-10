@@ -203,7 +203,7 @@ class OllamaProvider:
                 # Check for other errors
                 if response.status_code != 200:
                     raise OllamaError(
-                        f"HTTP {response.status_code}: {response.text}",
+                        f"HTTP {response.status_code}: {response.text[:2000]}",
                         status_code=response.status_code,
                     )
 
