@@ -41,7 +41,7 @@ class RunOptions:
     """Parsed run command options (pre-preset)."""
 
     ci: bool = False
-    runner_type: str = "native"
+    runner_type: str | None = None  # None = not given on the command line
     mode: str = "normal"
     yes: bool = False
     json_output: bool = False
@@ -91,10 +91,8 @@ def apply_ci_preset(opts: RunOptions) -> RunOptions:
     opts.mode = "safe"
     opts.json_output = True
 
-    # Runner: default to docker, warn if explicitly overridden
-    if opts.runner_type == "native":
-        # User didn't explicitly set runner (native is default),
-        # so upgrade to docker
+    # Runner: docker unless the user explicitly picked another one.
+    if opts.runner_type is None:
         opts.runner_type = "docker"
     elif opts.runner_type != "docker":
         # User explicitly chose non-docker runner
@@ -319,7 +317,7 @@ def run(
         "ollama/qwen2.5-coder:14b", "--model", "-m", help="Model to use"
     ),
     mode: str = typer.Option(
-        "normal", "--mode", help="Execution mode: normal, safe"
+        "normal", "--mode", help="Execution mode: normal, safe, or yolo (yolo also needs --yes)"
     ),
     yes: bool = typer.Option(
         False, "--yes", "-y", help="Skip prompts (YOLO mode)"
@@ -342,8 +340,9 @@ def run(
     continue_from: str | None = typer.Option(
         None, "--continue", help="Continue from run ID"
     ),
-    runner_type: str = typer.Option(
-        "native", "--runner", help="Command runner: native, wsl, or docker"
+    runner_type: str | None = typer.Option(
+        None, "--runner",
+        help="Command runner: native (default), wsl, or docker (default with --ci)",
     ),
     wsl_distro: str | None = typer.Option(
         None, "--wsl-distro", help="WSL distribution name (for --runner wsl)"
@@ -433,14 +432,20 @@ def run(
             raise typer.Exit(code=1)
 
         # Apply preset results back
-        runner_type = opts.runner_type
+        runner_type = opts.runner_type or "docker"
         mode = opts.mode
         yes = opts.yes
         json_output = opts.json_output
         max_steps = opts.max_steps
         timeout = opts.timeout
 
-    # Parse mode
+    # Parse mode. A typo must not silently downgrade "safe" to "normal".
+    if mode.lower() not in ("normal", "safe", "yolo"):
+        typer.echo(f"Error: unknown --mode {mode!r} (use normal, safe or yolo)", err=True)
+        raise typer.Exit(code=1)
+    if mode.lower() == "yolo" and not yes:
+        typer.echo("Error: --mode yolo needs --yes to confirm", err=True)
+        raise typer.Exit(code=1)
     execution_mode = _parse_mode(mode, yes)
 
     # Create workspace
@@ -452,6 +457,7 @@ def run(
     if max_spend_usd is not None and not math.isfinite(max_spend_usd):
         typer.echo("Error: --max-spend-usd must be a finite number", err=True)
         raise typer.Exit(code=1)
+    runner_type = runner_type or "native"
     if spend_backend not in ("mock", "paycheck"):
         typer.echo("Error: --spend-backend must be 'mock' or 'paycheck'", err=True)
         raise typer.Exit(code=1)
