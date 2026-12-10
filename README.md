@@ -461,4 +461,4 @@ See `docs/usage.md` for a full deployment walkthrough.
 
 ## License
 
-GPLv3 -- see [LICENSE](LICENSE) for details.
+AGPL-3.0-or-later -- see [LICENSE](LICENSE) for details.

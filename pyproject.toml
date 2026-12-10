@@ -3,7 +3,7 @@ name = "operator-harness"
 version = "1.0.0"
 description = "Local-first AI agent runtime"
 readme = "README.md"
-license = { text = "AGPL-3.0-only" }
+license = { text = "AGPL-3.0-or-later" }
 requires-python = ">=3.11"
 dependencies = [
     "typer>=0.9.0",
