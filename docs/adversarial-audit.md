@@ -167,3 +167,14 @@ All adversarial tests are in `tests/adversarial/`:
 - `test_non_interactive.py` - 5 tests
 
 Run with: `uv run pytest tests/adversarial/ -v`
+
+
+## Controlled follow-up: 2026-12-10
+
+This follow-up exercised the Operator-to-Paycheck stdio boundary and Paycheck MCP's payment verification and private-host checks. No payments were made, no real credentials were used, and RPC/payment responses were local fixtures. This was a targeted red-team pass, not a comprehensive audit or independent certification.
+
+- **Backend deadline bypass / host availability:** a fake Paycheck process printed a stray line every 20 ms and answered after 600 ms. The old 200 ms timeout reset for each line and accepted the late answer. A process that stopped consuming stdin could also block request transmission. The client now uses a monotonic request deadline across writing and reading, bounds response lines to 1 MB and the inbox to 32 lines, and contains the backend process tree for cleanup. Failed startup and excessive JSON nesting fail closed. Tests: `tests/test_paycheck_transport_limits.py` (real controlled subprocesses, including a normal notification/reply control).
+- **Payment-verification correctness and false settlement:** Paycheck subtracted Solana `uiAmount` display balances; a 0.4 to 0.7 balance change was judged underpaid for a 0.3 payment. Malformed RPC amounts could become NaN, bypass comparisons and return `settled`. Its verifier now compares integer token units and rejects malformed amounts/confirmation metadata. EVM and Algorand controls cover the same numeric boundary. This does not remove trust in the public RPC/indexer or bind a historical transaction to a particular purchase.
+- **Private-host classification gaps:** Paycheck allowed deprecated site-local IPv6 and private IPv4-translated forms through its preflight check. Fixtures showed both literal URLs and DNS answers reaching the injected fetch function. They are now refused before fetch; ordinary public-address controls still pass. No attempt was made to reach an actual internal service.
+
+The Paycheck regressions live in its repository under `tests/verify-payment.test.js` and `tests/hostguard.test.js`. Its npm package and registry release are separate from the source fixes; check the release version before assuming an installed package includes them. Existing limitations around native same-user execution, intermediate-directory races and public RPC trust still apply.

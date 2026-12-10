@@ -144,6 +144,7 @@ The Docker runner defaults to `--network none`, which blocks all network access 
 - **Verdicts come from the wallet backend, never the model.** `do_not_pay` is a hard deny in every mode, including YOLO.
 - **Logging.** URLs are logged without query strings, fragments or userinfo, in both `tool_call` and `spend` events.
 - **Exact arithmetic.** Money is handled as integer micro-USD.
+- **Paycheck transport limits.** Requests have one deadline across stdin writes and response reads. Backend output is capped at 1 MB per line, 32 queued lines and 128 levels of JSON nesting; excessive output fails closed. The backend process tree is stopped on failure or close (with the process-group escape limitations described for native execution).
 - **Quotes are checked too.** A quote with a verdict outside ok/caution/do_not_pay, a price that is not a finite non-negative number, a malformed network or recipient, or a URL other than the one that passed the SSRF guard (for example after a redirect) becomes `do_not_pay` and is logged for the requested URL.
 - **Signer reports are not trusted blindly.** A settlement report with an unknown status, or a settled amount that is not a finite, non-negative number, is logged as `mismatch` and charged at the quoted price. The budget never grows back from a reported refund, and a spend event is always written. Only `failed` and `not_attempted` count as nothing spent.
 
