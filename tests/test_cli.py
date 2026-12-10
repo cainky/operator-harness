@@ -561,3 +561,11 @@ class TestModeAndRunnerFlags:
                                          "--mode", "yolo", "--yes"])
         assert result.exit_code == 0
         m.assert_called_once()
+
+
+def test_dry_run_flag_removed(tmp_path):
+    """--dry-run used to be accepted and ignored (mutations still ran). It must error."""
+    with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
+        result = runner.invoke(app, ["run", "x", "--workspace", str(tmp_path), "--dry-run"])
+    assert result.exit_code != 0
+    mock_run.assert_not_called()
