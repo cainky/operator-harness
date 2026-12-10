@@ -87,3 +87,12 @@ def test_cli_passes_allow_model(monkeypatch):
     r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                              "params": {"name": "model_status", "arguments": {}}})
     assert "openai/gpt-4o-mini" in r.text
+
+
+@pytest.mark.parametrize("provider,model", [
+    (None, "qwen2.5:7b"), ("ollama", None), ("ollama", "qwen2.5:7b"), (None, None),
+])
+def test_partial_names_for_the_default_model_are_accepted(factory, provider, model):
+    rt = ChatRuntime(default_provider="ollama/qwen2.5:7b")
+    asyncio.run(rt.ask("hi", provider=provider, model=model))
+    assert {c.kwargs["model"] for c in factory.call_args_list} == {"ollama/qwen2.5:7b"}
