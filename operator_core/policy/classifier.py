@@ -186,11 +186,17 @@ _EXE_SUFFIXES = (".exe", ".com", ".bat", ".cmd")
 
 
 def _base_exe(token: str) -> str:
-    """Lowercased basename of a command token with any Windows executable suffix removed."""
+    """Lowercased basename of a command token, normalized the way Windows resolves it.
+
+    Windows ignores trailing dots and spaces in a program name and runs the default
+    stream for ``name:stream`` forms, so ``shutdown.exe.`` / ``shutdown `` /
+    ``shutdown.exe::$DATA`` all start shutdown.exe. The executable suffix is removed.
+    """
     name = token.replace("\\", "/").split("/")[-1].lower()
+    name = name.split(":", 1)[0].rstrip(" .")
     for suffix in _EXE_SUFFIXES:
         if name.endswith(suffix):
-            return name[: -len(suffix)]
+            return name[: -len(suffix)].rstrip(" .")
     return name
 
 
@@ -386,20 +392,36 @@ def _check_hard_deny(argv: list[str]) -> list[str]:
     if len(argv) < 1:
         return reasons
 
-    exe = _base_exe(argv[0])
-
-    if exe in HARD_DENY_EXECUTABLES or exe.startswith("mkfs"):
-        reasons.append(f"hard_deny_executable:{exe}")
-
-    # Privilege escalation: sudo/doas/runas anywhere; `su` only where a command can start.
-    previous_runs_command = True  # argv[0] is always a command position
+    # Walk argv tracking "command positions": argv[0], and the first real word after a
+    # wrapper (env, nohup, timeout 5, nice -n 10, xargs, find -exec, cmd /c, ...).
+    # Options, numbers and VAR=value assignments between a wrapper and its command keep
+    # the position open. Hard-deny names and `su` count only in a command position;
+    # sudo/doas/runas count anywhere.
+    in_command_position = True
+    after_wrapper = False
     for arg in argv:
         name = _base_exe(arg)
-        if name in ("sudo", "doas", "runas") or (name == "su" and previous_runs_command):
+        if in_command_position and (name in HARD_DENY_EXECUTABLES or name.startswith("mkfs")):
+            reasons.append(f"hard_deny_executable:{name}")
+        if name in ("sudo", "doas", "runas") or (name == "su" and in_command_position):
             reasons.append(f"privilege_escalation:{name}")
-        previous_runs_command = name in _COMMAND_WRAPPERS
+        if name in _COMMAND_WRAPPERS:
+            in_command_position = after_wrapper = True
+        elif after_wrapper and _is_wrapper_operand(arg):
+            in_command_position = True
+        else:
+            in_command_position = after_wrapper = False
 
     return reasons
+
+
+def _is_wrapper_operand(arg: str) -> bool:
+    """An option / number / assignment that sits between a wrapper and its command."""
+    if arg.startswith("-") or "=" in arg:
+        return True
+    if arg.startswith("/") and 1 < len(arg) <= 3:  # Windows switches: cmd /c, start /b
+        return True
+    return arg.replace(".", "", 1).isdigit()  # timeout 5, nice -n 10, sleep 0.5
 
 
 def _check_allowlisted(argv: list[str]) -> list[str]:

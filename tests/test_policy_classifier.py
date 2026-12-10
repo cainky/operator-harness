@@ -1,5 +1,7 @@
 """Tests for command classification system."""
 
+import pytest
+
 from operator_core.policy import (
     ClassificationResult,
     CommandCategory,
@@ -280,3 +282,25 @@ class TestEdgeCases:
         # push without --force flags is generally safe and allowed
         assert result.category == CommandCategory.ALLOWLISTED
         assert any("push" in code for code in result.reason_codes)
+
+
+class TestHardDenyNormalizationAndWrappers:
+    """Hard-deny can't be dodged by Windows name normalization or a wrapper command."""
+
+    @pytest.mark.parametrize("argv", [
+        ["shutdown ", "/?"], ["shutdown.exe.", "/?"], ["bcdedit.exe."], ["diskpart.EXE "],
+        ["format.com."], ["shutdown.exe::$DATA"],
+        ["env", "shutdown", "-h", "now"], ["nohup", "dd", "if=/dev/zero", "of=/dev/sda"],
+        ["timeout", "5", "mkfs.ext4", "/dev/sda1"], ["xargs", "shutdown"],
+        ["nice", "-n", "10", "reboot"], ["find", ".", "-exec", "shutdown", ";"],
+        ["start", "shutdown"], ["cmd", "/c", "shutdown", "/s"], ["env", "FOO=1", "dd", "if=x"],
+    ])
+    def test_hard_denied(self, argv):
+        assert classify_command(argv).category == CommandCategory.HARD_DENY
+
+    @pytest.mark.parametrize("argv", [
+        ["echo", "shutdown"], ["git", "commit", "-m", "reboot"], ["grep", "dd", "file.txt"],
+        ["find", ".", "-name", "format"], ["env", "python", "x.py"],
+    ])
+    def test_ordinary_mentions_not_hard_denied(self, argv):
+        assert classify_command(argv).category != CommandCategory.HARD_DENY
