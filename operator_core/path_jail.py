@@ -50,6 +50,19 @@ def is_reparse_point(path: Path) -> bool:
         return path.is_symlink()
 
 
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$", "clock$"}
+    | {f"{p}{n}" for p in ("com", "lpt") for n in "0123456789\u00b9\u00b2\u00b3"}
+)
+
+
+def is_windows_device_name(part: str) -> bool:
+    """True if Windows maps this path component to a device (Windows 10 rules: the
+    name before the first dot, ignoring trailing dots/spaces, e.g. "nul.txt", "COM1 ")."""
+    stem = part.rstrip(" .").split(".", 1)[0].rstrip(" ").lower()
+    return stem in _WINDOWS_DEVICE_NAMES
+
+
 def validate_path(
     requested: str, workspace_root: Path, sensitive_checker: SensitivePathChecker | None = None
 ) -> Path:
@@ -94,6 +107,14 @@ def validate_path(
                 raise PathJailError("Parent traversal (..) not allowed")
             if part == ".":
                 raise PathJailError("Dot component (.) not allowed in path")
+
+    # Windows device names (CON, NUL, COM1, CONOUT$, ...): opening "ws\\CON" reaches
+    # the device, not a file, so a write "succeeds" with the data gone (or sent to a
+    # serial/printer port) and a read can block on the console.
+    if sys.platform == "win32":
+        for part in rel.parts:
+            if is_windows_device_name(part):
+                raise PathJailError(f"Windows device name not allowed in path: {part}")
 
     # Cap depth
     if len(rel.parts) > MAX_PATH_DEPTH:
