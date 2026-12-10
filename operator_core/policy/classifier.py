@@ -329,6 +329,9 @@ def _check_dangerous_patterns(argv: list[str]) -> list[str]:
     # Any shell invocation is a payload carrier (bash -lc, cmd /k, pwsh -ec, ...).
     if exe in SHELL_EXECUTABLES:
         reasons.append("shell_command_execution")
+    # A batch file is cmd.exe running a script with the arguments re-parsed by cmd.
+    if _batch_position(argv) is not None:
+        reasons.append("batch_file_via_cmd")
 
     if exe in NETWORK_TOOLS:
         reasons.append("network_tool")
@@ -377,22 +380,66 @@ def _check_hard_deny(argv: list[str]) -> list[str]:
     # Options, numbers and VAR=value assignments between a wrapper and its command keep
     # the position open. Hard-deny names and `su` count only in a command position;
     # sudo/doas/runas count anywhere.
-    in_command_position = True
-    after_wrapper = False
-    for arg in argv:
+    positions = _command_positions(argv)
+    for i, arg in enumerate(argv):
         name = _base_exe(arg)
+        in_command_position = i in positions
         if in_command_position and (name in HARD_DENY_EXECUTABLES or name.startswith("mkfs")):
             reasons.append(f"hard_deny_executable:{name}")
         if name in ("sudo", "doas", "runas") or (name == "su" and in_command_position):
             reasons.append(f"privilege_escalation:{name}")
+
+    # A .bat/.cmd file always runs through cmd.exe, which re-parses the whole command
+    # line; Python does not escape for it. Any cmd metacharacter in a later argument
+    # can start a second command (x"&shutdown /s&"), bypassing every check above.
+    batch_at = _batch_position(argv, positions)
+    if batch_at is not None and any(
+        any(c in _CMD_METACHARS for c in arg) for arg in argv[batch_at + 1:]
+    ):
+        reasons.append("batch_file_metacharacters")
+
+    return reasons
+
+
+def _command_positions(argv: list[str]) -> set[int]:
+    """Indices of argv that name the program to run: argv[0], and the first real word
+    after a wrapper (env, nohup, timeout 5, nice -n 10, xargs, find -exec, cmd /c, ...).
+    Options, numbers and VAR=value assignments between a wrapper and its command keep
+    the position open."""
+    positions: set[int] = set()
+    in_command_position = True
+    after_wrapper = False
+    for i, arg in enumerate(argv):
+        if in_command_position:
+            positions.add(i)
+        name = _base_exe(arg)
         if name in _COMMAND_WRAPPERS:
             in_command_position = after_wrapper = True
         elif after_wrapper and _is_wrapper_operand(arg):
             in_command_position = True
         else:
             in_command_position = after_wrapper = False
+    return positions
 
-    return reasons
+
+_BATCH_SUFFIXES = (".bat", ".cmd")
+_CMD_METACHARS = frozenset('&|<>^%!"\r\n')
+
+
+def _is_batch_file(token: str) -> bool:
+    """Would Windows run this program token through cmd.exe? (case, trailing dots and
+    spaces, and ::$DATA stream suffixes are normalized the way Windows does)."""
+    name = token.replace("\\", "/").split("/")[-1].lower()
+    name = name.split(":", 1)[0].rstrip(" .")
+    return name.endswith(_BATCH_SUFFIXES)
+
+
+def _batch_position(argv: list[str], positions: set[int] | None = None) -> int | None:
+    positions = _command_positions(argv) if positions is None else positions
+    for i in sorted(positions):
+        if _is_batch_file(argv[i]):
+            return i
+    return None
 
 
 def _is_wrapper_operand(arg: str) -> bool:
