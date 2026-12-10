@@ -229,14 +229,13 @@ real signer can later run in a separate OS process without engine changes.
 ### Optional: real pre-flight checks with paycheck-mcp
 
 ```bash
-git clone https://github.com/cainky/paycheck-mcp
+npm install paycheck-mcp
 operator-harness run "buy the data from https://seller.example/api" \
   --max-spend-usd 0.25 --spend-backend paycheck \
-  --paycheck-server paycheck-mcp/dist/server.js
+  --paycheck-server node_modules/paycheck-mcp/dist/server.js
 ```
 
-The host sends one unpaid request to each seller URL the model picks (private and non-resolving hosts are refused first), and paycheck returns a verdict and a price. The child process gets a scrubbed environment. **Settlement is still a mock**: no keys exist anywhere yet. Do not install it with `npx paycheck-mcp`: that name on npm belongs to a different project.
-
+The host sends one unpaid request to each seller URL the model picks (private and non-resolving hosts are refused first), and paycheck returns a verdict and a price. The child process gets a scrubbed environment. **Settlement is still a mock**: no keys exist anywhere yet.
 
 ## Security knobs
 
