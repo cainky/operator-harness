@@ -79,3 +79,26 @@ def test_yolo_still_prompts_for_dangerous_launched_commands(argv):
 def test_hard_deny_through_launcher_in_every_mode(mode):
     p = PolicyEngine(mode=mode, interactive=True).check_command(["uv", "run", "shutdown", "/s"])
     assert p.decision == PolicyDecision.HARD_DENY
+
+
+# An option the classifier doesn't know must not hide the command after it.
+# Measured on 0583f6a: both of these were ALLOWED in YOLO mode.
+@pytest.mark.parametrize("argv", [
+    ["uv", "run", "--python-preference", "only-system", "shutdown", "/s"],
+    ["npx", "--node-options", "x", "shutdown"],
+    ["uv", "run", "--some-new-option", "v", "bash", "-c", "x"],
+])
+def test_unknown_launcher_option_cannot_hide_the_command(argv):
+    assert classify_command(argv).category in (HARD, DANGER)
+    p = PolicyEngine(mode=Mode.YOLO, interactive=True).check_command(argv)
+    assert p.decision != PolicyDecision.ALLOW
+
+
+@pytest.mark.parametrize("argv,expected", [
+    (["uv", "run", "--frozen", "pytest", "-k", "bash"], OK),  # known flag: pytest's args stay args
+    (["uv", "run", "pytest", "-k", "shutdown"], OK),
+    (["uv", "run", "--frozen", "--no-dev", "python", "x.py"], OK),
+    (["uv", "run", "-m", "http.server"], DANGER),  # == python -m
+])
+def test_known_flags_and_module(argv, expected):
+    assert classify_command(argv).category == expected
