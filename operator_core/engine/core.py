@@ -576,6 +576,15 @@ Rules:
             settlement_status=status, remaining_usd=self._remaining_spend(),
         )
 
+    def _wall_time_left(self) -> int:
+        """Whole seconds left in the run's wall-time budget (at least 1).
+
+        A command's timeout is capped by this, so one long command can't carry the run
+        past --timeout (the budget itself is only checked between steps).
+        """
+        elapsed = time.monotonic() - self._stats.start_time
+        return max(1, math.ceil(self.budget.max_wall_time_s - elapsed))
+
     def _remaining_spend(self) -> float | None:
         """USD left under this run's spend budget, or None if no budget is set."""
         if self.budget.max_spend_usd is None:
@@ -820,7 +829,7 @@ Rules:
                         cmd=cmd,
                         workspace_root=self.workspace,
                         cwd=cwd_arg,
-                        timeout_s=min(timeout_s, MAX_CMD_TIMEOUT_S),
+                        timeout_s=min(timeout_s, MAX_CMD_TIMEOUT_S, self._wall_time_left()),
                     )
 
         elif name == "finish":
