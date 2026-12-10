@@ -9,10 +9,10 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 - **Path traversal**: Accidental or model-driven edits outside the workspace via directory traversal, symlinks, junctions, UNC paths, drive letters, or ADS
 - **Dangerous commands**: Shell command execution gated by policy engine with allowlist/denylist classification
 - **Sensitive file access**: Built-in denylist blocks reads/writes to credential files (`.env`, `id_rsa`, `.git/config`, etc.), extensible via `.operatorignore`
-- **Credential leakage**: `--redact-artifacts` scrubs secrets from command output before persisting to disk
+- **Credential leakage**: `--redact-artifacts` scrubs secrets from command output before it is logged and before the model sees it
 - **Runaway execution**: Infinite loops and unbounded tool usage via budgets and loop detection
 - **Resource exhaustion**: Unbounded output growth via capped streaming capture (ring buffer)
-- **Non-interactive failures**: Prompts cannot block in non-TTY contexts; operations fail safely
+- **Non-interactive failures**: Prompts cannot block in non-interactive (`--json` / `--ci`) runs; every prompt becomes a denial
 
 ### Defense mechanisms
 
@@ -24,7 +24,7 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 | Drive letters (`C:\`) | Blocked by colon detection |
 | ADS (`file:stream`) | Blocked by colon detection |
 | Sensitive file access | Built-in denylist + `.operatorignore` |
-| Credential in stdout | `--redact-artifacts` pattern scrubbing |
+| Credential in stdout | `--redact-artifacts` pattern scrubbing (before logging and before the model sees it) |
 | Dangerous commands | Policy classification + prompt/deny |
 | Process hangs | Timeout + graceful/force kill cascade |
 | Kill-resistant processes | KILL_FAILED detection stops run |
@@ -37,11 +37,14 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 Operator includes a built-in denylist of sensitive file patterns that are blocked by default, regardless of policy mode:
 
 - `.env`, `.env.*` (environment files)
-- `id_rsa`, `id_ed25519`, `id_ecdsa` (SSH keys)
-- `.git/config`, `.git/credentials` (git secrets)
+- `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*` (SSH keys)
+- `*.pem`, `*.key`, `*.pfx`, `*.p12` (certificates and private keys)
+- `.git/config`, `.git/credentials`, `.git/hooks/**` (git secrets and hooks)
+- `.netrc`, `.pgpass`, `.my.cnf`, `.npmrc`, `.pypirc` (tool credentials)
 - `credentials.json`, `service-account*.json` (cloud credentials)
-- `*.pem`, `*.key` (certificates and private keys)
-- `.aws/credentials`, `.docker/config.json`, `kubeconfig` (service configs)
+- `.aws/credentials`, `.docker/config.json`, `kubeconfig`, `.kube/config` (service configs)
+- `.runs`, `.runs/**` (the harness's own run logs, so the model cannot rewrite its audit trail through file tools)
+- `.operatorignore` (the deny rules themselves)
 
 ### `.operatorignore`
 
@@ -58,7 +61,7 @@ The `--allow-sensitive` flag overrides the denylist for cases where the agent le
 
 ## Artifact redaction
 
-When `--redact-artifacts` is enabled, Operator scrubs recognized credential patterns from command output (stdout/stderr) before writing artifacts to disk:
+When `--redact-artifacts` is enabled, Operator scrubs recognized credential patterns from command output (stdout/stderr) before it is logged and before the model sees it:
 
 | Pattern | Example |
 |---------|---------|
@@ -72,7 +75,7 @@ When `--redact-artifacts` is enabled, Operator scrubs recognized credential patt
 | Connection strings | `postgresql://user:pass@host`, `mongodb://...` |
 | Bearer tokens | `Authorization: Bearer ...` |
 
-Redaction is applied in-memory before any disk write. Original unredacted content never reaches the artifact directory.
+Redaction is applied in memory before the output is written to the run log or returned to the model. Nothing is written to `artifacts/` today.
 
 Partial PEM blocks (truncated output containing `-----BEGIN` without `-----END`) trigger a `PEM_PARTIAL` warning. Binary output (null bytes detected) triggers a `BINARY_LIKE_OUTPUT` warning.
 
@@ -119,7 +122,7 @@ The Docker runner eliminates most TOCTOU concerns because the container's filesy
 
 ### Network isolation
 
-NativeRunner and WSLRunner do not block network access. Commands can make outbound connections. Sensitive operations like `curl`, `ssh`, and `git push` are classified as dangerous and require prompting in Normal mode, but are not blocked in YOLO mode.
+NativeRunner and WSLRunner do not block network access. Commands can make outbound connections. Sensitive operations like `curl`, `ssh`, and `git push` are classified as dangerous and require prompting in Normal mode, and still prompt in YOLO mode (denied when the run is non-interactive).
 
 The Docker runner defaults to `--network none`, which blocks all network access from within the container. This can be overridden with `--docker-network` if network access is needed.
 
@@ -148,7 +151,7 @@ Found in review and deliberately left as documented limits rather than hidden:
 
 ## Docker runner security defaults
 
-When using `--runner docker` or `--ci`, commands execute inside ephemeral containers with these defaults:
+When using `--runner docker` or `--ci`, commands execute inside ephemeral containers with these defaults. (Memory, CPU and PID limits are not set by default; add them with `--docker-mem`, `--docker-cpus` and `--docker-pids`. The MCP sandbox does default to `512m` / 1 CPU / 256 PIDs.)
 
 | Setting | Value | Purpose |
 |---------|-------|---------|
@@ -156,9 +159,6 @@ When using `--runner docker` or `--ci`, commands execute inside ephemeral contai
 | `--cap-drop` | `ALL` | Drop all Linux capabilities |
 | `--security-opt` | `no-new-privileges` | Prevent privilege escalation |
 | `--read-only` | (root fs) | Root filesystem is read-only |
-| `--memory` | `512m` | Memory limit |
-| `--cpus` | `1` | CPU limit |
-| `--pids-limit` | `256` | Process count limit |
 
 The workspace is bind-mounted read-write at `/workspace`. The container is reused across commands within a run, tainted and recreated on timeout, and destroyed at run end.
 
@@ -168,16 +168,24 @@ The workspace is bind-mounted read-write at `/workspace`. The container is reuse
 |------|--------------|-----------|----------|-----------|
 | **Safe** | Untrusted repos | Prompt/deny | Prompt/deny | Prompt/deny |
 | **Normal** | Day-to-day work | Allow | Allow (allowlisted) | Prompt |
-| **YOLO** | Trusted automation | Allow | Allow | Allow |
+| **YOLO** | Trusted automation | Allow | Allow | Prompt (denied when non-interactive) |
 
 ### Hard-deny list
 
-Some commands are **always blocked** regardless of mode:
+Some executables are **always blocked** regardless of mode (`HARD_DENY_EXECUTABLES` in `operator_core/policy/classifier.py`):
 
-- `rm -rf /`, `rm -rf /*`
-- `mkfs`, `dd if=`
-- `:(){ :|:& };:`
-- System modification commands
+- `format`, `diskpart`, `bcdedit`
+- `fdisk`, `mkfs*`, `dd`, `parted`, `wipefs`
+- `shutdown`, `reboot`, `halt`, `poweroff`
+- `sudo`, `su`, `doas`, `runas`
+
+Hard-deny also applies after wrapper commands (`env`, `nohup`, `timeout`, `nice`, `xargs`, `find -exec`, `start`, `cmd /c`) and to Windows name variants (trailing dot or space, `.exe` suffix, `::$DATA`).
+
+`rm -rf /` and the fork bomb are not hard-deny. They are classified dangerous: they always prompt, and are denied in non-interactive runs.
+
+### Process handling
+
+Every command runs windowless in a Windows Job Object (on Unix, in its own process group). No process outlives the command that started it: background processes are killed when the command returns or times out. The WSL runner passes a scrubbed environment (no `WSLENV` forwarding), so host tokens do not cross into Linux.
 
 ## Secrets and logging
 
@@ -187,7 +195,7 @@ Operator records run events and tool artifacts for reproducibility and debugging
 
 - Task descriptions
 - Tool call names and argument summaries
-- Tool results (stdout/stderr captured to artifacts)
+- Tool results as one-line summaries (exit code, bytes written, error code and message). Command stdout/stderr is shown to the model but not written to disk
 - Timing and token usage
 
 ### What is NOT logged
@@ -201,7 +209,7 @@ Operator records run events and tool artifacts for reproducibility and debugging
 - Use `--redact-artifacts` for runs that may encounter credentials in command output
 - Avoid running commands that print secrets to stdout/stderr
 - Use `.operatorignore` to block access to credential files
-- Review artifacts before sharing run logs
+- Review run logs before sharing them
 - Use Safe mode for repositories containing credentials
 - Use Docker runner for untrusted codebases
 
@@ -213,7 +221,7 @@ The MCP server (`operator-harness mcp-serve`) exposes chat completion and/or san
 
 - Bearer token auth required in production (`--token`)
 - Without a token, the server logs a warning and allows all requests
-- Tokens are compared in constant-time via Python string comparison
+- Tokens are compared in constant time with `hmac.compare_digest`
 
 ### Rate limiting
 

@@ -63,7 +63,7 @@ operator-harness run "run the test suite and report results" \
   --timeout 300
 ```
 
-- `--yes`: Enable YOLO mode for non-interactive execution
+- `--yes`: Confirm YOLO mode (dangerous commands still prompt, and are denied under `--json`)
 - `--json`: Output JSONL to stdout for parsing
 - `--timeout`: Set appropriate timeout for CI
 
@@ -97,26 +97,22 @@ operator-harness list --limit 50
 ### Replay a run
 
 ```bash
-operator-harness replay 20260203_143022
+operator-harness replay 20261210_143022_a1b2c3
 ```
 
-### Replay specific step
-
-```bash
-operator-harness replay 20260203_143022 --step 5
-```
+Runs live in `<workspace>/.runs/<run_id>/`. `replay`, `list`, `report` and `explain` read `./.runs` by default; pass `--runs-dir` otherwise.
 
 ### Extract events with jq
 
 ```bash
 # Get all tool calls
-cat runs/20260203_143022/run.jsonl | jq 'select(.event == "tool_call")'
+cat .runs/20261210_143022_a1b2c3/run.jsonl | jq 'select(.event == "tool_call")'
 
 # Get final message
-cat runs/20260203_143022/run.jsonl | jq -r 'select(.event == "run_end") | .final_message'
+cat .runs/20261210_143022_a1b2c3/run.jsonl | jq -r 'select(.event == "run_end") | .final_message'
 
 # Get tool call durations
-cat runs/20260203_143022/run.jsonl | jq 'select(.event == "tool_result") | {tool, duration_ms}'
+cat .runs/20261210_143022_a1b2c3/run.jsonl | jq 'select(.event == "tool_result") | {tool, duration_ms}'
 ```
 
 ## Stdin input
@@ -168,19 +164,19 @@ operator-harness run "add error handling with thiserror to the parser module" \
 operator-harness doctor --verbose
 ```
 
-### Review run artifacts
+### Review run output
+
+`tool_result` events in `run.jsonl` record a one-line summary of each tool call (exit code, error code and message). Full command stdout/stderr is shown to the model but not saved; `artifacts/` is created empty.
 
 ```bash
-ls runs/*/artifacts/
-cat runs/20260203_143022/artifacts/*-stdout.txt
+cat .runs/20261210_143022_a1b2c3/run.jsonl | jq 'select(.event == "tool_result")'
 ```
 
-### Debug with verbose replay
+### Debug with replay
 
 ```bash
-operator-harness replay 20260203_143022 --step 1
-operator-harness replay 20260203_143022 --step 2
-# Step through to find where things went wrong
+operator-harness replay 20261210_143022_a1b2c3
+# Read through the events to find where things went wrong
 ```
 
 ## MCP server
@@ -374,6 +370,6 @@ See `SECURITY.md` for the full Docker security defaults and supported configurat
 1. **Start specific**: "Fix the bug in auth.py line 42" works better than "fix all bugs"
 2. **Use Safe mode first**: When exploring unfamiliar code, start with `--mode safe`
 3. **Set appropriate timeouts**: Long-running tests need `--timeout 600` or more
-4. **Review artifacts**: Check stdout/stderr artifacts when commands fail
+4. **Review run logs**: Check `tool_result` events in `run.jsonl` when commands fail
 5. **Use JSON output in scripts**: `--json` gives machine-parseable output
 6. **MCP server auth**: Always use `--token` in production to prevent unauthorized access

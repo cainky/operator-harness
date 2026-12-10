@@ -12,7 +12,7 @@ Local CLI runtime and MCP sandbox for running untrusted LLM coding tasks under d
 | Sensitive path denylist (`.env`, keys, `.operatorignore`) | `tests/test_sensitive.py` |
 | Command classification and hard-deny, mode matrix | `tests/test_policy_classifier.py`, `tests/test_policy_engine.py`, `tests/adversarial/test_policy_bypass.py` |
 | Prompt injection and non-interactive safety | `tests/adversarial/test_prompt_injection.py`, `tests/adversarial/test_non_interactive.py` |
-| Credential redaction in artifacts | `tests/test_redaction.py` |
+| Credential redaction in command output | `tests/test_redaction.py` |
 | Step / tool-call / wall-time / failure budgets and loop detection | `tests/test_engine.py` |
 | Spend caps, payment policy, URL sanitizing, quote pinning, private-target refusal | `tests/test_spend.py` |
 | Deterministic run log, `CORE_API_VERSION = 1`, `replay --verify --strict` | `tests/test_verify.py`, `tests/test_golden.py`, `tests/test_events.py` |
@@ -53,18 +53,19 @@ operator-harness run "add a /hello endpoint and run tests" --workspace ./my-repo
 operator-harness run "run tests and fix failures" --ci --json
 ```
 
-`--ci` forces Docker runner + safe mode + tight budgets.
+`--ci` uses the Docker runner unless you pass `--runner` explicitly, plus safe mode, JSON output and tight budgets.
 
 ## Safety model
 
 Operator assumes the LLM is **adversarial by default**. Every model-requested action passes through multiple defense layers before reaching the OS:
 
 1. **Path jail** -- all file operations validated against the workspace root. Symlinks, junctions, UNC paths, drive letters, and ADS are rejected. Incremental reparse-point checks mitigate TOCTOU.
-2. **Policy engine** -- classifies every command as safe/dangerous/hard-deny. Safe mode prompts on everything; Normal mode prompts on dangerous; YOLO allows most (hard-deny always blocks).
+2. **Policy engine** -- classifies every command as safe/dangerous/hard-deny. Safe mode prompts on everything; Normal mode prompts on dangerous; YOLO allows most, but dangerous commands still prompt (denied when non-interactive) and hard-deny always blocks.
 3. **Sensitive path denylist** -- built-in list blocks reads/writes to `.env`, `id_rsa`, `.git/config`, credentials files, etc. Extended via `.operatorignore` (gitignore syntax).
-4. **Artifact redaction** -- `--redact-artifacts` scrubs AWS keys, GCP keys, GitHub tokens, JWTs, PEM blocks, and connection strings from command output before it hits disk.
+4. **Output redaction** -- `--redact-artifacts` scrubs AWS keys, GCP keys, GitHub tokens, JWTs, PEM blocks, and connection strings from command output before it is logged and before the model sees it.
 5. **Runner isolation** -- Docker runner adds container-level containment: `--network none`, `--cap-drop ALL`, `--read-only`, `--security-opt no-new-privileges`.
 6. **Budgets** -- hard caps on steps, tool calls, wall time, and failure count. Loop detection catches repetitive behavior.
+7. **Process containment** -- every command runs windowless in a Windows Job Object (Unix: its own process group); nothing outlives its command.
 
 See `SECURITY.md` for the full threat model.
 
@@ -114,7 +115,6 @@ Task input options:
 
 ```bash
 operator-harness run - < task.md
-operator-harness run --file task.md
 ```
 
 ### `operator-harness replay`
@@ -123,7 +123,6 @@ Replay a prior run from the JSONL event log.
 
 ```bash
 operator-harness replay <run_id>
-operator-harness replay <run_id> --step 5
 operator-harness replay <run_id> --verify          # integrity check
 operator-harness replay <run_id> --verify --strict  # strict mode (fails on version mismatch)
 ```
@@ -196,7 +195,7 @@ Operator uses a policy engine to gate mutations and dangerous commands.
 |------|-------------|----------|-------------------|
 | **Safe** | Prompt/deny | Prompt/deny | Prompt/deny |
 | **Normal** (default) | Allow | Allow (allowlisted) | Prompt |
-| **YOLO** | Allow | Allow | Allow (except hard-deny) |
+| **YOLO** | Allow | Allow | Prompt (denied when non-interactive); hard-deny always blocked |
 
 Examples:
 
@@ -207,10 +206,10 @@ operator-harness run "apply the patch and run tests" --yes   # YOLO
 
 ### Non-interactive behavior
 
-When stdin/stdout are not TTY:
+There is no TTY check. A run is non-interactive when `--json` or `--ci` is used:
 
-- **YOLO requires `--yes`**; otherwise `operator-harness run` errors.
-- If a prompt would be required and `--yes` is not set, Operator returns `USER_NOT_AVAILABLE` to the model and may exit with `Needs input`.
+- **YOLO needs `--yes`**: `--mode yolo` without `--yes` is an error, `--yes` alone selects YOLO, and `--yes` with `--mode safe` is an error. An unknown `--mode` value is also an error.
+- In a non-interactive run, every prompt becomes a denial (`USER_NOT_AVAILABLE` to the model), including dangerous commands in YOLO.
 
 ## Spend budget (`--max-spend-usd`, mock wallet)
 
@@ -243,8 +242,8 @@ The host sends one unpaid request to each seller URL the model picks (private an
 |------|--------|
 | `--mode safe` | Prompt/deny on all mutations and commands |
 | `--runner docker` | Container isolation for all commands |
-| `--ci` | Docker + safe mode + tight budgets (shorthand) |
-| `--redact-artifacts` | Scrub credentials from command output artifacts |
+| `--ci` | Docker (unless `--runner` is set) + safe mode + JSON output + tight budgets (shorthand) |
+| `--redact-artifacts` | Scrub credentials from command output before it is logged or shown to the model |
 | `--allow-sensitive` | Override the sensitive path denylist (use with caution) |
 | `--docker-network none` | No network access from container (default) |
 
@@ -260,14 +259,16 @@ operator-harness run "run the test suite" --json | jq -c .
 
 ## Run logs & artifacts
 
-Each run writes a structured event log and artifacts:
+Each run writes a structured event log under the workspace (`<workspace>/.runs/<run_id>/`, with ids like `20261210_143022_a1b2c3`):
 
 ```
-runs/<run_id>/
+.runs/<run_id>/
   run.jsonl          # Event stream
   config.json        # Frozen run config
-  artifacts/         # Tool outputs
+  artifacts/         # Created empty; nothing is written here yet
 ```
+
+`replay`, `list`, `report` and `explain` read `./.runs` by default; pass `--runs-dir` to point elsewhere.
 
 Use `operator-harness replay` for a human-friendly view, `operator-harness report` for a structured summary.
 
@@ -276,8 +277,9 @@ Use `operator-harness replay` for a human-friendly view, `operator-harness repor
 Operator reads configuration from:
 
 1. CLI flags (highest priority)
-2. Environment variables
-3. Defaults
+2. Defaults
+
+Environment variables are not a general config source. Only `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` (provider key, used when `--api-key` is not given) and `APPDATA` / `XDG_CONFIG_HOME` (location of the global ignore file) are read. `operator-harness config` shows the defaults.
 
 | Setting | CLI flag | Default |
 |---------|----------|---------|
@@ -337,7 +339,7 @@ operator-harness run "task" --runner docker --docker-image python:3.11-slim
 
 ### "YOLO requires --yes in non-interactive"
 
-You're running in a non-TTY context (CI, pipes). Use `--yes` explicitly or switch to `--mode normal`/`--mode safe`.
+`--mode yolo` is an error without `--yes`. Pass `--yes`, or use `--mode normal`/`--mode safe`.
 
 ### TIMEOUT vs KILL_FAILED
 
@@ -468,7 +470,7 @@ See `docs/usage.md` for a full deployment walkthrough.
 - Python 3.11+
 - Ollama (for local LLM inference)
 - Docker (optional, for container isolation)
-- For MCP server: `pip install operator[mcp]` (adds starlette, uvicorn)
+- For MCP server: `pip install "operator-harness[mcp]"` (adds starlette, uvicorn)
 
 ## License
 
