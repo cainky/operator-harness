@@ -499,3 +499,43 @@ class TestDoctorGlyphs:
         result = runner.invoke(app, ["doctor"])
         assert "\\u2713" not in result.output
         assert "\\u25cb" not in result.output
+
+
+class TestJsonStreamsEvents:
+    """--json prints the run's JSONL events on stdout (README: pipe into jq)."""
+
+    def test_events_on_stdout_match_run_log(self, tmp_path):
+        import json as _json
+
+        from operator_core.provider import CompletionResult, FinishReason, ToolCall, Usage
+
+        class OneShot:
+            async def chat_completion(self, messages, tools=None, **kw):
+                return CompletionResult(
+                    content=None,
+                    tool_calls=[ToolCall(id="t1", name="finish", arguments={"message": "ok"},
+                                         arguments_raw='{"message": "ok"}')],
+                    finish_reason=FinishReason.TOOL_CALLS,
+                    usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                )
+
+            async def close(self):
+                pass
+
+        with patch("operator_core.cli.create_provider", return_value=(OneShot(), "fake")):
+            result = runner.invoke(app, ["run", "do it", "--workspace", str(tmp_path), "--json"])
+        assert result.exit_code == 0, result.output
+        lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+        kinds = [_json.loads(ln)["event"] for ln in lines]
+        assert kinds[0] == "run_start" and kinds[-1] == "run_end"
+        (run_dir,) = (tmp_path / ".runs").iterdir()
+        assert lines == (run_dir / "run.jsonl").read_text(encoding="utf-8").splitlines()
+
+
+def test_model_request_logs_provider_name():
+    from operator_core.engine.core import _provider_name
+
+    provider, _ = create_provider("ollama/qwen2.5-coder:7b")
+    assert _provider_name(provider) == "ollama"
+    assert _provider_name(create_provider("anthropic/claude-x", api_key="k")[0]) == "anthropic"
+    assert _provider_name(object()) == "unknown"

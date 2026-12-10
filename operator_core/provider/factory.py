@@ -54,6 +54,7 @@ def create_provider(
             base_url=base_url or "https://api.anthropic.com",
             timeout=timeout,
         )
+        provider.name = provider_name or "openai_compat"
         return provider, model_name
 
     elif provider_name == "openai":
@@ -62,6 +63,7 @@ def create_provider(
             api_key=api_key,
             timeout=timeout,
         )
+        provider.name = provider_name or "openai_compat"
         return provider, model_name
 
     elif provider_name == "ollama":
@@ -70,6 +72,7 @@ def create_provider(
             api_key=api_key,
             timeout=timeout,
         )
+        provider.name = provider_name or "openai_compat"
         return provider, model_name
 
     else:
@@ -80,6 +83,7 @@ def create_provider(
             api_key=api_key,
             timeout=timeout,
         )
+        provider.name = provider_name or "openai_compat"
         return provider, model_name
 
 

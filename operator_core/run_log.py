@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from operator_core.events import BaseEvent
 
@@ -17,7 +17,10 @@ class RunLog:
         runs_dir: Path,
         run_id: str,
         config: dict[str, Any] | None = None,
+        echo: TextIO | None = None,
     ) -> None:
+        # echo: also write every event line here (``--json`` streams events to stdout).
+        self._echo = echo
         self.runs_dir = Path(runs_dir)
         self.run_id = run_id
         self.run_dir = self.runs_dir / run_id
@@ -47,6 +50,9 @@ class RunLog:
         with open(self._log_path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
             f.flush()
+        if self._echo is not None:
+            self._echo.write(line + "\n")
+            self._echo.flush()
 
     def write_artifact(self, name: str, content: bytes) -> Path:
         """Write artifact file and return path."""

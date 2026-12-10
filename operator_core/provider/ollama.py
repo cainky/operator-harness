@@ -57,6 +57,8 @@ class OllamaInvalidJSONError(OllamaError):
 class OllamaProvider:
     """Ollama provider using OpenAI-compatible /v1/chat/completions endpoint."""
 
+    name = "ollama"
+
     def __init__(
         self,
         base_url: str = "http://localhost:11434",

@@ -1081,7 +1081,7 @@ Rules:
                     run_id=self.run_log.run_id,
                     step_id=self._step_id,
                     model=self.model,
-                    provider="unknown",
+                    provider=_provider_name(self.provider),
                     message_count=len(self._messages),
                     context_bytes=sum(len(m.content or "") for m in self._messages),
                     tools_provided=len(tools),
@@ -1558,3 +1558,9 @@ def _exit_code_to_stop_reason(exit_code: ExitCode) -> StopReason:
         ExitCode.MODEL_ABORT: StopReason.ABORT,
     }
     return mapping.get(exit_code, StopReason.ERROR)
+
+
+def _provider_name(provider: object) -> str:
+    """Provider label for model_request events ("ollama", "anthropic", "openai")."""
+    name = getattr(provider, "name", None)
+    return name if isinstance(name, str) and name else "unknown"
