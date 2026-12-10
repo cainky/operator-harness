@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -32,6 +33,27 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 # Stale bucket cleanup: evict after 10 minutes of inactivity
 _BUCKET_TTL_S = 600.0
+
+
+def _validate_json_values(data: object) -> None:
+    """Reject values Python accepts but the UTF-8 JSON response cannot represent.
+
+    Validate before dispatch: a bad request ID must never cause a tool to run
+    successfully and then fail while serializing its response. Check arguments
+    too so malformed strings/numbers cannot reach providers or filesystem tools.
+    """
+    pending = [data]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            value.encode("utf-8")  # rejects unpaired surrogate escapes
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Non-finite JSON number")
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +295,8 @@ class MCPServer:
                     )
                 chunks.append(chunk)
             data = json.loads(b"".join(chunks))
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+            _validate_json_values(data)
+        except (ValueError, RecursionError) as exc:
             return self._jsonrpc_error(
                 None, -32700, f"Parse error: {type(exc).__name__}"
             )
@@ -287,6 +310,11 @@ class MCPServer:
         # --- Route to handler ---
         method = data.get("method", "")
         req_id = data.get("id")
+        # bool is an int subclass in Python, but not a JSON-RPC numeric ID.
+        if isinstance(req_id, bool) or not isinstance(req_id, (str, int, float, type(None))):
+            return self._jsonrpc_error(None, -32600, "Invalid request: invalid id")
+        if data.get("jsonrpc") != "2.0" or not isinstance(method, str) or "method" not in data:
+            return self._jsonrpc_error(None, -32600, "Invalid request: expected JSON-RPC 2.0 method")
         params = data.get("params", {})
         if not isinstance(params, dict):
             return self._jsonrpc_error(
