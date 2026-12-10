@@ -49,6 +49,8 @@ Operator includes a built-in denylist of sensitive file patterns that are blocke
 - `.netrc`, `.pgpass`, `.my.cnf`, `.npmrc`, `.pypirc` (tool credentials)
 - `credentials.json`, `service-account*.json` (cloud credentials)
 - `.aws/credentials`, `.docker/config.json`, `kubeconfig`, `.kube/config` (service configs)
+- `.envrc`, `.env/**`, `.git-credentials`, `_netrc`, `.git/modules/**/config`, `.ssh/**`, `.aws/**`, `.gnupg/**`, `.azure/**`, `.config/gcloud/**`, `.config/gh/hosts.yml`, `.gem/credentials`, `.dockercfg`, `.vault-token`, `.htpasswd`, `.boto` (more credential stores)
+- `*.keystore`, `*.jks`, `*.kdbx`, `*.tfstate`, `*.tfvars`, `.terraform/**`, `secrets.{yml,yaml,json,toml}`, `client_secret*.json`, `application_default_credentials.json`, `secring.gpg`
 - `.runs`, `.runs/**` (the harness's own run logs, so the model cannot rewrite its audit trail through file tools)
 - `.operatorignore` (the deny rules themselves)
 

@@ -365,3 +365,26 @@ class TestBuiltinDenyCoverage:
         r = write_file(".runs/r1/run.jsonl", "forged\n", workspace, sensitive_checker=checker)
         assert not r.success
         assert log.read_text(encoding="utf-8") == "real\n"
+
+
+
+# Measured on 15ad078: every one of these was readable through the file tools.
+@pytest.mark.parametrize("rel", [
+    ".envrc", "sub/.envrc", ".env/prod", ".git-credentials", "_netrc",
+    ".git/modules/lib/config", ".ssh/config", ".aws/config", ".gnupg/secring.gpg",
+    ".azure/accessTokens.json", ".config/gcloud/credentials.db", ".config/gh/hosts.yml",
+    ".gem/credentials", ".dockercfg", ".vault-token", ".htpasswd", ".boto",
+    "release.keystore", "app.jks", "vault.kdbx", "terraform.tfstate", "terraform.tfstate.backup",
+    "prod.tfvars", ".terraform/terraform.tfstate", "secrets.yml", "config/secrets.json",
+    "client_secret_123.json", "application_default_credentials.json", "secring.gpg",
+])
+def test_round3_credential_files_are_denied(tmp_path, rel):
+    assert SensitivePathChecker(tmp_path).is_sensitive(rel)
+
+
+@pytest.mark.parametrize("rel", [
+    "env.py", "src/secrets.py", "docs/secrets-management.md", "environment.ts",
+    "tests/test_keystore_helper.py", "terraform/main.tf", "ssh_config_parser.py", "README.md",
+])
+def test_round3_denylist_leaves_ordinary_files_alone(tmp_path, rel):
+    assert not SensitivePathChecker(tmp_path).is_sensitive(rel)
