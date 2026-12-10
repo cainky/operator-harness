@@ -55,3 +55,39 @@ def test_dangerous_behind_wrapper_still_prompts_in_yolo(argv):
 ])
 def test_ordinary_wrapped_commands_unchanged_in_yolo(argv):
     assert yolo(argv) == PolicyDecision.ALLOW
+
+
+# Wrappers that were missing from the list (measured: all ALLOWED in YOLO before),
+# including ones whose first plain argument is not the command, and tools that take
+# the whole command as one string.
+@pytest.mark.parametrize("argv,expected", [
+    (["ionice", "-c3", "rm", "-rf", "/"], PolicyDecision.PROMPT),
+    (["taskset", "1", "bash", "-c", "x"], PolicyDecision.PROMPT),
+    (["taskset", "-c", "0", "bash"], PolicyDecision.PROMPT),
+    (["strace", "-f", "shutdown"], PolicyDecision.HARD_DENY),
+    (["flock", "/tmp/l", "rm", "-rf", "/"], PolicyDecision.PROMPT),
+    (["chrt", "-f", "1", "reboot"], PolicyDecision.HARD_DENY),
+    (["chrt", "1", "shutdown"], PolicyDecision.HARD_DENY),
+    (["unbuffer", "bash"], PolicyDecision.PROMPT),
+    (["valgrind", "python", "-c", "x"], PolicyDecision.PROMPT),
+    (["chroot", "/", "bash"], PolicyDecision.PROMPT),
+    (["firejail", "bash"], PolicyDecision.PROMPT),
+    (["runuser", "-u", "x", "bash"], PolicyDecision.PROMPT),
+    (["sg", "grp", "bash"], PolicyDecision.PROMPT),
+    (["parallel", "rm", "-rf", ":::", "/"], PolicyDecision.PROMPT),
+    (["timeout", "-s", "KILL", "5", "rm", "-rf", "/"], PolicyDecision.PROMPT),
+    (["watch", "rm -rf /"], PolicyDecision.PROMPT),
+    (["script", "-c", "shutdown now", "/dev/null"], PolicyDecision.PROMPT),
+    (["flock", "-c", "rm -rf /", "/tmp/l"], PolicyDecision.PROMPT),
+    (["sg", "grp", "-c", "x"], PolicyDecision.PROMPT),
+    # unchanged ordinary use
+    (["taskset", "-c", "0", "pytest"], PolicyDecision.ALLOW),
+    (["flock", "/tmp/l", "pytest"], PolicyDecision.ALLOW),
+    (["chrt", "-f", "1", "pytest"], PolicyDecision.ALLOW),
+    (["env", "-u", "HOME", "pytest"], PolicyDecision.ALLOW),
+    (["timeout", "5", "grep", "bash", "f"], PolicyDecision.ALLOW),
+    (["nice", "-n", "10", "pytest"], PolicyDecision.ALLOW),
+    (["strace", "-o", "out.txt", "python", "x.py"], PolicyDecision.ALLOW),
+])
+def test_more_wrappers(argv, expected):
+    assert yolo(argv) == expected
