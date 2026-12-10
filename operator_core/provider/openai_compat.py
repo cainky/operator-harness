@@ -67,6 +67,8 @@ class OpenAICompatInvalidJSONError(OpenAICompatError):
 class OpenAICompatProvider:
     """OpenAI-compatible provider for any server implementing the chat completions API."""
 
+    name = "openai"
+
     def __init__(
         self,
         base_url: str = "http://localhost:11434",

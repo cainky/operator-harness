@@ -238,7 +238,8 @@ async def _run_agent(
     if max_spend_usd is not None:
         config["max_spend_usd"] = max_spend_usd
 
-    run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config)
+    run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config,
+                     echo=sys.stdout if json_output else None)
 
     # Create budget config
     budget = BudgetConfig(

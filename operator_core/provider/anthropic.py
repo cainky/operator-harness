@@ -52,6 +52,8 @@ class AnthropicTimeoutError(AnthropicError):
 class AnthropicProvider:
     """Anthropic provider using the Messages API."""
 
+    name = "anthropic"
+
     API_VERSION = "2023-06-01"
 
     def __init__(
