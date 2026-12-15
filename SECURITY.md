@@ -135,7 +135,7 @@ Operator validates paths before operations and checks for reparse points, but ca
 - Conservative denial of all suspicious path patterns
 - Reads open the final path without following a symlink and without blocking, accept only a regular file (never a FIFO or device the model created), and check the size on the open handle, so a swapped-in symlink, a pipe or a huge file cannot hang or exhaust the host process
 
-A symlink swapped into an intermediate directory between the check and the use is still not caught. Commands in the Docker runner act inside the container, but the harness's file tools (and the MCP sandbox's `sandbox_read`, `sandbox_write` and `sandbox_patch`) run on the host against files that code in the container can change, so this race applies to them too.
+A symlink or junction swapped into an intermediate directory between the check and the use is still not caught against an independent process that can concurrently modify the workspace. The Docker runner now destroys its container after each command, preventing daemonized command children from persisting and racing later host-side file operations. MCP sandbox operations also share a lock. Native and WSL commands run with the host user's permissions and remain outside this protection; the path jail is not a security boundary against other same-user processes.
 
 ### Network isolation
 
@@ -185,7 +185,7 @@ When using `--runner docker` or `--ci`, commands execute inside ephemeral contai
 | `--security-opt` | `no-new-privileges` | Prevent privilege escalation |
 | `--read-only` | (root fs) | Root filesystem is read-only |
 
-The workspace is bind-mounted read-write at `/workspace`. The container is reused across commands within a run, tainted and recreated on timeout, and destroyed at run end.
+The workspace is bind-mounted read-write at `/workspace`. A fresh container runs each command and is destroyed immediately afterward, including after timeout. Workspace files persist through the bind mount; container-local files, installed tools and background processes do not persist between commands.
 
 ## Policies and modes
 

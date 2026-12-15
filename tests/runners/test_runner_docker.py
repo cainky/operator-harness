@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -309,17 +310,16 @@ class TestDockerRunnerClose:
 
 
 class TestDockerRunnerCrashRecovery:
-    """Test container-died-between-calls recovery."""
+    """Test disposal and fresh-container creation."""
 
     @patch("operator_core.runners.docker.runner.rm_container")
     @patch("operator_core.runners.docker.runner.start_container")
     @patch("operator_core.runners.docker.runner.create_container", return_value="new_container_id")
     @patch("operator_core.runners.docker.runner.ensure_image")
-    @patch("operator_core.runners.docker.runner.container_running", return_value=False)
-    def test_recreates_on_dead_container(
-        self, mock_running, mock_image, mock_create, mock_start, mock_rm
+    def test_recreates_leftover_container(
+        self, mock_image, mock_create, mock_start, mock_rm
     ):
-        """If container is dead, _ensure_container should recreate."""
+        """Any leftover container is removed before creating a fresh one."""
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "dead_container"
         runner._workspace_root = Path("/tmp/ws")
@@ -335,23 +335,33 @@ class TestDockerRunnerCrashRecovery:
         cid = runner._ensure_container(Path("/tmp/ws"))
 
         assert cid == "new_container_id"
-        mock_running.assert_called_once_with("dead_container")
         mock_rm.assert_called_once_with("dead_container")
         mock_create.assert_called_once()
         mock_start.assert_called_once_with("new_container_id")
 
-    @patch("operator_core.runners.docker.runner.container_running", return_value=True)
-    def test_reuses_live_container(self, mock_running):
-        """If container is still running, reuse it."""
+    @patch("operator_core.runners.docker.runner.rm_container")
+    @patch("operator_core.runners.docker.runner.start_container")
+    @patch("operator_core.runners.docker.runner.create_container", return_value="fresh_id")
+    @patch("operator_core.runners.docker.runner.ensure_image")
+    def test_always_replaces_live_container(self, mock_image, mock_create, mock_start, mock_rm):
+        """A live container is also discarded before a new command."""
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "live_container"
         runner._workspace_root = Path("/tmp/ws")
         runner._tainted = False
+        runner.image = "python:3.11-slim"
+        runner.network = "none"
+        runner.cpus = None
+        runner.memory = None
+        runner.pids_limit = None
+        runner.readonly_root = True
+        runner.allow_root = True
 
         cid = runner._ensure_container(Path("/tmp/ws"))
 
-        assert cid == "live_container"
-        mock_running.assert_called_once_with("live_container")
+        assert cid == "fresh_id"
+        mock_rm.assert_called_once_with("live_container")
+        mock_create.assert_called_once()
 
     @patch("operator_core.runners.docker.runner.rm_container")
     @patch("operator_core.runners.docker.runner.start_container")
@@ -380,8 +390,8 @@ class TestDockerRunnerCrashRecovery:
         mock_rm.assert_called_once_with("tainted_container")
         mock_create.assert_called_once()
 
-    def test_timeout_sets_tainted_flag(self):
-        """run_cmd should set _tainted when exec returns TIMEOUT."""
+    def test_timeout_destroys_container_and_sets_tainted_flag(self):
+        """A timed-out command is marked tainted and its container is stopped immediately."""
         from operator_core.tools.command import TIMEOUT as T
         from operator_core.tools.command import CmdResult
 
@@ -403,7 +413,9 @@ class TestDockerRunnerCrashRecovery:
             duration_ms=1000,
         )
         with patch("operator_core.runners.docker.runner.exec_cmd", return_value=timeout_result), \
-             patch("operator_core.runners.docker.runner.container_running", return_value=True):
+             patch.object(runner, "_ensure_container", return_value="some_id"), \
+             patch("operator_core.runners.docker.runner.kill_container") as mock_kill, \
+             patch("operator_core.runners.docker.runner.rm_container") as mock_rm:
             result = runner.run_cmd(
                 cmd=["sleep", "999"],
                 workspace_root=Path("/tmp/ws"),
@@ -411,6 +423,36 @@ class TestDockerRunnerCrashRecovery:
 
         assert result.error_code == T
         assert runner._tainted is True
+        assert runner._container_id is None
+        mock_kill.assert_called_once_with("some_id")
+        mock_rm.assert_called_once_with("some_id")
+
+    def test_successful_command_destroys_container(self):
+        from operator_core.tools.command import CmdResult
+
+        runner = DockerRunner.__new__(DockerRunner)
+        runner._container_id = "some_id"
+        runner._workspace_root = Path("/tmp/ws")
+        runner._tainted = False
+        runner.image = "test"
+        runner.network = "none"
+        runner.cpus = None
+        runner.memory = None
+        runner.pids_limit = None
+        runner.readonly_root = True
+        runner.allow_root = True
+        result = CmdResult(success=True, stdout="ok", duration_ms=1)
+
+        with patch("operator_core.runners.docker.runner.exec_cmd", return_value=result), \
+             patch.object(runner, "_ensure_container", return_value="some_id"), \
+             patch("operator_core.runners.docker.runner.kill_container") as mock_kill, \
+             patch("operator_core.runners.docker.runner.rm_container") as mock_rm:
+            actual = runner.run_cmd(cmd=["echo", "ok"], workspace_root=Path("/tmp/ws"))
+
+        assert actual.success
+        assert runner._container_id is None
+        mock_kill.assert_called_once_with("some_id")
+        mock_rm.assert_called_once_with("some_id")
 
 
 class TestBuildCreateArgvSpaces:
@@ -539,8 +581,8 @@ class TestDockerRunnerIntegration:
         assert not result.success
         assert result.error_code in ("TIMEOUT", "KILL_FAILED")
 
-    def test_container_survives_timeout(self):
-        """After timeout, container should still be alive for reuse."""
+    def test_container_is_recreated_after_timeout(self):
+        """A later command gets a fresh container after timeout cleanup."""
         # Trigger a timeout
         self.runner.run_cmd(
             cmd=["sleep", "9999"],
@@ -548,15 +590,15 @@ class TestDockerRunnerIntegration:
             timeout_s=1,
         )
 
-        # Container should still work for next command
+        # The next command should work in a fresh container.
         result = self.runner.run_cmd(
             cmd=["echo", "still alive"],
             workspace_root=self.workspace,
         )
 
-        # Either succeeds (container survived), or recreates
-        if result.success:
-            assert "still alive" in result.stdout
+        assert result.success
+        assert "still alive" in result.stdout
+        assert self.runner._container_id is None
 
     def test_output_truncation(self):
         """Output exceeding max_output_bytes should be truncated."""
@@ -605,50 +647,58 @@ class TestDockerRunnerIntegration:
         assert host_file.exists()
         assert host_file.read_text() == "container wrote this"
 
-    def test_container_reuse(self):
-        """Multiple run_cmd calls should reuse the same container."""
+    def test_container_is_destroyed_after_each_command(self):
+        """Each command gets a disposable container; workspace data still persists."""
         result1 = self.runner.run_cmd(
-            cmd=["echo", "first"],
+            cmd=["python3", "-c", "open('/workspace/persist.txt', 'w').write('first')"],
             workspace_root=self.workspace,
         )
-        cid_after_first = self.runner._container_id
+        assert result1.success
+        assert self.runner._container_id is None
 
         result2 = self.runner.run_cmd(
-            cmd=["echo", "second"],
+            cmd=["cat", "/workspace/persist.txt"],
             workspace_root=self.workspace,
         )
-        cid_after_second = self.runner._container_id
 
-        assert result1.success
         assert result2.success
-        assert cid_after_first == cid_after_second
+        assert "first" in result2.stdout
+        assert self.runner._container_id is None
 
-    def test_crash_recovery(self):
-        """If container dies between calls, runner should recreate."""
-        # First call creates the container
+    def test_each_command_starts_with_a_clean_container(self):
+        """A new command starts clean after the previous container was removed."""
         result1 = self.runner.run_cmd(
             cmd=["echo", "before crash"],
             workspace_root=self.workspace,
         )
         assert result1.success
-        old_cid = self.runner._container_id
+        assert self.runner._container_id is None
 
-        # Kill the container externally
-        subprocess.run(
-            ["docker", "rm", "-f", old_cid],
-            capture_output=True,
-            timeout=10,
-        )
-
-        # Next call should detect the dead container and recreate
         result2 = self.runner.run_cmd(
             cmd=["echo", "after crash"],
             workspace_root=self.workspace,
         )
         assert result2.success
         assert "after crash" in result2.stdout
-        # Should be a different container
-        assert self.runner._container_id != old_cid
+        assert self.runner._container_id is None
+
+    def test_background_process_cannot_survive_command(self):
+        """A daemonized child cannot mutate the workspace after its command returns."""
+        marker = self.workspace / "background_child_marker.txt"
+        code = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(1); "
+            "open('/workspace/background_child_marker.txt', 'w').write('survived')\"], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+            "start_new_session=True)"
+        )
+        result = self.runner.run_cmd(
+            cmd=["python3", "-c", code], workspace_root=self.workspace,
+        )
+        assert result.success
+        time.sleep(1.3)
+        assert not marker.exists()
+        assert self.runner._container_id is None
 
     def test_env_override(self):
         result = self.runner.run_cmd(
