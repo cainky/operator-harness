@@ -14,12 +14,13 @@ import asyncio
 import hashlib
 import logging
 import math
+import os
 import stat as stat_module
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
-from operator_core.path_jail import PathJailError, is_reparse_point, validate_path
+from operator_core.path_jail import PathJailError, validate_path
 from operator_core.policy.engine import Mode, PolicyDecision, PolicyEngine
 from operator_core.redaction import Redactor
 from operator_core.runners.docker.runner import DockerRunner
@@ -86,14 +87,10 @@ class SandboxManager:
         allow_sensitive: bool = False,
         redact_artifacts: bool = False,
     ):
-        # Safety: reject symlinked workspace BEFORE resolve() follows the link.
-        # If the path exists and is a symlink/reparse point, reject it so we
-        # know exactly which directory we're mounting into Docker.
-        if workspace.exists() and (
-            is_reparse_point(workspace) or workspace.is_symlink()
-        ):
-            raise ValueError(f"Workspace root is a symlink: {workspace}")
-
+        workspace = Path(os.path.abspath(workspace))
+        reason = dangerous_workspace_reason(workspace)
+        if reason:
+            raise ValueError(f"Refusing dangerous workspace root: {workspace} ({reason})")
         self.workspace = workspace.resolve()
 
         # Safety: the whole workspace is mounted into the container, where the

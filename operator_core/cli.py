@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import secrets
 import sys
 from dataclasses import dataclass
@@ -196,7 +197,7 @@ def _make_confirmation_callback(json_output: bool, out: Console):
 def _create_workspace(base: Path | None) -> Path:
     """Create or validate workspace directory."""
     if base:
-        workspace = Path(base).resolve()
+        workspace = Path(os.path.abspath(base))
         reason = dangerous_workspace_reason(workspace)
         if reason:
             typer.echo(
@@ -204,6 +205,7 @@ def _create_workspace(base: Path | None) -> Path:
                 err=True,
             )
             raise typer.Exit(code=2)
+        workspace = workspace.resolve()
         workspace.mkdir(parents=True, exist_ok=True)
         return workspace
 

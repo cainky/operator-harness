@@ -389,14 +389,16 @@ class TestDockerRunnerCrashRecovery:
         mock_rm.assert_called_once_with("tainted_container")
         mock_create.assert_called_once()
 
-    def test_timeout_destroys_container_and_sets_tainted_flag(self):
+    def test_timeout_destroys_container_and_sets_tainted_flag(self, tmp_path):
         """A timed-out command is marked tainted and its container is stopped immediately."""
         from operator_core.tools.command import TIMEOUT as T
         from operator_core.tools.command import CmdResult
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "some_id"
-        runner._workspace_root = Path("/tmp/ws")
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        runner._workspace_root = workspace
         runner._tainted = False
         runner.image = "test"
         runner.network = "none"
@@ -417,7 +419,7 @@ class TestDockerRunnerCrashRecovery:
              patch("operator_core.runners.docker.runner.rm_container") as mock_rm:
             result = runner.run_cmd(
                 cmd=["sleep", "999"],
-                workspace_root=Path("/tmp/ws"),
+                workspace_root=workspace,
             )
 
         assert result.error_code == T
@@ -426,12 +428,14 @@ class TestDockerRunnerCrashRecovery:
         mock_kill.assert_called_once_with("some_id")
         mock_rm.assert_called_once_with("some_id")
 
-    def test_successful_command_destroys_container(self):
+    def test_successful_command_destroys_container(self, tmp_path):
         from operator_core.tools.command import CmdResult
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "some_id"
-        runner._workspace_root = Path("/tmp/ws")
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        runner._workspace_root = workspace
         runner._tainted = False
         runner.image = "test"
         runner.network = "none"
@@ -446,7 +450,7 @@ class TestDockerRunnerCrashRecovery:
              patch.object(runner, "_ensure_container", return_value="some_id"), \
              patch("operator_core.runners.docker.runner.kill_container") as mock_kill, \
              patch("operator_core.runners.docker.runner.rm_container") as mock_rm:
-            actual = runner.run_cmd(cmd=["echo", "ok"], workspace_root=Path("/tmp/ws"))
+            actual = runner.run_cmd(cmd=["echo", "ok"], workspace_root=workspace)
 
         assert actual.success
         assert runner._container_id is None
