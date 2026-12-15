@@ -206,12 +206,12 @@ class DockerRunner:
         """
         start_time = time.monotonic()
 
-        # Validate the root even for cwd='.' so configured reparse points and
-        # already-swapped workspace ancestors are rejected before bind setup.
-        # The Docker daemon still resolves a host path later; this check is not
-        # OS isolation against a concurrent same-user path replacement.
+        # Resolve the root once through the jail, then use that canonical path
+        # for both CWD validation and the bind mount. This prevents a later
+        # replacement of the caller's lexical root from changing the mount.
         try:
-            work_dir = validate_path(cwd, workspace_root)
+            validated_root = validate_path(".", workspace_root)
+            work_dir = validate_path(cwd, validated_root)
         except PathJailError as e:
             return CmdResult(
                 success=False,
@@ -238,7 +238,7 @@ class DockerRunner:
 
         # Translate cwd to container path
         try:
-            container_workdir = self._host_cwd_to_container(cwd, workspace_root)
+            container_workdir = self._host_cwd_to_container(cwd, validated_root)
         except ValueError as e:
             return CmdResult(
                 success=False,
@@ -249,7 +249,7 @@ class DockerRunner:
 
         # Ensure container is running
         try:
-            container_id = self._ensure_container(workspace_root)
+            container_id = self._ensure_container(validated_root)
         except DockerRunnerError as e:
             return CmdResult(
                 success=False,

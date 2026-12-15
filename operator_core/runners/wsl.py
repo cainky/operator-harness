@@ -85,9 +85,12 @@ class WSLRunner:
         """
         start_time = time.monotonic()
 
-        # Validate cwd on Windows side (path jail)
+        # Resolve the workspace root through the jail first. Use that canonical
+        # root for CWD validation and WSL translation so later replacement of
+        # the caller's lexical path cannot redirect the working directory.
         try:
-            work_dir = validate_path(cwd, workspace_root)
+            validated_root = validate_path(".", workspace_root)
+            work_dir = validate_path(cwd, validated_root)
         except PathJailError as e:
             return CmdResult(
                 success=False,
@@ -115,7 +118,7 @@ class WSLRunner:
 
         # Translate paths to WSL
         try:
-            windows_abs_to_wsl(str(workspace_root.resolve()), self.distro)  # validate
+            windows_abs_to_wsl(str(validated_root), self.distro)  # validate
             cwd_wsl = windows_abs_to_wsl(str(work_dir), self.distro)
         except WSLPathError as e:
             return CmdResult(
