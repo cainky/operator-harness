@@ -846,7 +846,8 @@ def mcp_serve(
         None, "--base-url", help="Override provider base URL"
     ),
     api_key: str | None = typer.Option(
-        None, "--api-key", help="API key for provider"
+        None, "--api-key",
+        help="API key for provider (prefer OPENAI_API_KEY or ANTHROPIC_API_KEY env vars)",
     ),
     allow_model: list[str] = typer.Option(
         [], "--allow-model",
@@ -904,11 +905,22 @@ def mcp_serve(
     log_level = logging.DEBUG if log_prompts else logging.INFO
     logging.basicConfig(level=log_level, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
+    if not math.isfinite(rate_limit) or rate_limit <= 0:
+        typer.echo("Error: --rate-limit must be a finite positive number.", err=True)
+        raise typer.Exit(code=1)
+
     loopback = _is_loopback_host(host)
     if not token and not loopback:
         typer.echo(
             f"Error: --host {host} exposes the server beyond this machine; "
             "a bearer token is required (--token or OPERATOR_HARNESS_MCP_TOKEN).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if token and not loopback and len(token.encode("utf-8")) < 32:
+        typer.echo(
+            "Error: a non-loopback MCP server requires a bearer token of at least "
+            "32 bytes; generate one with a cryptographically secure random source.",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -972,6 +984,11 @@ def mcp_serve(
     app_instance = server.create_app()
 
     console.print(f"[bold]Starting MCP server on {host}:{port}[/bold]")
+    if not loopback:
+        console.print(
+            "[yellow]MCP serves plain HTTP: expose it only over an encrypted private "
+            "network or through a TLS-terminating proxy.[/yellow]"
+        )
     if model:
         console.print(f"Chat model: {model}")
     if sandbox_workspace:

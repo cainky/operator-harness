@@ -162,7 +162,9 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
     decision = policy.check_command(cmd)
     if decision.decision != PolicyDecision.ALLOW:
         reason = ", ".join(decision.reason_codes) or "command_not_allowed"
-        logger.warning("MCP sandbox command denied by policy (%s): %r", reason, cmd)
+        logger.warning(
+            "MCP sandbox command denied by policy (%s; argc=%d)", reason, len(cmd)
+        )
         return _mcp_error(
             f"Command denied by sandbox policy ({reason}). "
             "Run it through an interactive Operator session if it needs confirmation.",

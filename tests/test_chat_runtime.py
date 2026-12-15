@@ -179,6 +179,69 @@ class TestConcurrentSessionSerialization:
         assert messages[1].content == f"reply to {messages[0].content}"
         assert messages[3].content == f"reply to {messages[2].content}"
 
+    async def test_reset_waits_for_queued_asks_and_new_asks_use_live_session(self):
+        started = [asyncio.Event() for _ in range(3)]
+        releases = [asyncio.Event() for _ in range(3)]
+        active_calls = 0
+        max_active_calls = 0
+        call_index = 0
+
+        async def controlled_completion(messages, **kwargs):
+            nonlocal active_calls, max_active_calls, call_index
+            index = call_index
+            call_index += 1
+            active_calls += 1
+            max_active_calls = max(max_active_calls, active_calls)
+            started[index].set()
+            await releases[index].wait()
+            active_calls -= 1
+            return CompletionResult(
+                content=f"reply-{index}",
+                finish_reason=FinishReason.STOP,
+                usage=Usage(prompt_tokens=2, completion_tokens=2, total_tokens=4),
+            )
+
+        mock_prov = AsyncMock()
+        mock_prov.chat_completion = controlled_completion
+        mock_prov.close = AsyncMock()
+        runtime = ChatRuntime()
+        runtime._providers["ollama/qwen2.5-coder:14b"] = (
+            mock_prov,
+            "qwen2.5-coder:14b",
+        )
+
+        first = asyncio.create_task(runtime.ask("first", session_id="reset-race"))
+        await started[0].wait()
+        second = asyncio.create_task(runtime.ask("second", session_id="reset-race"))
+        await asyncio.sleep(0)
+        assert runtime._sessions._active_leases["reset-race"] == 2
+
+        reset = asyncio.create_task(runtime.reset_session("reset-race"))
+        await asyncio.sleep(0)
+        assert not reset.done()
+
+        releases[0].set()
+        await started[1].wait()
+        third = asyncio.create_task(runtime.ask("third", session_id="reset-race"))
+        await asyncio.sleep(0)
+        assert not started[2].is_set()
+        assert not reset.done()
+
+        releases[1].set()
+        await first
+        await second
+        assert await reset is True
+
+        await started[2].wait()
+        session = runtime._sessions.get("reset-race")
+        assert session is not None
+        assert [message.content for message in session.messages if message.role == "user"] == [
+            "third"
+        ]
+        releases[2].set()
+        await third
+        assert max_active_calls == 1
+
 
 class TestMissingUsageAccounting:
     """P0 test: provider returning no usage must still count tokens."""
