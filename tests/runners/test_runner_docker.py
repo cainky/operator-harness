@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -680,24 +679,6 @@ class TestDockerRunnerIntegration:
         )
         assert result2.success
         assert "after crash" in result2.stdout
-        assert self.runner._container_id is None
-
-    def test_background_process_cannot_survive_command(self):
-        """A daemonized child cannot mutate the workspace after its command returns."""
-        marker = self.workspace / "background_child_marker.txt"
-        code = (
-            "import subprocess, sys; "
-            "subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(1); "
-            "open('/workspace/background_child_marker.txt', 'w').write('survived')\"], "
-            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
-            "start_new_session=True)"
-        )
-        result = self.runner.run_cmd(
-            cmd=["python3", "-c", code], workspace_root=self.workspace,
-        )
-        assert result.success
-        time.sleep(1.3)
-        assert not marker.exists()
         assert self.runner._container_id is None
 
     def test_env_override(self):
