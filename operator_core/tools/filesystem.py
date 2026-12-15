@@ -17,6 +17,8 @@ from operator_core.tools.base import ToolResult
 
 # Largest file apply_patch will load (it holds the old and new text in memory).
 MAX_PATCH_FILE_BYTES = 4 * 1024 * 1024
+MAX_LIST_ENTRIES = 500
+MAX_LIST_SCAN_ENTRIES = 10_000
 
 # Error codes
 NOT_FOUND = "NOT_FOUND"
@@ -69,6 +71,7 @@ class ListDirResult(ToolResult):
     entries: list[DirEntry] = []
     total_count: int = 0
     truncated: bool = False
+    count_is_lower_bound: bool = False
 
 
 class DeleteResult(ToolResult):
@@ -349,6 +352,14 @@ def list_dir(
     Returns:
         ListDirResult with directory entries
     """
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 0:
+        return ListDirResult(
+            success=False,
+            error_code="INVALID_ARGUMENT",
+            error_message="max_entries must be a non-negative integer",
+        )
+    max_entries = min(max_entries, MAX_LIST_ENTRIES)
+
     # Handle "." as workspace root
     if path == ".":
         validated_path = workspace_root.resolve()
@@ -381,11 +392,22 @@ def list_dir(
     try:
         # Get entries
         all_entries: list[DirEntry] = []
+        parent_rel = "" if path == "." else path.replace("\\", "/")
+        scanned = 0
+        scan_limited = False
         with anchored_path(workspace_root, validated_path) as safe_path:
             for entry in safe_path.entries():
+                if scanned >= MAX_LIST_SCAN_ENTRIES:
+                    scan_limited = True
+                    break
+                scanned += 1
                 try:
                     entry_stat = entry.stat(follow_symlinks=False) if hasattr(entry, "stat") else entry.lstat()
                     is_dir = stat_module.S_ISDIR(entry_stat.st_mode)
+                    if sensitive_checker and sensitive_checker.is_sensitive(
+                        f"{parent_rel}/{entry.name}" if parent_rel else entry.name
+                    ):
+                        continue
                     all_entries.append(
                         DirEntry(
                             name=entry.name,
@@ -397,21 +419,11 @@ def list_dir(
                     # Skip entries we can't stat
                     continue
 
-        # Filter out sensitive entries
-        if sensitive_checker:
-            parent_rel = "" if path == "." else path.replace("\\", "/")
-            all_entries = [
-                e for e in all_entries
-                if not sensitive_checker.is_sensitive(
-                    f"{parent_rel}/{e.name}" if parent_rel else e.name
-                )
-            ]
-
         # Sort by name
         all_entries.sort(key=lambda e: e.name.lower())
 
         total_count = len(all_entries)
-        truncated = total_count > max_entries
+        truncated = scan_limited or total_count > max_entries
         entries = all_entries[:max_entries]
 
         return ListDirResult(
@@ -419,6 +431,7 @@ def list_dir(
             entries=entries,
             total_count=total_count,
             truncated=truncated,
+            count_is_lower_bound=scan_limited,
         )
 
     except OSError as e:

@@ -27,7 +27,11 @@ from operator_core.runners.docker.runner import DockerRunner
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
 from operator_core.tools._anchored_fs import anchored_path
 from operator_core.tools._safe_read import FileTooLargeError
-from operator_core.tools.filesystem import MAX_PATCH_FILE_BYTES
+from operator_core.tools.filesystem import (
+    MAX_LIST_ENTRIES,
+    MAX_LIST_SCAN_ENTRIES,
+    MAX_PATCH_FILE_BYTES,
+)
 from operator_core.workspace_guard import dangerous_workspace_reason
 
 logger = logging.getLogger(__name__)
@@ -36,8 +40,6 @@ logger = logging.getLogger(__name__)
 MAX_READ_BYTES = 512 * 1024  # 512 KiB
 MAX_READ_LINES = 10_000
 MAX_WRITE_BYTES = 500 * 1024  # 500 KiB
-MAX_LIST_ENTRIES = 500
-MAX_LIST_SCAN_ENTRIES = 10_000
 MAX_PATCH_TEXT_BYTES = 256 * 1024  # 256 KiB per old_text/new_text
 MAX_EXEC_TIMEOUT = 300
 MAX_CMD_ITEMS = 32
