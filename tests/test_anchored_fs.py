@@ -9,6 +9,7 @@ import pytest
 
 from operator_core.path_jail import validate_path as real_validate_path
 from operator_core.tools import filesystem
+from operator_core.tools._anchored_fs import AnchoredPath, anchored_path
 
 
 def _replace_with_outside_link(workspace, outside):
@@ -56,4 +57,62 @@ def test_filesystem_operations_reject_directory_swap_after_validation(
 
     result = calls[operation]()
     assert not result.success
+    assert (outside / "file.txt").read_text() == "outside secret"
+
+
+@pytest.mark.parametrize("operation", ["read", "write", "list", "delete"])
+def test_handle_relative_operations_survive_swap_after_open(
+    tmp_path, monkeypatch, operation
+):
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    (workspace / "sub").mkdir(parents=True)
+    outside.mkdir()
+    (workspace / "sub" / "file.txt").write_text("inside")
+    (outside / "file.txt").write_text("outside secret")
+    target = workspace / "sub" if operation == "list" else workspace / "sub" / "file.txt"
+    safe = anchored_path(workspace, target)
+
+    if operation == "list":
+        original = AnchoredPath._entries_windows
+
+        def swap_after_open(handle):
+            if os.name == "nt":
+                with pytest.raises(OSError):
+                    (workspace / "sub").rename(workspace / "sub_before_race")
+            else:
+                _replace_with_outside_link(workspace, outside)
+            return original(handle)
+
+        if os.name == "nt":
+            monkeypatch.setattr(AnchoredPath, "_entries_windows", staticmethod(swap_after_open))
+        else:
+            original_scandir = os.scandir
+
+            def swap_before_scan(directory):
+                _replace_with_outside_link(workspace, outside)
+                return original_scandir(directory)
+
+            monkeypatch.setattr(os, "scandir", swap_before_scan)
+        with safe:
+            entries = safe.entries()
+        assert [entry.name for entry in entries] == ["file.txt"]
+    else:
+        with safe:
+            if os.name == "nt":
+                with pytest.raises(OSError):
+                    (workspace / "sub").rename(workspace / "sub_before_race")
+            else:
+                _replace_with_outside_link(workspace, outside)
+            if operation == "read":
+                assert safe.read(1024) == b"inside"
+            elif operation == "write":
+                safe.write(b"still inside")
+                destination = "sub" if os.name == "nt" else "sub_before_race"
+                assert (workspace / destination / "file.txt").read_text() == "still inside"
+            else:
+                safe.unlink()
+                destination = "sub" if os.name == "nt" else "sub_before_race"
+                assert not (workspace / destination / "file.txt").exists()
+
     assert (outside / "file.txt").read_text() == "outside secret"

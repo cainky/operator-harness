@@ -130,10 +130,10 @@ A malicious or compromised program executed via `run_cmd` could still attempt ha
 Operator validates paths before operations and anchors file access to opened directory handles:
 
 - POSIX traversal uses no-follow directory descriptors and descriptor-relative reads, writes, listings, and deletes.
-- Windows opens and checks directory components with reparse-point-aware handles before file operations.
+- Windows opens each component relative to its parent handle, rejects reparse points, and performs reads, atomic replacements, listings, and deletes relative to those handles. Open directory handles deny delete sharing so Windows cannot rename a traversed component during the operation.
 - Writes remain atomic, and reads accept only regular files and enforce size limits on the open handle.
 
-Race-injection tests replace an intermediate directory with an outside symlink/junction immediately after path validation; host file tools reject the operation without reading or changing the outside sentinel. On POSIX, descriptor-relative operations also prevent later path-component swaps from redirecting an operation. On Windows, operations still use path-based file calls after component handles are checked, so a sufficiently timed rename/reparse-point swap can race those calls. A fully hostile same-user process can also rename workspace directories. Native and WSL commands run with the host user's permissions, and the path jail is not an isolation boundary against such a process. The Docker runner destroys its container after each command, and MCP sandbox operations share a lock.
+Race-injection tests replace an intermediate directory with an outside symlink/junction immediately after path validation and attempt a rename after the directory handle is open. Host file tools reject the first swap or stay anchored to the opened directory, without reading or changing the outside sentinel. On POSIX, a same-user process that can rename an opened directory outside the workspace can move the directory object itself; this path jail is not an isolation boundary against arbitrary same-user filesystem actions. Native and WSL commands run with the host user's permissions. The Docker runner destroys its container after each command, and MCP sandbox operations share a lock.
 
 ### Network isolation
 
