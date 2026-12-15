@@ -246,3 +246,7 @@ Docker startup now counts regular-file links within the workspace and refuses co
 Focused filesystem/Docker/MCP tests passed in two runs: 124 passed / 4 skipped while Docker was available, then 102 passed / 26 skipped after Docker became unavailable. The actual MCP write reproduction was also rerun after the guard was added and returned `EXECUTION_ERROR` without changing the outside sentinel. The last full suite passed (1,791 passed / 18 skipped). Ruff, `git diff --check`, and gitleaks passed. Commit `9168647` passed CI run `49580845142` on Ubuntu, Windows, and the v1 contract job.
 
 Focused anchored filesystem and MCP tests: 70 passed / 2 skipped. Full suite after the hard-link fix: 1,775 passed / 29 skipped / 2 failed. Both failures are WSL execution tests on this host: `WSLRunner` reports WSL unavailable, and the second test receives no command output. Ruff, `git diff --check`, and gitleaks passed. CI run 49475336193 passed Ubuntu, Windows, and v1 contract.
+
+## Docker resource limits: 2026-12-15
+
+Direct Docker and `--ci` runs previously omitted CPU, memory, and PID limits unless the caller supplied flags. Docker defaults are now 2 CPUs, 2 GiB memory, and 512 PIDs, with CLI flags still available to raise the limits. The writable workspace remains a host bind mount without a disk quota, so a command can still fill the host filesystem. Full suite: 1,791 passed / 18 skipped; Ruff and gitleaks passed. Commit `627da4a` passed CI run `49583253793` on Ubuntu, Windows, and the v1 contract job.
