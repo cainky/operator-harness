@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 
 # Fixed mount point inside container
 CONTAINER_WORKSPACE = "/workspace"
+MAX_WORKSPACE_ENTRIES = 250_000
 
 
 def _has_external_hard_links(workspace: Path) -> bool:
@@ -45,29 +46,36 @@ def _has_external_hard_links(workspace: Path) -> bool:
     """
     names_by_file: dict[tuple[int, int], int] = {}
     links_by_file: dict[tuple[int, int], int] = {}
+    pending = [workspace]
+    scanned = 0
 
-    def raise_walk_error(error: OSError) -> None:
-        raise error
-
-    for directory, directories, filenames in os.walk(
-        workspace, followlinks=False, onerror=raise_walk_error
-    ):
-        current = Path(directory)
+    while pending:
+        current = pending.pop()
         if is_reparse_point(current):
             continue
-        directories[:] = [
-            name for name in directories if not is_reparse_point(current / name)
-        ]
-        for filename in filenames:
-            path = current / filename
-            info = os.stat(path, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
-                continue
-            if not info.st_ino:
-                return True
-            key = (info.st_dev, info.st_ino)
-            names_by_file[key] = names_by_file.get(key, 0) + 1
-            links_by_file[key] = info.st_nlink
+        with os.scandir(current) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > MAX_WORKSPACE_ENTRIES:
+                    raise OSError(
+                        f"workspace hard-link scan exceeds {MAX_WORKSPACE_ENTRIES} entries"
+                    )
+                path = Path(entry.path)
+                if is_reparse_point(path):
+                    continue
+                # os.stat provides Windows' file ID and link count; DirEntry.stat
+                # can report both as zero on some Windows filesystems.
+                info = os.stat(path, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
+                    continue
+                if not info.st_ino:
+                    return True
+                key = (info.st_dev, info.st_ino)
+                names_by_file[key] = names_by_file.get(key, 0) + 1
+                links_by_file[key] = info.st_nlink
 
     return any(links > names_by_file.get(key, 0) for key, links in links_by_file.items())
 
