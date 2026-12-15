@@ -374,6 +374,8 @@ ssh user@your-server.tail1234.ts.net "sudo journalctl -u operator-mcp -f"
 | CPUs | `1` | `--sandbox-cpus` |
 | PID limit | `256` | (hardcoded) |
 
+The direct Docker runner used by `--runner docker` and `--ci` defaults to 2 CPUs, 2 GiB of memory, and 512 processes. Raise these with `--docker-cpus`, `--docker-mem`, and `--docker-pids` for larger workloads.
+
 See `SECURITY.md` for the full Docker security defaults and supported configurations table.
 
 ## Tips

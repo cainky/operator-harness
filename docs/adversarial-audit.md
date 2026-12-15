@@ -138,7 +138,7 @@ if re.search(r"[/\\]\.[/\\]|[/\\]\.$", requested):
 
 3. **Shell Metacharacters:** Commands are passed as argv arrays, not shell strings. If any code path constructs shell commands from user input, injection could occur.
 
-4. **Resource Exhaustion:** No protection against disk-filling, CPU exhaustion, or fork bombs from allowed commands.
+4. **Workspace Disk Exhaustion:** Docker CPU, memory, and PID use is now bounded by default. The writable workspace has no disk quota, so a command can still fill the host filesystem. Native and WSL commands also share the host's normal resource limits.
 
 ### Accepted Risks
 

@@ -108,6 +108,9 @@ class TestBuildCreateArgv:
         assert "--security-opt" in argv
         assert "no-new-privileges" in argv
         assert "--read-only" in argv
+        assert argv[argv.index("--cpus") + 1] == "2"
+        assert argv[argv.index("--memory") + 1] == "2g"
+        assert argv[argv.index("--pids-limit") + 1] == "512"
         # Entrypoint
         assert argv[-2:] == ["sleep", "infinity"]
 

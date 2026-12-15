@@ -394,13 +394,13 @@ def run(
         "none", "--docker-network", help="Docker network mode: none, bridge, host (default none)"
     ),
     docker_cpus: str | None = typer.Option(
-        None, "--docker-cpus", help="Docker CPU limit (e.g. '1.5')"
+        "2", "--docker-cpus", help="Docker CPU limit (default: 2)"
     ),
     docker_mem: str | None = typer.Option(
-        None, "--docker-mem", help="Docker memory limit (e.g. '512m')"
+        "2g", "--docker-mem", help="Docker memory limit (default: 2g)"
     ),
     docker_pids: int | None = typer.Option(
-        None, "--docker-pids", help="Docker PID limit"
+        512, "--docker-pids", help="Docker PID limit (default: 512)"
     ),
     docker_readonly: bool = typer.Option(
         True, "--docker-readonly/--no-docker-readonly", help="Read-only root filesystem (default true)"

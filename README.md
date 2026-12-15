@@ -247,6 +247,7 @@ The host sends one unpaid request to each seller URL the model picks (private an
 | `--redact-artifacts` | Scrub credentials from command output before it is logged or shown to the model |
 | `--allow-sensitive` | Override the sensitive path denylist (use with caution) |
 | `--docker-network none` | No network access from container (default) |
+| `--docker-cpus 2`, `--docker-mem 2g`, `--docker-pids 512` | Bound Docker command resources by default; raise limits for larger workloads |
 
 `.operatorignore` in the workspace root extends the sensitive path denylist using gitignore syntax.
 
