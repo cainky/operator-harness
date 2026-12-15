@@ -229,6 +229,39 @@ def test_windows_short_names_resolve_to_the_denied_file(tmp_path):
     assert read_file(short, ws, sensitive_checker=c).error_code == "SENSITIVE_PATH_DENIED"
 
 
+@windows_only
+def test_short_name_in_double_dot_directory_cannot_bypass_denylist(tmp_path):
+    ws = tmp_path / "ws"
+    private_dir = ws / "..credential-store"
+    private_dir.mkdir(parents=True)
+    target = private_dir / "credentials.json"
+    target.write_text('{"token":"secret"}')
+
+    import ctypes
+    dir_buf = ctypes.create_unicode_buffer(260)
+    file_buf = ctypes.create_unicode_buffer(260)
+    dir_n = ctypes.windll.kernel32.GetShortPathNameW(str(private_dir), dir_buf, 260)
+    file_n = ctypes.windll.kernel32.GetShortPathNameW(str(target), file_buf, 260)
+    if (
+        not dir_n
+        or not file_n
+        or os.path.basename(dir_buf.value).lower() == private_dir.name.lower()
+        or os.path.basename(file_buf.value).lower() == target.name.lower()
+    ):
+        pytest.skip("8.3 short names are disabled on this volume")
+
+    short = os.path.join(
+        os.path.basename(dir_buf.value), os.path.basename(file_buf.value)
+    )
+    checker = SensitivePathChecker(ws)
+    assert not checker.is_sensitive(short)  # Alias is not the denylisted basename.
+    result = read_file(short, ws, sensitive_checker=checker)
+    assert result.error_code == "SENSITIVE_PATH_DENIED", (short, result.error_message)
+    write_result = write_file(short, "{\"token\":\"overwritten\"}", ws, sensitive_checker=checker)
+    assert write_result.error_code == "SENSITIVE_PATH_DENIED"
+    assert target.read_text() == '{"token":"secret"}'
+
+
 # ---------------------------------------------------------------------------
 # Filesystem tools and command execution
 # ---------------------------------------------------------------------------

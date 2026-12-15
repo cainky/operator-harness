@@ -99,6 +99,9 @@ BUILTIN_DENY: tuple[str, ...] = (
 
 # Error code returned by filesystem / sandbox tools
 SENSITIVE_PATH_DENIED = "SENSITIVE_PATH_DENIED"
+MAX_IGNORE_FILE_BYTES = 1024 * 1024
+MAX_IGNORE_PATTERNS = 4096
+MAX_IGNORE_PATTERN_CHARS = 4096
 
 
 # ---------------------------------------------------------------------------
@@ -223,16 +226,30 @@ def _load_ignore_file(path: Path) -> list[str]:
     if not path.is_file():
         return []
 
-    patterns: list[str] = []
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_IGNORE_FILE_BYTES + 1)
     except OSError:
         return []
+    if len(raw) > MAX_IGNORE_FILE_BYTES:
+        raise ValueError(
+            f"{path.name} exceeds the {MAX_IGNORE_FILE_BYTES // (1024 * 1024)} MiB limit"
+        )
 
+    patterns: list[str] = []
+    text = raw.decode("utf-8", errors="replace")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        if len(stripped) > MAX_IGNORE_PATTERN_CHARS:
+            raise ValueError(
+                f"{path.name} contains a pattern longer than {MAX_IGNORE_PATTERN_CHARS} characters"
+            )
+        if len(patterns) >= MAX_IGNORE_PATTERNS:
+            raise ValueError(
+                f"{path.name} contains more than {MAX_IGNORE_PATTERNS} patterns"
+            )
         patterns.append(stripped)
     return patterns
 
@@ -295,7 +312,7 @@ class SensitivePathChecker:
             rel = os.path.relpath(resolved, self.workspace)
         except ValueError:  # different drive
             return True
-        if rel.startswith(".."):
+        if rel == os.pardir or rel.startswith(os.pardir + os.sep):
             return False  # outside the workspace: the path jail's job
         return self.is_sensitive(rel)
 

@@ -36,6 +36,31 @@ def checker(workspace: Path) -> SensitivePathChecker:
     return SensitivePathChecker(workspace)
 
 
+def test_oversized_workspace_ignore_is_rejected(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".operatorignore").write_bytes(b"#" * (1024 * 1024 + 1))
+
+    with pytest.raises(ValueError, match=r"\.operatorignore.*1 MiB"):
+        SensitivePathChecker(workspace)
+
+
+@pytest.mark.parametrize(
+    "contents, message",
+    [
+        ("x" * 4097, "pattern longer than 4096"),
+        ("x\n" * 4097, "more than 4096 patterns"),
+    ],
+)
+def test_workspace_ignore_pattern_limits_are_enforced(tmp_path, contents, message):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".operatorignore").write_text(contents, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        SensitivePathChecker(workspace)
+
+
 # ---------------------------------------------------------------------------
 # Pattern matching unit tests
 # ---------------------------------------------------------------------------
@@ -124,6 +149,18 @@ class TestSensitivePathChecker:
 
     def test_builtin_deny_netrc(self, checker: SensitivePathChecker):
         assert checker.is_sensitive(".netrc")
+
+    def test_resolved_sensitive_path_under_double_dot_named_directory(self, tmp_path):
+        workspace = tmp_path / "workspace"
+        private_dir = workspace / "..credential-store"
+        private_dir.mkdir(parents=True)
+        sensitive_file = private_dir / "credentials.json"
+        sensitive_file.write_text("{}", encoding="utf-8")
+        checker = SensitivePathChecker(workspace)
+
+        assert checker.is_sensitive_resolved(sensitive_file.resolve())
+        outside_file = tmp_path / "outside" / "credentials.json"
+        assert not checker.is_sensitive_resolved(outside_file)
 
     def test_allow_normal_files(self, checker: SensitivePathChecker):
         assert not checker.is_sensitive("src/main.py")
