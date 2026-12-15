@@ -22,7 +22,7 @@ from operator_core.provider.factory import create_provider
 from .budgets import BudgetPolicy
 from .context import estimate_messages_tokens, estimate_tokens, prune_messages
 from .errors import ChatError, ProviderError
-from .session import SessionStore
+from .session import MAX_SESSION_ID_LENGTH, SessionStore
 
 logger = logging.getLogger(__name__)
 
@@ -111,16 +111,32 @@ class ChatRuntime:
         The entire ask lifecycle is serialized per-session via asyncio.Lock.
         Budget checks happen BEFORE session state is mutated.
         """
+        if not isinstance(prompt, str) or not prompt:
+            raise ChatError("prompt must be a non-empty string", code="INVALID_ARGS")
+        if system is not None and not isinstance(system, str):
+            raise ChatError("system must be a string", code="INVALID_ARGS")
+        if provider is not None and not isinstance(provider, str):
+            raise ChatError("provider must be a string", code="INVALID_ARGS")
+        if model is not None and not isinstance(model, str):
+            raise ChatError("model must be a string", code="INVALID_ARGS")
         if max_tokens is not None and (
             isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
         ):
             raise ChatError("max_tokens must be a positive integer", code="INVALID_ARGS")
+        if session_id is not None and (
+            not isinstance(session_id, str) or len(session_id) > MAX_SESSION_ID_LENGTH
+        ):
+            raise ChatError(
+                f"session_id must be a string of at most {MAX_SESSION_ID_LENGTH} characters",
+                code="INVALID_ARGS",
+            )
         if (
             isinstance(temperature, bool)
             or not isinstance(temperature, (int, float))
             or not math.isfinite(temperature)
+            or not 0.0 <= temperature <= 2.0
         ):
-            raise ChatError("temperature must be a finite number", code="INVALID_ARGS")
+            raise ChatError("temperature must be a finite number from 0 to 2", code="INVALID_ARGS")
 
         model_spec = self._complete_spec(self._build_model_spec(provider, model), provider, model)
         if model_spec is not None and model_spec not in self._allowed_specs:
@@ -194,13 +210,30 @@ class ChatRuntime:
 
                 # --- Phase 5: Record usage (use estimates when provider omits) ---
                 response_text = result.content or ""
-
-                if result.usage:
-                    prompt_tokens = result.usage.prompt_tokens
-                    completion_tokens = result.usage.completion_tokens
+                estimated_completion_tokens = estimate_tokens(response_text)
+                reported_prompt_tokens = getattr(result.usage, "prompt_tokens", None)
+                reported_completion_tokens = getattr(result.usage, "completion_tokens", None)
+                if (
+                    type(reported_prompt_tokens) is int
+                    and reported_prompt_tokens >= 0
+                    and type(reported_completion_tokens) is int
+                    and reported_completion_tokens >= 0
+                ):
+                    # Provider usage is untrusted. Never let a buggy or hostile
+                    # endpoint under-report actual request/response size and evade
+                    # session or provider budgets.
+                    prompt_tokens = max(estimated_tokens, reported_prompt_tokens)
+                    completion_tokens = max(
+                        estimated_completion_tokens, reported_completion_tokens
+                    )
                 else:
+                    if result.usage is not None:
+                        logger.warning(
+                            "provider %s returned invalid token usage; estimating",
+                            provider_key,
+                        )
                     prompt_tokens = estimated_tokens
-                    completion_tokens = estimate_tokens(response_text)
+                    completion_tokens = estimated_completion_tokens
 
                 session.record_usage(prompt_tokens, completion_tokens)
                 self._budget.record_usage(provider_key, prompt_tokens, completion_tokens)
@@ -211,7 +244,7 @@ class ChatRuntime:
             session.add_assistant_message(response_text)
 
         logger.info(
-            "ask completed: session=%s provider=%s model=%s tokens=%d+%d latency=%dms",
+            "ask completed: session=%r provider=%s model=%s tokens=%d+%d latency=%dms",
             session.session_id,
             provider_key,
             model_name,

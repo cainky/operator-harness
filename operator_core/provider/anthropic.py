@@ -21,6 +21,7 @@ from . import (
     ToolSchema,
     Usage,
 )
+from ._http import post_bounded_json
 
 
 class AnthropicError(Exception):
@@ -209,39 +210,39 @@ class AnthropicProvider:
             start_time = time.perf_counter()
 
             try:
-                response = await client.post("/v1/messages", json=payload)
+                status_code, body = await post_bounded_json(client, "/v1/messages", payload)
                 latency_ms = int((time.perf_counter() - start_time) * 1000)
 
                 # Check for rate limit
-                if response.status_code == 429:
+                if status_code == 429:
                     if rate_limit_retries < self.max_retries_rate_limit:
                         rate_limit_retries += 1
                         await self._backoff(rate_limit_retries)
                         continue
                     raise AnthropicRateLimitError(
                         f"Rate limit exceeded after {rate_limit_retries} retries",
-                        status_code=429,
+                        status_code=status_code,
                     )
 
                 # Check for server errors
-                if 500 <= response.status_code < 600:
+                if 500 <= status_code < 600:
                     if server_error_retries < self.max_retries_server_error:
                         server_error_retries += 1
                         await self._backoff(server_error_retries)
                         continue
                     raise AnthropicServerError(
-                        f"Server error {response.status_code} after {server_error_retries} retries",
-                        status_code=response.status_code,
+                        f"Server error {status_code} after {server_error_retries} retries",
+                        status_code=status_code,
                     )
 
                 # Check for other errors
-                if response.status_code != 200:
+                if status_code != 200:
                     raise AnthropicError(
-                        f"HTTP {response.status_code}: {response.text[:2000]}",
-                        status_code=response.status_code,
+                        f"HTTP {status_code}: {body.decode('utf-8', errors='replace')}",
+                        status_code=status_code,
                     )
 
-                data = response.json()
+                data = json.loads(body)
                 return self._parse_response(data, latency_ms)
 
             except httpx.TimeoutException as e:

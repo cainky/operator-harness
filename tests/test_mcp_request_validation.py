@@ -1,5 +1,6 @@
 """Reject malformed MCP requests before a tool can perform side effects."""
 
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -97,6 +98,26 @@ def test_valid_ids_still_dispatch(probe, raw_id):
     assert response.status_code == 200
     assert "result" in response.json()
     handler.assert_awaited_once()
+
+
+def test_request_id_cannot_forge_or_inflate_log_entry(probe, caplog):
+    client, _ = probe
+    caplog.set_level(logging.INFO, logger="operator_core.mcp.server")
+    request_id = "forged\nentry " + ("x" * 500)
+
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": request_id, "method": "ping",
+    })
+
+    assert response.status_code == 200
+    request_log = next(
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "operator_core.mcp.server"
+        and record.getMessage().startswith("MCP request:")
+    )
+    assert "\n" not in request_log
+    assert len(request_log) < 200
 
 
 @pytest.mark.parametrize("raw_id", ["NaN", "1e999", '"\\ud800"', "{}"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from operator_core.chat.errors import BudgetExceededError, ChatError
 from operator_core.chat.runtime import ChatRuntime
+from operator_core.chat.session import MAX_SESSION_ID_LENGTH
 
 # Tool schemas for MCP tools/list response
 TOOL_SCHEMAS = [
@@ -118,8 +119,19 @@ async def handle_ask_model(runtime: ChatRuntime, arguments: dict) -> dict:
 async def handle_chat_reset(runtime: ChatRuntime, arguments: dict) -> dict:
     """Handle chat_reset tool call."""
     session_id = arguments.get("session_id", "")
-    if not session_id:
-        return {"isError": True, "content": [{"type": "text", "text": "session_id is required"}]}
+    if not isinstance(session_id, str) or not session_id:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "session_id must be a non-empty string"}],
+        }
+    if len(session_id) > MAX_SESSION_ID_LENGTH:
+        return {
+            "isError": True,
+            "content": [{
+                "type": "text",
+                "text": f"session_id exceeds {MAX_SESSION_ID_LENGTH} characters",
+            }],
+        }
 
     deleted = await runtime.reset_session(session_id)
     if deleted:

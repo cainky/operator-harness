@@ -8,9 +8,11 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+from operator_core.chat.errors import ChatError, SessionCapacityError
 from operator_core.provider import Message
 
 logger = logging.getLogger(__name__)
+MAX_SESSION_ID_LENGTH = 256
 
 
 @dataclass
@@ -87,6 +89,14 @@ class SessionStore:
         Returns (session, lock). Caller must use ``async with lock:`` to
         serialize access to the session across the full ask lifecycle.
         """
+        if session_id is not None and (
+            not isinstance(session_id, str) or len(session_id) > MAX_SESSION_ID_LENGTH
+        ):
+            raise ChatError(
+                f"session_id must be a string of at most {MAX_SESSION_ID_LENGTH} characters",
+                code="INVALID_ARGS",
+            )
+
         async with self._store_lock:
             # Return existing session without cleanup
             if session_id and session_id in self._sessions:
@@ -95,7 +105,10 @@ class SessionStore:
             # About to create — run cleanup first (reserve 1 slot)
             self._cleanup_unlocked(making_room=True)
 
-            sid = session_id or uuid.uuid4().hex[:12]
+            if len(self._sessions) >= self.max_sessions:
+                raise SessionCapacityError(self.max_sessions)
+
+            sid = session_id or uuid.uuid4().hex
             session = SessionState(session_id=sid)
             self._sessions[sid] = session
             self._locks[sid] = asyncio.Lock()
@@ -103,10 +116,31 @@ class SessionStore:
 
     async def delete(self, session_id: str) -> bool:
         """Delete a session and its lock. Returns True if it existed."""
+        if (
+            not isinstance(session_id, str)
+            or not session_id
+            or len(session_id) > MAX_SESSION_ID_LENGTH
+        ):
+            raise ChatError(
+                f"session_id must be a non-empty string of at most {MAX_SESSION_ID_LENGTH} characters",
+                code="INVALID_ARGS",
+            )
+
         async with self._store_lock:
-            existed = self._sessions.pop(session_id, None) is not None
-            self._locks.pop(session_id, None)
-            return existed
+            lock = self._locks.get(session_id)
+            if lock is None:
+                return False
+
+        # Keep the existing lock registered while an in-flight ask completes.
+        # Otherwise a new ask with the same ID could create a second session and
+        # bypass per-session serialization while the old request is still active.
+        async with lock:
+            async with self._store_lock:
+                if self._locks.get(session_id) is not lock:
+                    return False
+                self._sessions.pop(session_id, None)
+                self._locks.pop(session_id, None)
+                return True
 
     async def cleanup(self, now: float | None = None) -> int:
         """Run eviction under store lock. Returns number of sessions evicted."""

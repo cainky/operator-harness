@@ -324,7 +324,10 @@ class MCPServer:
         # JSON-RPC notifications have no id — don't send a response
         is_notification = "id" not in data
 
-        logger.info("MCP request: method=%s id=%s", method, req_id)
+        # JSON-RPC string IDs are caller-controlled. Quote control characters and
+        # truncate long values so request IDs cannot forge or inflate log entries.
+        log_req_id = req_id[:128] if isinstance(req_id, str) else req_id
+        logger.info("MCP request: method=%s id=%r", method, log_req_id)
 
         if method == "initialize":
             return self._handle_initialize(req_id, params)
