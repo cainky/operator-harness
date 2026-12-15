@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -11,7 +12,10 @@ from operator_core.runners.docker.detect import docker_available
 from operator_core.runners.docker.runner import DockerRunner
 
 
-@pytest.mark.skipif(not docker_available(), reason="Docker daemon not reachable")
+@pytest.mark.skipif(
+    sys.platform == "win32" or not docker_available(),
+    reason="requires a reachable Linux Docker daemon",
+)
 def test_background_process_cannot_mutate_workspace_after_command_returns(tmp_path: Path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
