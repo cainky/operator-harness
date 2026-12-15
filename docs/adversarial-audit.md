@@ -254,3 +254,7 @@ Direct Docker and `--ci` runs previously omitted CPU, memory, and PID limits unl
 ## MCP cancellation race: 2026-12-15
 
 `handle_sandbox_exec()` awaited `asyncio.to_thread()` under the manager lock. If its request task was cancelled, the await ended and released the lock, but Python did not stop the Docker call's worker thread. A subsequent MCP call could then manipulate the same `DockerRunner` and container while the first call was still executing. The handler now shields the worker and, after cancellation, keeps the lock until the thread exits before propagating cancellation. A regression cancels a blocked first command, verifies the second command cannot start early, and confirms runner calls never overlap. Focused concurrency tests: 3 passed.
+
+## MCP directory listing exhaustion: 2026-12-15
+
+`sandbox_list` collected and sorted every directory entry before applying the 500-entry response cap. A single request against a directory with millions of files could consume unbounded host memory and CPU. It now scans at most 10,000 entries, retains only that bounded sample for sorting, marks capped results as truncated, and reports `count_is_lower_bound` when the true directory count is unknown. Invalid path and `max_entries` types/negative values now return tool errors rather than escaping as exceptions or producing misleading slices. Regression tests exercise the scan cap and malformed arguments.
