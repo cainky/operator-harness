@@ -14,8 +14,7 @@ import asyncio
 import hashlib
 import logging
 import math
-import os
-import tempfile
+import stat as stat_module
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -25,7 +24,8 @@ from operator_core.policy.engine import Mode, PolicyDecision, PolicyEngine
 from operator_core.redaction import Redactor
 from operator_core.runners.docker.runner import DockerRunner
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
-from operator_core.tools._safe_read import FileTooLargeError, read_regular_file
+from operator_core.tools._anchored_fs import anchored_path
+from operator_core.tools._safe_read import FileTooLargeError
 from operator_core.tools.filesystem import MAX_PATCH_FILE_BYTES
 from operator_core.workspace_guard import dangerous_workspace_reason
 
@@ -272,7 +272,8 @@ async def handle_sandbox_read(sandbox: SandboxManager, arguments: dict) -> dict:
             return _mcp_error(f"Path is a directory: {path}")
 
         try:
-            data = read_regular_file(validated, MAX_READ_BYTES)
+            with anchored_path(sandbox.workspace, validated) as safe_path:
+                data = safe_path.read(MAX_READ_BYTES)
         except FileTooLargeError as e:
             return _mcp_error(str(e), total_bytes=e.size)
         except OSError as e:
@@ -347,28 +348,8 @@ async def handle_sandbox_write(sandbox: SandboxManager, arguments: dict) -> dict
             return _mcp_error(f"Path blocked: {e}")
 
         try:
-            validated.parent.mkdir(parents=True, exist_ok=True)
-
-            # Atomic write via temp file + rename.  The rename is atomic
-            # at the filesystem level (ext4/NTFS) but we intentionally skip
-            # fsync — so writes are NOT crash-durable.  This matches the
-            # semantics of operator_core.tools.filesystem.write_file.
-            fd, tmp_path = tempfile.mkstemp(
-                dir=str(validated.parent), prefix=".tmp_", suffix=".partial"
-            )
-            try:
-                os.write(fd, encoded)
-                os.close(fd)
-                fd = -1
-                Path(tmp_path).replace(validated)
-            except Exception:
-                if fd >= 0:
-                    os.close(fd)
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
+            with anchored_path(sandbox.workspace, validated, create_parents=True) as safe_path:
+                safe_path.write(encoded)
         except OSError as e:
             return _mcp_error(f"Write error: {e}")
 
@@ -401,18 +382,20 @@ async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
 
         try:
             entries = []
-            for entry in validated.iterdir():
-                try:
-                    stat = entry.stat()
-                    entries.append(
-                        {
-                            "name": entry.name,
-                            "is_dir": entry.is_dir(),
-                            "size": stat.st_size if not entry.is_dir() else 0,
-                        }
-                    )
-                except OSError:
-                    continue
+            with anchored_path(sandbox.workspace, validated) as safe_path:
+                for entry in safe_path.entries():
+                    try:
+                        entry_stat = entry.stat(follow_symlinks=False) if hasattr(entry, "stat") else entry.lstat()
+                        is_dir = stat_module.S_ISDIR(entry_stat.st_mode)
+                        entries.append(
+                            {
+                                "name": entry.name,
+                                "is_dir": is_dir,
+                                "size": entry_stat.st_size if not is_dir else 0,
+                            }
+                        )
+                    except OSError:
+                        continue
         except OSError as e:
             return _mcp_error(f"List error: {e}")
 
@@ -496,7 +479,8 @@ async def handle_sandbox_patch(sandbox: SandboxManager, arguments: dict) -> dict
             return _mcp_error(f"Path is a directory: {path}")
 
         try:
-            data = read_regular_file(validated, MAX_PATCH_FILE_BYTES)
+            with anchored_path(sandbox.workspace, validated) as safe_path:
+                data = safe_path.read(MAX_PATCH_FILE_BYTES)
         except FileTooLargeError as e:
             return _mcp_error(str(e), total_bytes=e.size)
         except OSError as e:
@@ -533,22 +517,8 @@ async def handle_sandbox_patch(sandbox: SandboxManager, arguments: dict) -> dict
 
         # Atomic write
         try:
-            fd, tmp_path = tempfile.mkstemp(
-                dir=str(validated.parent), prefix=".tmp_", suffix=".partial"
-            )
-            try:
-                os.write(fd, new_data)
-                os.close(fd)
-                fd = -1
-                Path(tmp_path).replace(validated)
-            except Exception:
-                if fd >= 0:
-                    os.close(fd)
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
+            with anchored_path(sandbox.workspace, validated, create_parents=True) as safe_path:
+                safe_path.write(new_data)
         except OSError as e:
             return _mcp_error(f"Write error: {e}")
 
