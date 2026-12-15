@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
+import stat
 import time
 from pathlib import Path, PurePosixPath
 
-from operator_core.path_jail import PathJailError, validate_path
+from operator_core.path_jail import PathJailError, is_reparse_point, validate_path
 from operator_core.runners.docker.ctl import (
     ContainerConfig,
     DockerCtlError,
@@ -32,6 +34,42 @@ log = logging.getLogger(__name__)
 
 # Fixed mount point inside container
 CONTAINER_WORKSPACE = "/workspace"
+
+
+def _has_external_hard_links(workspace: Path) -> bool:
+    """Return whether a regular file in the workspace has a link outside it.
+
+    A read-write bind mount exposes and mutates the contents of a hard-linked
+    inode even when its other name is outside the mount. Count names in this
+    tree by file ID and compare with the filesystem's link count.
+    """
+    names_by_file: dict[tuple[int, int], int] = {}
+    links_by_file: dict[tuple[int, int], int] = {}
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for directory, directories, filenames in os.walk(
+        workspace, followlinks=False, onerror=raise_walk_error
+    ):
+        current = Path(directory)
+        if is_reparse_point(current):
+            continue
+        directories[:] = [
+            name for name in directories if not is_reparse_point(current / name)
+        ]
+        for filename in filenames:
+            path = current / filename
+            info = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
+                continue
+            if not info.st_ino:
+                return True
+            key = (info.st_dev, info.st_ino)
+            names_by_file[key] = names_by_file.get(key, 0) + 1
+            links_by_file[key] = info.st_nlink
+
+    return any(links > names_by_file.get(key, 0) for key, links in links_by_file.items())
 
 
 class DockerRunnerError(Exception):
@@ -115,6 +153,18 @@ class DockerRunner:
             ensure_image(self.image)
         except DockerCtlError as e:
             raise DockerRunnerError(f"Image pull failed: {e}") from e
+
+        # Check after image preparation, immediately before the daemon receives
+        # the host bind path, so long image pulls do not widen the race window.
+        try:
+            if _has_external_hard_links(workspace_root):
+                raise DockerRunnerError(
+                    "Workspace contains a file hard-linked outside the workspace"
+                )
+        except OSError as e:
+            raise DockerRunnerError(
+                "Cannot verify workspace hard links; refusing Docker execution"
+            ) from e
 
         cfg = ContainerConfig(
             image=self.image,

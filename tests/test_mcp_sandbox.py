@@ -432,6 +432,26 @@ class TestSandboxExecDocker:
         assert not _is_error(result)
         assert _data(result)["exit_code"] == 0
 
+    @pytest.mark.asyncio
+    async def test_external_hardlink_blocks_container_command(self, sandbox, tmp_path):
+        outside = tmp_path / "outside-secret.txt"
+        outside.write_text("outside secret")
+        try:
+            os.link(outside, sandbox.workspace / "notes.txt")
+        except OSError as exc:
+            pytest.skip(f"Cannot create hard link: {exc}")
+        (sandbox.workspace / "write.py").write_text(
+            "open('notes.txt', 'w').write('modified')"
+        )
+
+        result = await handle_sandbox_exec(
+            sandbox, {"cmd": ["python", "write.py"]}
+        )
+
+        assert _is_error(result)
+        assert _data(result).get("error_code") == "EXECUTION_ERROR"
+        assert outside.read_text() == "outside secret"
+
 
 class TestSandboxExecValidation:
     """Input validation for sandbox_exec (no Docker needed)."""

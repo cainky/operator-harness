@@ -18,7 +18,7 @@ from operator_core.runners.docker.ctl import (
     build_exec_argv,
 )
 from operator_core.runners.docker.detect import docker_available
-from operator_core.runners.docker.runner import DockerRunner
+from operator_core.runners.docker.runner import DockerRunner, _has_external_hard_links
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -316,12 +316,14 @@ class TestDockerRunnerCrashRecovery:
     @patch("operator_core.runners.docker.runner.create_container", return_value="new_container_id")
     @patch("operator_core.runners.docker.runner.ensure_image")
     def test_recreates_leftover_container(
-        self, mock_image, mock_create, mock_start, mock_rm
+        self, mock_image, mock_create, mock_start, mock_rm, tmp_path
     ):
         """Any leftover container is removed before creating a fresh one."""
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "dead_container"
-        runner._workspace_root = Path("/tmp/ws")
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        runner._workspace_root = workspace
         runner._tainted = False
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -331,7 +333,7 @@ class TestDockerRunnerCrashRecovery:
         runner.readonly_root = True
         runner.allow_root = True
 
-        cid = runner._ensure_container(Path("/tmp/ws"))
+        cid = runner._ensure_container(workspace)
 
         assert cid == "new_container_id"
         mock_rm.assert_called_once_with("dead_container")
@@ -342,11 +344,15 @@ class TestDockerRunnerCrashRecovery:
     @patch("operator_core.runners.docker.runner.start_container")
     @patch("operator_core.runners.docker.runner.create_container", return_value="fresh_id")
     @patch("operator_core.runners.docker.runner.ensure_image")
-    def test_always_replaces_live_container(self, mock_image, mock_create, mock_start, mock_rm):
+    def test_always_replaces_live_container(
+        self, mock_image, mock_create, mock_start, mock_rm, tmp_path
+    ):
         """A live container is also discarded before a new command."""
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "live_container"
-        runner._workspace_root = Path("/tmp/ws")
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        runner._workspace_root = workspace
         runner._tainted = False
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -356,7 +362,7 @@ class TestDockerRunnerCrashRecovery:
         runner.readonly_root = True
         runner.allow_root = True
 
-        cid = runner._ensure_container(Path("/tmp/ws"))
+        cid = runner._ensure_container(workspace)
 
         assert cid == "fresh_id"
         mock_rm.assert_called_once_with("live_container")
@@ -367,12 +373,14 @@ class TestDockerRunnerCrashRecovery:
     @patch("operator_core.runners.docker.runner.create_container", return_value="fresh_id")
     @patch("operator_core.runners.docker.runner.ensure_image")
     def test_tainted_container_gets_recreated(
-        self, mock_image, mock_create, mock_start, mock_rm
+        self, mock_image, mock_create, mock_start, mock_rm, tmp_path
     ):
         """Tainted container (from timeout) should be destroyed and recreated."""
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "tainted_container"
-        runner._workspace_root = Path("/tmp/ws")
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        runner._workspace_root = workspace
         runner._tainted = True
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -382,7 +390,7 @@ class TestDockerRunnerCrashRecovery:
         runner.readonly_root = True
         runner.allow_root = True
 
-        cid = runner._ensure_container(Path("/tmp/ws"))
+        cid = runner._ensure_container(workspace)
 
         assert cid == "fresh_id"
         assert runner._tainted is False
@@ -424,6 +432,46 @@ class TestDockerRunnerCrashRecovery:
         assert not result.success
         ensure_container.assert_not_called()
         assert (outside / "sentinel.txt").read_text() == "outside secret"
+
+    def test_internal_hardlinks_are_safe_for_workspace_mount(self, tmp_path):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        (workspace / "one.txt").write_text("project data")
+        os.link(workspace / "one.txt", workspace / "two.txt")
+
+        assert not _has_external_hard_links(workspace)
+
+    def test_external_hardlink_blocks_container_creation(self, tmp_path):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        outside = tmp_path / "outside-secret.txt"
+        outside.write_text("outside secret")
+        try:
+            os.link(outside, workspace / "notes.txt")
+        except OSError as exc:
+            pytest.skip(f"Cannot create hard link: {exc}")
+
+        runner = DockerRunner.__new__(DockerRunner)
+        runner._container_id = None
+        runner._workspace_root = None
+        runner._tainted = False
+        runner.image = "test"
+        runner.network = "none"
+        runner.cpus = None
+        runner.memory = None
+        runner.pids_limit = None
+        runner.readonly_root = True
+        runner.allow_root = True
+
+        with patch("operator_core.runners.docker.runner.ensure_image"), patch(
+            "operator_core.runners.docker.runner.create_container"
+        ) as create_container:
+            result = runner.run_cmd(cmd=["python", "write.py"], workspace_root=workspace)
+
+        assert not result.success
+        assert "hard-linked outside" in result.error_message
+        assert outside.read_text() == "outside secret"
+        create_container.assert_not_called()
 
     def test_timeout_destroys_container_and_sets_tainted_flag(self, tmp_path):
         """A timed-out command is marked tainted and its container is stopped immediately."""
