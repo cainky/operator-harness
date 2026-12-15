@@ -27,6 +27,16 @@ class SessionNotFoundError(ChatError):
         self.session_id = session_id
 
 
+class SessionCapacityError(ChatError):
+    """The session store is full and every slot is in use."""
+
+    def __init__(self, max_sessions: int):
+        super().__init__(
+            f"Session capacity reached (max {max_sessions}; all sessions are busy)",
+            code="SESSION_CAPACITY",
+        )
+
+
 class ProviderError(ChatError):
     """Upstream provider returned an error."""
 
@@ -54,4 +64,5 @@ __all__ = [
     "ContextOverflowError",
     "ProviderError",
     "SessionNotFoundError",
+    "SessionCapacityError",
 ]

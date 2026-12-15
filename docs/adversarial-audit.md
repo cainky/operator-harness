@@ -178,3 +178,16 @@ This follow-up exercised the Operator-to-Paycheck stdio boundary and Paycheck MC
 - **Private-host classification gaps:** Paycheck allowed deprecated site-local IPv6 and private IPv4-translated forms through its preflight check. Fixtures showed both literal URLs and DNS answers reaching the injected fetch function. They are now refused before fetch; ordinary public-address controls still pass. No attempt was made to reach an actual internal service.
 
 The Paycheck regressions live in its repository under `tests/verify-payment.test.js` and `tests/hostguard.test.js`. Its npm package and registry release are separate from the source fixes; check the release version before assuming an installed package includes them. Existing limitations around native same-user execution, intermediate-directory races and public RPC trust still apply.
+
+## Chat and MCP follow-up: 2026-12-14
+
+This pass reviewed chat budget accounting, session lifecycle concurrency, provider HTTP responses, and JSON-RPC request logging.
+
+- **Provider usage under-reporting:** mocked OpenAI-compatible providers returned zero and negative token usage for a large response. These values bypassed session accounting. `ChatRuntime` now floors valid reported counts at local estimates and falls back to estimates for malformed values. Regression coverage verifies a later request is rejected by the session budget.
+- **Session-capacity race:** when all sessions were busy, cleanup skipped them but creation still exceeded the configured hard cap. Session creation now returns `SESSION_CAPACITY` if no slot can be evicted. A bounded store test reproduces the case.
+- **Reset concurrency:** deleting a session while a request held its lock removed that lock from the store; another request with the same ID could then proceed on a second lock. Delete now waits for the session lock and rechecks identity before removal. A controlled async regression verifies this lifecycle.
+- **Weak or oversized session IDs / invalid direct arguments:** generated IDs now contain 128 random bits; IDs are limited to 256 characters. Chat runtime validates input types and temperature bounds before provider use.
+- **Provider response memory use:** chat providers buffered arbitrary successful bodies and error excerpts. They now stream with a 1 MiB decoded success-body cap and 2 KB error-body cap. A streaming test checks early termination at the limit.
+- **MCP log injection/amplification:** JSON-RPC request IDs were interpolated raw into logs. String IDs are now truncated to 128 characters and logged with repr escaping. A newline plus long-ID regression covers both forgery and amplification.
+
+Validation: full repository suite 1,716 passed / 38 skipped; after the final log-format change, the focused chat/session/provider/MCP regressions passed (61 tests), Ruff passed, and gitleaks found no leaks. This is a targeted review, not an independent certification. Previously documented native execution and workspace-secret exposure limits remain.

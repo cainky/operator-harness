@@ -7,6 +7,7 @@ from .errors import (
     ChatError,
     ContextOverflowError,
     ProviderError,
+    SessionCapacityError,
     SessionNotFoundError,
 )
 from .runtime import AskResult, ChatRuntime
@@ -23,6 +24,7 @@ __all__ = [
     "ProviderError",
     "RequestBudget",
     "SessionBudget",
+    "SessionCapacityError",
     "SessionNotFoundError",
     "SessionState",
     "SessionStore",

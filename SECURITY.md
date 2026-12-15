@@ -11,7 +11,7 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 - **Sensitive file access**: Built-in denylist blocks reads/writes to credential files (`.env`, `id_rsa`, `.git/config`, etc.), extensible via `.operatorignore`
 - **Credential leakage**: `--redact-artifacts` scrubs secrets from command output before it is logged and before the model sees it
 - **Runaway execution**: Infinite loops and unbounded tool usage via budgets and loop detection
-- **Resource exhaustion**: Unbounded output growth via capped streaming capture (ring buffer)
+- **Resource exhaustion**: Tool output capture is capped at 1 MB per stream; provider response bodies are capped at 1 MiB while streaming
 - **Non-interactive failures**: Prompts cannot block in non-interactive (`--json` / `--ci`) runs; every prompt becomes a denial
 
 ### Defense mechanisms
@@ -30,6 +30,7 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 | Kill-resistant processes | KILL_FAILED detection stops run |
 | Malformed tool JSON | Parse error preserved, retry requested |
 | Output flooding | Ring buffer caps at 1MB per stream |
+| Oversized provider response | 1 MiB decoded-body cap enforced while streaming |
 | Container escape | Docker: `--cap-drop ALL`, `--no-new-privileges`, `--read-only`, `--network none` |
 
 ## Workspace roots
@@ -141,6 +142,8 @@ NativeRunner and WSLRunner do not block network access. Commands can make outbou
 The Docker runner defaults to `--network none`, which blocks all network access from within the container. This can be overridden with `--docker-network` if network access is needed.
 
 MCP `sandbox_exec` applies the command classifier in non-interactive Normal mode before starting a container. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED` because MCP cannot ask for confirmation. This command-level policy is not a destination allowlist or a substitute for Docker isolation. An allowlisted interpreter can still run project code, so keep the default Docker network disabled for untrusted work.
+
+Chat token usage reported by providers is untrusted. The runtime floors reported counts at local size estimates and falls back to estimates for malformed values, so zero or negative usage cannot bypass session and provider budgets.
 
 ## Payments (`--max-spend-usd`)
 

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from operator_core.chat.budgets import BudgetPolicy, RequestBudget, SessionBudget
-from operator_core.chat.errors import BudgetExceededError
+from operator_core.chat.errors import BudgetExceededError, ChatError, SessionCapacityError
 from operator_core.chat.runtime import ChatRuntime
 from operator_core.provider import CompletionResult, FinishReason, Usage
 
@@ -57,6 +57,43 @@ class TestBudgetRejectDoesNotMutateSession:
 
         # Session must still have exactly 2 messages (no stale user msg)
         assert len(session.messages) == 2
+
+    async def test_invalid_arguments_are_rejected_before_provider_use(self):
+        runtime = ChatRuntime()
+        mock_prov = _mock_provider()
+        runtime._providers["ollama/qwen2.5-coder:14b"] = (mock_prov, "qwen2.5-coder:14b")
+
+        invalid_calls = [
+            {"prompt": "hi", "session_id": ["unhashable"]},
+            {"prompt": "hi", "session_id": "x" * 257},
+            {"prompt": ["not text"]},
+            {"prompt": "hi", "system": ["not text"]},
+            {"prompt": "hi", "provider": ["not text"]},
+            {"prompt": "hi", "model": ["not text"]},
+            {"prompt": "hi", "temperature": 3.0},
+        ]
+        for kwargs in invalid_calls:
+            with pytest.raises(ChatError) as exc_info:
+                await runtime.ask(**kwargs)
+            assert exc_info.value.code == "INVALID_ARGS"
+
+        assert runtime._sessions.count == 0
+        mock_prov.chat_completion.assert_not_awaited()
+
+    async def test_full_busy_session_store_rejects_new_session(self):
+        runtime = ChatRuntime()
+        runtime._sessions.max_sessions = 1
+        mock_prov = _mock_provider()
+        runtime._providers["ollama/qwen2.5-coder:14b"] = (mock_prov, "qwen2.5-coder:14b")
+        _, lock = await runtime._sessions.get_or_create("busy")
+        await lock.acquire()
+        try:
+            with pytest.raises(SessionCapacityError):
+                await runtime.ask("hi", session_id="overflow")
+            assert runtime._sessions.count == 1
+            mock_prov.chat_completion.assert_not_awaited()
+        finally:
+            lock.release()
 
     async def test_session_budget_reject_no_mutation(self):
         """If session budget rejects, no new user message should be added."""
@@ -179,3 +216,26 @@ class TestMissingUsageAccounting:
 
         assert result.prompt_tokens == 42
         assert result.completion_tokens == 17
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+            Usage(prompt_tokens=-100, completion_tokens=-100, total_tokens=-200),
+        ],
+    )
+    async def test_untrusted_low_usage_cannot_bypass_session_budget(self, usage):
+        runtime = ChatRuntime(
+            budget_policy=BudgetPolicy(
+                session_budget=SessionBudget(max_total_tokens=10, max_turns=100),
+            ),
+        )
+        mock_prov = _mock_provider(content="x" * 200, usage=usage)
+        runtime._providers["ollama/qwen2.5-coder:14b"] = (mock_prov, "qwen2.5-coder:14b")
+
+        result = await runtime.ask("hi", session_id="untrusted-usage")
+
+        assert result.completion_tokens > 0
+        with pytest.raises(BudgetExceededError):
+            await runtime.ask("another turn", session_id="untrusted-usage")
+        assert mock_prov.chat_completion.await_count == 1

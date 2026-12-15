@@ -1,7 +1,11 @@
 """Tests for SessionStore: TTL eviction, LRU eviction, bounds enforcement."""
 
+import asyncio
 import time
 
+import pytest
+
+from operator_core.chat.errors import SessionCapacityError
 from operator_core.chat.session import SessionStore
 
 
@@ -120,6 +124,42 @@ class TestLRUEviction:
         assert store.get("alpha") is None
         assert store.get("charlie") is not None
         assert store.get("bravo") is not None
+
+    async def test_busy_sessions_cannot_push_store_over_capacity(self):
+        store = SessionStore(max_sessions=1)
+        _, lock = await store.get_or_create("busy")
+        await lock.acquire()
+        try:
+            with pytest.raises(SessionCapacityError):
+                await store.get_or_create("overflow")
+            assert store.count == 1
+            assert store.get("busy") is not None
+            assert store.get("overflow") is None
+        finally:
+            lock.release()
+
+    async def test_generated_session_id_has_128_bits(self):
+        store = SessionStore()
+        session, _ = await store.get_or_create()
+        assert len(session.session_id) == 32
+
+    async def test_delete_waits_for_in_flight_session_request(self):
+        store = SessionStore(max_sessions=2)
+        session, lock = await store.get_or_create("in-flight")
+        await lock.acquire()
+
+        deletion = asyncio.create_task(store.delete("in-flight"))
+        try:
+            await asyncio.sleep(0)
+            same_session, same_lock = await store.get_or_create("in-flight")
+            assert same_session is session
+            assert same_lock is lock
+            assert not deletion.done()
+        finally:
+            lock.release()
+
+        assert await deletion is True
+        assert store.get("in-flight") is None
 
 
 class TestEvictionCounter:
