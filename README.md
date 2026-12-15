@@ -454,6 +454,7 @@ See `docs/usage.md` for a full deployment walkthrough.
 - **Context management**: deterministic message pruning (keeps system + most recent N messages), token budget trimming
 - **Session bounds**: max 200 sessions, 24h TTL, LRU eviction with deterministic tie-breaking
 - **Sandbox serialization**: asyncio.Lock prevents interleaved writes and race conditions
+- **Sandbox command policy**: `sandbox_exec` applies the command classifier in non-interactive mode; allowlisted commands run, while dangerous, unknown, and hard-denied commands are refused because MCP cannot ask for confirmation
 - **Workspace safety**: symlink rejection; roots, system folders and your home folder (or anything above it) are refused as workspaces
 
 ### Server options

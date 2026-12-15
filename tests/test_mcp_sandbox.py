@@ -434,6 +434,43 @@ class TestSandboxExecValidation:
         assert _is_error(result)
         assert "max length" in _text(result).lower()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            ["curl", "https://example.invalid"],
+            ["rm", "-rf", "/"],
+            ["unrecognized-command"],
+        ],
+    )
+    async def test_non_allowlisted_command_is_denied_before_execution(self, sandbox, cmd):
+        result = await handle_sandbox_exec(sandbox, {"cmd": cmd})
+
+        assert _is_error(result)
+        assert _data(result)["error_code"] == "POLICY_DENIED"
+        assert _data(result)["reason_codes"]
+        sandbox._runner.run_cmd.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_allowlisted_command_reaches_runner(self, sandbox):
+        sandbox._runner.run_cmd.return_value = MagicMock(
+            success=True,
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            duration_ms=1,
+            stdout_truncated=False,
+            stderr_truncated=False,
+            error_code=None,
+            error_message=None,
+        )
+
+        result = await handle_sandbox_exec(sandbox, {"cmd": ["uv", "--version"]})
+
+        assert not _is_error(result)
+        assert "ok" in _text(result)
+        sandbox._runner.run_cmd.assert_called_once()
+
 
 # ---------------------------------------------------------------------------
 # Concurrency smoke test
