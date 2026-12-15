@@ -444,6 +444,16 @@ class TestDockerRunnerCrashRecovery:
 
         assert not _has_external_hard_links(workspace)
 
+    def test_hardlink_scan_has_a_workspace_entry_limit(self, tmp_path):
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        (workspace / "one.txt").write_text("project data")
+        (workspace / "two.txt").write_text("project data")
+
+        with patch("operator_core.runners.docker.runner.MAX_WORKSPACE_ENTRIES", 1):
+            with pytest.raises(OSError, match="hard-link scan exceeds"):
+                _has_external_hard_links(workspace)
+
     def test_external_hardlink_blocks_container_creation(self, tmp_path):
         workspace = tmp_path / "ws"
         workspace.mkdir()
