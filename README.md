@@ -376,7 +376,7 @@ ollama serve
 
 Operator includes an MCP (Model Context Protocol) server that exposes chat completions and/or sandbox tools, allowing other AI agents (like Claude Code) to use your local LLMs and get a sandboxed workspace.
 
-The server listens on 127.0.0.1 by default. Binding any other address (`--host 0.0.0.0`) requires a bearer token; pass it in the `OPERATOR_HARNESS_MCP_TOKEN` environment variable rather than `--token`, because command lines are visible to other local users. Requests with a browser `Origin` header (unless allowed with `--allow-origin`) or a non-JSON content type are refused, so a web page cannot drive the server.
+The server listens on 127.0.0.1 by default. Binding any other address (`--host 0.0.0.0`) requires a bearer token of at least 32 bytes; generate it with a cryptographically secure random source and pass it in `OPERATOR_HARNESS_MCP_TOKEN` rather than `--token`, because command lines are visible to other local users. MCP serves plain HTTP, so expose a non-loopback server only over an encrypted private network (such as Tailscale) or through a TLS-terminating proxy. Requests with a browser `Origin` header (unless allowed with `--allow-origin`) or a non-JSON content type are refused, so a web page cannot drive the server.
 
 ### Chat mode (LLM proxy)
 
@@ -446,6 +446,7 @@ See `docs/usage.md` for a full deployment walkthrough.
 ### Features
 
 - **Loopback by default**; any other bind address requires a bearer token
+- **Remote token length floor**: non-loopback binds reject bearer tokens shorter than 32 bytes; configure a cryptographically random value
 - **Bearer token auth** (`OPERATOR_HARNESS_MCP_TOKEN` or `--token`), compared in constant time
 - **Model pinning**: clients get the operator's `--model` (plus any `--allow-model`), never a provider of their choosing, so they cannot spend an API key found in the server's environment
 - **Browser guard**: foreign `Origin`, non-JSON `Content-Type` and (tokenless loopback) foreign `Host` headers are refused, which blocks cross-site requests and DNS rebinding

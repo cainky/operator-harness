@@ -147,10 +147,7 @@ class ChatRuntime:
             )
         llm_provider, model_name, provider_key = self._get_provider(model_spec)
 
-        # Get or create session (returns session + its lock)
-        session, lock = await self._sessions.get_or_create(session_id)
-
-        async with lock:
+        async with self._sessions.locked_session(session_id) as session:
             # --- Phase 1: Build candidate messages WITHOUT mutating session ---
             # Build what the message list would look like after adding user msg
             candidate: list[Message] = list(session.messages)

@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -89,22 +90,31 @@ class _TokenBucket:
 class _RateLimiterPool:
     """Per-client rate limiter pool with automatic cleanup."""
 
-    def __init__(self, rps: float, burst: int) -> None:
+    def __init__(self, rps: float, burst: int, max_buckets: int = 4096) -> None:
+        if max_buckets < 1:
+            raise ValueError("max_buckets must be positive")
         self._rps = rps
         self._burst = burst
-        self._buckets: dict[str, _TokenBucket] = {}
+        self._max_buckets = max_buckets
+        self._buckets: OrderedDict[str, _TokenBucket] = OrderedDict()
         self._last_cleanup = time.monotonic()
 
     def allow(self, client_key: str) -> bool:
         """Check rate limit for a specific client."""
         self._maybe_cleanup()
 
-        if client_key not in self._buckets:
-            self._buckets[client_key] = _TokenBucket(
+        bucket = self._buckets.get(client_key)
+        if bucket is None:
+            if len(self._buckets) >= self._max_buckets:
+                self._buckets.popitem(last=False)
+            bucket = _TokenBucket(
                 capacity=float(self._burst),
                 refill_rate=self._rps,
             )
-        return self._buckets[client_key].allow()
+            self._buckets[client_key] = bucket
+        else:
+            self._buckets.move_to_end(client_key)
+        return bucket.allow()
 
     def _maybe_cleanup(self) -> None:
         """Evict stale buckets periodically."""
@@ -165,6 +175,15 @@ class MCPServer:
     ) -> None:
         if runtime is None and sandbox is None:
             raise ValueError("At least one of runtime or sandbox must be provided")
+        if (
+            isinstance(rate_limit_rps, bool)
+            or not isinstance(rate_limit_rps, (int, float))
+            or not math.isfinite(rate_limit_rps)
+            or rate_limit_rps < 0
+        ):
+            raise ValueError("rate_limit_rps must be a finite non-negative number")
+        if isinstance(rate_limit_burst, bool) or not isinstance(rate_limit_burst, int) or rate_limit_burst < 1:
+            raise ValueError("rate_limit_burst must be a positive integer")
 
         if bearer_token is not None and not bearer_token.strip():
             # An empty token would silently disable auth.
@@ -173,12 +192,17 @@ class MCPServer:
         self.runtime = runtime
         self.sandbox = sandbox
         self.bearer_token = bearer_token
-        # Per-client rate limiter, keyed by token[:16] or client IP.
-        # With a single bearer token (homelab), this effectively behaves
-        # as a global limiter for that token.
-        self._rate_limiter = _RateLimiterPool(
+        # Authenticated calls are limited by both source IP and token prefix;
+        # unauthenticated calls use the IP bucket. The IP bucket also throttles
+        # failed bearer-token attempts before credential comparison.
+        self._ip_rate_limiter = _RateLimiterPool(
             rps=rate_limit_rps,
             burst=rate_limit_burst,
+        )
+        self._token_rate_limiter = _RateLimiterPool(
+            rps=rate_limit_rps,
+            burst=rate_limit_burst,
+            max_buckets=16,
         )
         self._max_request_bytes = max_request_bytes
         # Browser defences. A web page can POST to a local server (a text/plain body
@@ -221,6 +245,15 @@ class MCPServer:
 
     async def _handle_mcp(self, request: Request) -> Response:
         """Handle MCP JSON-RPC POST requests."""
+        # Throttle all traffic by source IP, including browser denials and bad
+        # credentials, before doing parsing or credential comparison.
+        client_ip = request.client.host if request.client else "_unknown"
+        if not self._ip_rate_limiter.allow(client_ip):
+            return JSONResponse(
+                {"error": "Rate limit exceeded"},
+                status_code=429,
+            )
+
         # --- Browser checks (before auth: a page must not even probe tokens) ---
         origin = request.headers.get("origin")
         if origin is not None and origin.rstrip("/").lower() not in self._allowed_origins:
@@ -235,7 +268,6 @@ class MCPServer:
             )
 
         # --- Auth check ---
-        client_key = "_anonymous"
         if self.bearer_token is not None:
             auth_header = request.headers.get("authorization", "")
             if not auth_header.startswith("Bearer "):
@@ -249,13 +281,13 @@ class MCPServer:
                     {"error": "Invalid bearer token"},
                     status_code=401,
                 )
-            client_key = token[:16]  # Truncated token as bucket key
+            client_key = f"token:{token[:16]}"  # Truncated token as bucket key
         else:
             # No auth — key by client IP
-            client_key = request.client.host if request.client else "_unknown"
+            client_key = None
 
         # --- Rate limit (per client) ---
-        if not self._rate_limiter.allow(client_key):
+        if client_key is not None and not self._token_rate_limiter.allow(client_key):
             return JSONResponse(
                 {"error": "Rate limit exceeded"},
                 status_code=429,
@@ -324,10 +356,11 @@ class MCPServer:
         # JSON-RPC notifications have no id — don't send a response
         is_notification = "id" not in data
 
-        # JSON-RPC string IDs are caller-controlled. Quote control characters and
-        # truncate long values so request IDs cannot forge or inflate log entries.
+        # JSON-RPC method names and string IDs are caller-controlled. Quote control
+        # characters and truncate them so requests cannot forge or inflate logs.
+        log_method = method[:128]
         log_req_id = req_id[:128] if isinstance(req_id, str) else req_id
-        logger.info("MCP request: method=%s id=%r", method, log_req_id)
+        logger.info("MCP request: method=%r id=%r", log_method, log_req_id)
 
         if method == "initialize":
             return self._handle_initialize(req_id, params)
@@ -342,7 +375,7 @@ class MCPServer:
             return Response(status_code=204)
         else:
             return self._jsonrpc_error(
-                req_id, -32601, f"Method not found: {method}"
+                req_id, -32601, f"Method not found: {method[:128]!r}"
             )
 
     def _handle_initialize(
@@ -389,16 +422,20 @@ class MCPServer:
             context = self.runtime
         else:
             return self._jsonrpc_error(
-                req_id, -32602, f"Unknown tool: {tool_name}"
+                req_id, -32602, f"Unknown tool: {tool_name[:128]!r}"
             )
 
         try:
             result = await handler(context, arguments)
         except Exception as exc:
-            logger.exception("Tool call failed: %s", tool_name)
+            logger.error(
+                "Tool call failed: name=%s error_type=%s",
+                tool_name,
+                type(exc).__name__,
+            )
             result = {
                 "isError": True,
-                # Details stay in the server log; the client gets only the type.
+                # Keep internal exception details out of both logs and responses.
                 "content": [{"type": "text", "text": f"Internal error: {type(exc).__name__}"}],
             }
 

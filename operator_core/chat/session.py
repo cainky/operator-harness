@@ -6,6 +6,8 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from operator_core.chat.errors import ChatError, SessionCapacityError
@@ -76,6 +78,9 @@ class SessionStore:
         self._sessions: dict[str, SessionState] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._store_lock = asyncio.Lock()
+        self._active_leases: dict[str, int] = {}
+        self._lease_idle_events: dict[str, asyncio.Event] = {}
+        self._deleting: dict[str, asyncio.Event] = {}
         self.max_sessions = max_sessions
         self.session_ttl_s = session_ttl_s
         self.evictions_total = 0
@@ -85,9 +90,9 @@ class SessionStore:
     ) -> tuple[SessionState, asyncio.Lock]:
         """Get existing session or create a new one.
 
-        Runs opportunistic cleanup before creating new sessions.
-        Returns (session, lock). Caller must use ``async with lock:`` to
-        serialize access to the session across the full ask lifecycle.
+        Low-level accessor retained for simple callers and tests. Runtime operations
+        should use ``locked_session()``, which also registers queued waiters so reset
+        cannot detach their session while they wait for the lock.
         """
         if session_id is not None and (
             not isinstance(session_id, str) or len(session_id) > MAX_SESSION_ID_LENGTH
@@ -97,22 +102,71 @@ class SessionStore:
                 code="INVALID_ARGS",
             )
 
-        async with self._store_lock:
-            # Return existing session without cleanup
-            if session_id and session_id in self._sessions:
-                return self._sessions[session_id], self._locks[session_id]
+        while True:
+            async with self._store_lock:
+                deletion = self._deleting.get(session_id) if session_id else None
+                if deletion is None:
+                    return self._get_or_create_unlocked(session_id)
+            await deletion.wait()
 
-            # About to create — run cleanup first (reserve 1 slot)
-            self._cleanup_unlocked(making_room=True)
+    def _get_or_create_unlocked(
+        self, session_id: str | None
+    ) -> tuple[SessionState, asyncio.Lock]:
+        if session_id and session_id in self._sessions:
+            return self._sessions[session_id], self._locks[session_id]
 
-            if len(self._sessions) >= self.max_sessions:
-                raise SessionCapacityError(self.max_sessions)
+        self._cleanup_unlocked(making_room=True)
+        if len(self._sessions) >= self.max_sessions:
+            raise SessionCapacityError(self.max_sessions)
 
-            sid = session_id or uuid.uuid4().hex
-            session = SessionState(session_id=sid)
-            self._sessions[sid] = session
-            self._locks[sid] = asyncio.Lock()
-            return session, self._locks[sid]
+        sid = session_id or uuid.uuid4().hex
+        session = SessionState(session_id=sid)
+        self._sessions[sid] = session
+        self._locks[sid] = asyncio.Lock()
+        return session, self._locks[sid]
+
+    @asynccontextmanager
+    async def locked_session(
+        self, session_id: str | None = None
+    ) -> AsyncIterator[SessionState]:
+        """Lease and serialize one session across the full caller operation.
+
+        The lease is registered before waiting for the per-session lock. Reset
+        waits for every current holder and queued waiter, preventing it from
+        removing a lock that another request has already obtained.
+        """
+        if session_id is not None and (
+            not isinstance(session_id, str) or len(session_id) > MAX_SESSION_ID_LENGTH
+        ):
+            raise ChatError(
+                f"session_id must be a string of at most {MAX_SESSION_ID_LENGTH} characters",
+                code="INVALID_ARGS",
+            )
+
+        while True:
+            async with self._store_lock:
+                deletion = self._deleting.get(session_id) if session_id else None
+                if deletion is None:
+                    session, lock = self._get_or_create_unlocked(session_id)
+                    sid = session.session_id
+                    active = self._active_leases.get(sid, 0)
+                    if active == 0:
+                        self._lease_idle_events[sid] = asyncio.Event()
+                    self._active_leases[sid] = active + 1
+                    break
+            await deletion.wait()
+
+        try:
+            async with lock:
+                yield session
+        finally:
+            async with self._store_lock:
+                active = self._active_leases[sid] - 1
+                if active == 0:
+                    del self._active_leases[sid]
+                    self._lease_idle_events.pop(sid).set()
+                else:
+                    self._active_leases[sid] = active
 
     async def delete(self, session_id: str) -> bool:
         """Delete a session and its lock. Returns True if it existed."""
@@ -128,19 +182,44 @@ class SessionStore:
 
         async with self._store_lock:
             lock = self._locks.get(session_id)
-            if lock is None:
+            if lock is None or session_id not in self._sessions:
                 return False
+            if session_id in self._deleting:
+                deletion = self._deleting[session_id]
+                already_deleting = True
+            else:
+                deletion = asyncio.Event()
+                self._deleting[session_id] = deletion
+                already_deleting = False
 
-        # Keep the existing lock registered while an in-flight ask completes.
-        # Otherwise a new ask with the same ID could create a second session and
-        # bypass per-session serialization while the old request is still active.
-        async with lock:
+        if already_deleting:
+            await deletion.wait()
+            return False
+
+        try:
+            while True:
+                async with self._store_lock:
+                    active = self._active_leases.get(session_id, 0)
+                    idle = self._lease_idle_events.get(session_id)
+                if active == 0:
+                    break
+                if idle is not None:
+                    await idle.wait()
+
+            # Wait for a low-level lock holder too. Runtime code uses
+            # locked_session(), which accounts for queued waiters before this point.
+            async with lock:
+                async with self._store_lock:
+                    if self._locks.get(session_id) is not lock:
+                        return False
+                    self._sessions.pop(session_id, None)
+                    self._locks.pop(session_id, None)
+                    return True
+        finally:
             async with self._store_lock:
-                if self._locks.get(session_id) is not lock:
-                    return False
-                self._sessions.pop(session_id, None)
-                self._locks.pop(session_id, None)
-                return True
+                if self._deleting.get(session_id) is deletion:
+                    self._deleting.pop(session_id, None)
+                    deletion.set()
 
     async def cleanup(self, now: float | None = None) -> int:
         """Run eviction under store lock. Returns number of sessions evicted."""
@@ -199,7 +278,11 @@ class SessionStore:
 
     def _busy(self, session_id: str) -> bool:
         lock = self._locks.get(session_id)
-        return lock is not None and lock.locked()
+        return (
+            self._active_leases.get(session_id, 0) > 0
+            or session_id in self._deleting
+            or (lock is not None and lock.locked())
+        )
 
     def get(self, session_id: str) -> SessionState | None:
         """Get a session by ID, or None. No locking (read-only peek)."""

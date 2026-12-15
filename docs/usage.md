@@ -187,16 +187,18 @@ operator-harness replay 20261210_143022_a1b2c3
 operator-harness mcp-serve --model ollama/qwen2.5-coder:14b
 ```
 
-This listens on 127.0.0.1 only. To serve other machines, set a token in `OPERATOR_HARNESS_MCP_TOKEN` and pass `--host`; without a token a non-loopback bind is refused.
+This listens on 127.0.0.1 only. To serve other machines, set a cryptographically random token of at least 32 bytes in `OPERATOR_HARNESS_MCP_TOKEN` and pass `--host`; a missing or shorter token is refused for non-loopback binds. The endpoint uses plain HTTP, so use an encrypted private network such as Tailscale or put it behind a TLS-terminating proxy.
 
 ### Use with a different provider
 
 ```bash
 # OpenAI
-operator-harness mcp-serve --model openai/gpt-4o --api-key sk-...
+export OPENAI_API_KEY="..."
+operator-harness mcp-serve --model openai/gpt-4o
 
 # Anthropic
-operator-harness mcp-serve --model anthropic/claude-3-5-sonnet --api-key sk-ant-...
+export ANTHROPIC_API_KEY="..."
+operator-harness mcp-serve --model anthropic/claude-3-5-sonnet
 ```
 
 ### Connect from Claude Code

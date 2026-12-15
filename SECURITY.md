@@ -253,7 +253,9 @@ The MCP server (`operator-harness mcp-serve`) exposes chat completion and/or san
 ### Authentication
 
 - Binds 127.0.0.1 by default. `mcp-serve` refuses to start on any non-loopback address without a bearer token.
+- Non-loopback binds reject tokens shorter than 32 bytes; length is only a floor, so generate the token cryptographically.
 - The token comes from `OPERATOR_HARNESS_MCP_TOKEN` (preferred) or `--token`; a command-line token is visible to other local users in the process list.
+- The MCP endpoint uses plain HTTP. Use loopback, an encrypted private network (such as Tailscale), or a TLS-terminating proxy; do not expose the bearer token over unencrypted networks.
 - Without a token (loopback only), any local process can call the server, and the server prints a notice saying so.
 - Tokens are compared in constant time with `hmac.compare_digest`.
 
@@ -271,7 +273,7 @@ A web page can send a POST to a local server: a `text/plain` body needs no CORS 
 
 ### Rate limiting
 
-- Per-client token bucket rate limiter (keyed by bearer token prefix or client IP)
+- Bounded per-IP token bucket runs before browser/auth checks; authenticated calls also use an isolated shared token-prefix bucket
 - Default: 10 req/s with burst of 20
 - Stale client buckets evicted after 10 minutes of inactivity
 
@@ -279,6 +281,8 @@ A web page can send a POST to a local server: a `text/plain` body needs no CORS 
 
 - Content-Length validation: rejects malformed, negative, or oversized values
 - Request body capped at 1MB
+- Untrusted method and request ID fields are escaped and truncated in logs; unknown method/tool errors cap reflected names.
+- Unexpected tool exceptions return and log only their type, without exception text or traceback. Denied commands log policy reasons and argument count, not command contents.
 - JSON parse errors return proper JSON-RPC error codes, not 500s
 - Non-finite numbers (including exponent overflow), unpaired Unicode surrogates, and invalid JSON-RPC envelopes are rejected before a tool runs. A malformed request ID cannot cause a write or model call followed by a response-serialization failure.
 
@@ -294,6 +298,7 @@ A web page can send a POST to a local server: a `text/plain` body needs no CORS 
 - Sessions bounded: max 200 (default), 24h TTL
 - LRU eviction with deterministic tie-breaking prevents memory exhaustion
 - Malicious clients creating many session IDs are bounded by max_sessions
+- Session reset waits for active and queued chat requests before removing the session state.
 
 ### Sandbox isolation
 

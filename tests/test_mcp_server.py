@@ -103,6 +103,28 @@ class TestAuth:
         assert data["jsonrpc"] == "2.0"
         assert data["id"] == 1
 
+    async def test_invalid_tokens_are_rate_limited_by_client_ip(self):
+        from starlette.testclient import TestClient
+
+        server = MCPServer(
+            runtime=_make_runtime_mock(),
+            bearer_token="test-token-123",
+            rate_limit_rps=0.0,
+            rate_limit_burst=1,
+        )
+        client = TestClient(server.create_app())
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+
+        first = client.post(
+            "/mcp", json=payload, headers={"Authorization": "Bearer wrong"}
+        )
+        second = client.post(
+            "/mcp", json=payload, headers={"Authorization": "Bearer also-wrong"}
+        )
+
+        assert first.status_code == 401
+        assert second.status_code == 429
+
     async def test_no_auth_mode_allows_all(self, app_no_auth):
         """Server with no bearer token set should allow all requests."""
         from starlette.testclient import TestClient
@@ -131,6 +153,28 @@ class TestRateLimiting:
         assert bucket.allow() is True
         assert bucket.allow() is True
         assert bucket.allow() is False
+
+    def test_client_bucket_storage_is_bounded(self):
+        from operator_core.mcp.server import _RateLimiterPool
+
+        pool = _RateLimiterPool(rps=1.0, burst=1, max_buckets=2)
+        assert pool.allow("client-a") is True
+        assert pool.allow("client-b") is True
+        assert pool.allow("client-a") is False  # Refresh A's LRU position.
+        assert pool.allow("client-c") is True
+
+        assert len(pool._buckets) == 2
+        assert list(pool._buckets) == ["client-a", "client-c"]
+
+    @pytest.mark.parametrize("rate", [float("inf"), float("nan"), -1.0])
+    def test_invalid_refill_rates_are_rejected(self, rate):
+        with pytest.raises(ValueError, match="rate_limit_rps"):
+            MCPServer(runtime=_make_runtime_mock(), rate_limit_rps=rate)
+
+    @pytest.mark.parametrize("burst", [0, -1, 1.5, True])
+    def test_invalid_bursts_are_rejected(self, burst):
+        with pytest.raises(ValueError, match="rate_limit_burst"):
+            MCPServer(runtime=_make_runtime_mock(), rate_limit_burst=burst)
 
     async def test_burst_over_limit_returns_429(self):
         """Bursting over the rate limit should return 429."""

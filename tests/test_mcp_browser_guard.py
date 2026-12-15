@@ -43,6 +43,23 @@ def test_foreign_origin_refused_before_any_tool_runs():
     rt.ask.assert_not_called()
 
 
+def test_browser_denials_are_also_rate_limited_by_client_ip():
+    rt = _runtime()
+    server = MCPServer(
+        runtime=rt,
+        rate_limit_rps=0.0,
+        rate_limit_burst=1,
+    )
+    client = TestClient(server.create_app(), base_url="http://127.0.0.1:8741")
+
+    first = client.post("/mcp", json=CALL, headers={"Origin": "https://evil.example"})
+    second = client.post("/mcp", json=CALL, headers={"Origin": "https://evil.example"})
+
+    assert first.status_code == 403
+    assert second.status_code == 429
+    rt.ask.assert_not_called()
+
+
 def test_text_plain_simple_request_refused():
     # The no-preflight CSRF shape: a form/fetch with text/plain and a JSON body.
     rt = _runtime()
@@ -100,6 +117,16 @@ def test_default_bind_is_loopback(monkeypatch):
     assert run.call_args.kwargs["host"] == "127.0.0.1"
 
 
+@pytest.mark.parametrize("rate", ["0", "inf", "nan", "-1"])
+def test_invalid_cli_rate_limit_fails_before_server_start(monkeypatch, rate):
+    monkeypatch.delenv("OPERATOR_HARNESS_MCP_TOKEN", raising=False)
+    result, run = _serve(["--rate-limit", rate])
+
+    assert result.exit_code == 1
+    assert "finite positive" in result.output
+    run.assert_not_called()
+
+
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.5", "::", "myhost.lan"])
 def test_open_bind_without_token_refused(monkeypatch, host):
     monkeypatch.delenv("OPERATOR_HARNESS_MCP_TOKEN", raising=False)
@@ -110,13 +137,25 @@ def test_open_bind_without_token_refused(monkeypatch, host):
 
 
 def test_token_from_env_allows_open_bind_and_enables_auth(monkeypatch):
-    monkeypatch.setenv("OPERATOR_HARNESS_MCP_TOKEN", "env-token-xyz")
+    secret = "env-token-xyz-0123456789abcdef0123"
+    monkeypatch.setenv("OPERATOR_HARNESS_MCP_TOKEN", secret)
     result, run = _serve(["--host", "0.0.0.0"])
     assert result.exit_code == 0, result.output
     app_instance = run.call_args.args[0]
     c = TestClient(app_instance)
     assert c.post("/mcp", json=CALL).status_code == 401
-    assert "env-token-xyz" not in result.output
+    assert secret not in result.output
+    assert "plain HTTP" in result.output
+
+
+@pytest.mark.parametrize("token", ["weak", "x" * 31])
+def test_short_token_cannot_expose_open_bind(monkeypatch, token):
+    monkeypatch.setenv("OPERATOR_HARNESS_MCP_TOKEN", token)
+    result, run = _serve(["--host", "0.0.0.0"])
+
+    assert result.exit_code == 1
+    assert "at least 32 bytes" in result.output
+    run.assert_not_called()
 
 
 def test_loopback_without_token_pins_host_header(monkeypatch):

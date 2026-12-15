@@ -104,9 +104,10 @@ def test_request_id_cannot_forge_or_inflate_log_entry(probe, caplog):
     client, _ = probe
     caplog.set_level(logging.INFO, logger="operator_core.mcp.server")
     request_id = "forged\nentry " + ("x" * 500)
+    method = "forged\nmethod " + ("y" * 500)
 
     response = client.post("/mcp", json={
-        "jsonrpc": "2.0", "id": request_id, "method": "ping",
+        "jsonrpc": "2.0", "id": request_id, "method": method,
     })
 
     assert response.status_code == 200
@@ -117,7 +118,41 @@ def test_request_id_cannot_forge_or_inflate_log_entry(probe, caplog):
         and record.getMessage().startswith("MCP request:")
     )
     assert "\n" not in request_log
-    assert len(request_log) < 200
+    assert len(request_log) < 400
+    assert response.json()["error"]["code"] == -32601
+    assert len(response.json()["error"]["message"]) < 150
+
+
+def test_unknown_tool_error_does_not_echo_large_untrusted_name(probe):
+    client, handler = probe
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "z" * 500},
+    })
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32602
+    assert len(response.json()["error"]["message"]) < 150
+    handler.assert_not_awaited()
+
+
+def test_unexpected_tool_exception_details_are_not_logged_or_returned(probe, caplog):
+    client, handler = probe
+    secret = "credential=do-not-log-this"
+    handler.side_effect = RuntimeError(secret)
+    caplog.set_level(logging.ERROR, logger="operator_core.mcp.server")
+
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "probe", "arguments": {}},
+    })
+
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["isError"] is True
+    assert "RuntimeError" in result["content"][0]["text"]
+    assert secret not in result["content"][0]["text"]
+    assert secret not in caplog.text
 
 
 @pytest.mark.parametrize("raw_id", ["NaN", "1e999", '"\\ud800"', "{}"])

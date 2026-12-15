@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -474,6 +475,20 @@ class TestSandboxExecValidation:
         assert _data(result)["error_code"] == "POLICY_DENIED"
         assert _data(result)["reason_codes"]
         sandbox._runner.run_cmd.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_denied_command_is_not_copied_to_logs(self, sandbox, caplog):
+        caplog.set_level(logging.WARNING, logger="operator_core.mcp.sandbox")
+        secret = "top-secret-value"
+        result = await handle_sandbox_exec(
+            sandbox,
+            {"cmd": ["unknown-command", f"credential={secret}\nforged log entry"]},
+        )
+
+        assert _is_error(result)
+        assert secret not in caplog.text
+        assert "forged log entry" not in caplog.text
+        assert "argc=2" in caplog.text
 
     @pytest.mark.asyncio
     async def test_allowlisted_command_reaches_runner(self, sandbox):

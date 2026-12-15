@@ -145,21 +145,98 @@ class TestLRUEviction:
 
     async def test_delete_waits_for_in_flight_session_request(self):
         store = SessionStore(max_sessions=2)
-        session, lock = await store.get_or_create("in-flight")
-        await lock.acquire()
+        entered = asyncio.Event()
+        finish = asyncio.Event()
 
+        async def request():
+            async with store.locked_session("in-flight") as session:
+                entered.set()
+                await finish.wait()
+            return session
+
+        request_task = asyncio.create_task(request())
+        await entered.wait()
         deletion = asyncio.create_task(store.delete("in-flight"))
-        try:
-            await asyncio.sleep(0)
-            same_session, same_lock = await store.get_or_create("in-flight")
-            assert same_session is session
-            assert same_lock is lock
-            assert not deletion.done()
-        finally:
-            lock.release()
-
+        await asyncio.sleep(0)
+        assert not deletion.done()
+        finish.set()
+        await request_task
         assert await deletion is True
         assert store.get("in-flight") is None
+
+    async def test_delete_does_not_split_lock_from_queued_request(self):
+        store = SessionStore(max_sessions=2)
+        holder_entered = asyncio.Event()
+        release_holder = asyncio.Event()
+        queued_entered = asyncio.Event()
+        release_queued = asyncio.Event()
+
+        async def holder():
+            async with store.locked_session("queued"):
+                holder_entered.set()
+                await release_holder.wait()
+
+        async def queued_request():
+            async with store.locked_session("queued") as session:
+                queued_entered.set()
+                await release_queued.wait()
+            return session
+
+        holder_task = asyncio.create_task(holder())
+        await holder_entered.wait()
+        queued_task = asyncio.create_task(queued_request())
+        await asyncio.sleep(0)
+        assert store._active_leases["queued"] == 2
+
+        deletion = asyncio.create_task(store.delete("queued"))
+        await asyncio.sleep(0)
+        assert not deletion.done()
+        release_holder.set()
+        await queued_entered.wait()
+        assert not deletion.done()
+
+        release_queued.set()
+        queued_session = await queued_task
+        await holder_task
+        assert await deletion is True
+        assert store.get("queued") is None
+
+        replacement_session, replacement_lock = await store.get_or_create("queued")
+        assert replacement_session is not queued_session
+        assert not replacement_lock.locked()
+
+    async def test_cancelled_queued_lease_releases_capacity_for_reset(self):
+        store = SessionStore(max_sessions=2)
+        holder_entered = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def holder():
+            async with store.locked_session("cancelled-lease"):
+                holder_entered.set()
+                await release_holder.wait()
+
+        async def queued_request():
+            async with store.locked_session("cancelled-lease"):
+                pytest.fail("cancelled waiter must not enter the session")
+
+        holder_task = asyncio.create_task(holder())
+        await holder_entered.wait()
+        queued_task = asyncio.create_task(queued_request())
+        await asyncio.sleep(0)
+        assert store._active_leases["cancelled-lease"] == 2
+
+        queued_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued_task
+        assert store._active_leases["cancelled-lease"] == 1
+
+        deletion = asyncio.create_task(store.delete("cancelled-lease"))
+        await asyncio.sleep(0)
+        assert not deletion.done()
+        release_holder.set()
+        await holder_task
+        assert await deletion is True
+        assert store.get("cancelled-lease") is None
 
 
 class TestEvictionCounter:
