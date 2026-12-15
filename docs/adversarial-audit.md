@@ -250,3 +250,7 @@ Focused anchored filesystem and MCP tests: 70 passed / 2 skipped. Full suite aft
 ## Docker resource limits: 2026-12-15
 
 Direct Docker and `--ci` runs previously omitted CPU, memory, and PID limits unless the caller supplied flags. Docker defaults are now 2 CPUs, 2 GiB memory, and 512 PIDs, with CLI flags still available to raise the limits. The writable workspace remains a host bind mount without a disk quota, so a command can still fill the host filesystem. Full suite: 1,791 passed / 18 skipped; Ruff and gitleaks passed. Commit `627da4a` passed CI run `49583253793` on Ubuntu, Windows, and the v1 contract job.
+
+## MCP cancellation race: 2026-12-15
+
+`handle_sandbox_exec()` awaited `asyncio.to_thread()` under the manager lock. If its request task was cancelled, the await ended and released the lock, but Python did not stop the Docker call's worker thread. A subsequent MCP call could then manipulate the same `DockerRunner` and container while the first call was still executing. The handler now shields the worker and, after cancellation, keeps the lock until the thread exits before propagating cancellation. A regression cancels a blocked first command, verifies the second command cannot start early, and confirms runner calls never overlap. Focused concurrency tests: 3 passed.

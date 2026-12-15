@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -608,6 +609,58 @@ class TestConcurrency:
         # Both should succeed (no crash, no corruption)
         for r in results:
             assert not _is_error(r)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_exec_keeps_runner_lock_until_worker_exits(self, sandbox):
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        active = 0
+        max_active = 0
+
+        def run_cmd(**_kwargs):
+            nonlocal calls, active, max_active
+            calls += 1
+            active += 1
+            max_active = max(max_active, active)
+            if calls == 1:
+                started.set()
+                assert release.wait(timeout=5)
+            active -= 1
+            return MagicMock(
+                success=True,
+                exit_code=0,
+                stdout="ok",
+                stderr="",
+                duration_ms=1,
+                stdout_truncated=False,
+                stderr_truncated=False,
+                error_code=None,
+                error_message=None,
+            )
+
+        sandbox._runner.run_cmd.side_effect = run_cmd
+        first = asyncio.create_task(
+            handle_sandbox_exec(sandbox, {"cmd": ["uv", "--version"]})
+        )
+        assert await asyncio.to_thread(started.wait, 2)
+        first.cancel()
+        await asyncio.sleep(0)
+        second = asyncio.create_task(
+            handle_sandbox_exec(sandbox, {"cmd": ["uv", "--version"]})
+        )
+        await asyncio.sleep(0.05)
+        assert calls == 1
+        assert not first.done()
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        result = await second
+
+        assert not _is_error(result)
+        assert calls == 2
+        assert max_active == 1
 
 
 # ---------------------------------------------------------------------------
