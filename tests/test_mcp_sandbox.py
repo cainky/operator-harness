@@ -435,6 +435,30 @@ class TestSandboxExecValidation:
         assert "max length" in _text(result).lower()
 
     @pytest.mark.asyncio
+    async def test_cmd_item_with_nul_is_rejected(self, sandbox):
+        result = await handle_sandbox_exec(sandbox, {"cmd": ["uv", "\x00bad"]})
+        assert _is_error(result)
+        assert "nul" in _text(result).lower()
+        sandbox._runner.run_cmd.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_non_string_cwd_is_rejected(self, sandbox):
+        result = await handle_sandbox_exec(sandbox, {"cmd": ["uv"], "cwd": []})
+        assert _is_error(result)
+        assert "cwd must be a string" in _text(result).lower()
+        sandbox._runner.run_cmd.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout", [float("inf"), float("nan")])
+    async def test_non_finite_timeout_is_rejected(self, sandbox, timeout):
+        result = await handle_sandbox_exec(
+            sandbox, {"cmd": ["uv"], "timeout": timeout}
+        )
+        assert _is_error(result)
+        assert "finite" in _text(result).lower()
+        sandbox._runner.run_cmd.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "cmd",
         [

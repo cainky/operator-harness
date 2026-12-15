@@ -101,7 +101,7 @@ Partial PEM blocks (truncated output containing `-----BEGIN` without `-----END`)
 | DockerRunner | CI, sandboxing, untrusted code | Network isolation, read-only root, dropped caps, resource limits. | **Recommended** |
 | `--ci` preset | CI pipelines | DockerRunner + Safe mode + strict budgets. | **Recommended** |
 | MCP Chat Runtime | Claude Code chat only | No filesystem or command access. | Supported |
-| MCP Sandbox Tools | Claude Code execution | Docker isolation + path jail + redaction. | Supported |
+| MCP Sandbox Tools | Claude Code execution | Docker isolation, path jail, and non-interactive command policy. | Supported |
 
 **Operator does not guarantee host safety when executing untrusted code outside the Docker runner.**
 
@@ -139,6 +139,8 @@ A symlink swapped into an intermediate directory between the check and the use i
 NativeRunner and WSLRunner do not block network access. Commands can make outbound connections. Sensitive operations like `curl`, `ssh`, and `git push` are classified as dangerous and require prompting in Normal mode, and still prompt in YOLO mode (denied when the run is non-interactive).
 
 The Docker runner defaults to `--network none`, which blocks all network access from within the container. This can be overridden with `--docker-network` if network access is needed.
+
+MCP `sandbox_exec` applies the command classifier in non-interactive Normal mode before starting a container. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED` because MCP cannot ask for confirmation. This command-level policy is not a destination allowlist or a substitute for Docker isolation. An allowlisted interpreter can still run project code, so keep the default Docker network disabled for untrusted work.
 
 ## Payments (`--max-spend-usd`)
 
