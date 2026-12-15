@@ -59,6 +59,8 @@ Operator includes a built-in denylist of sensitive file patterns that are blocke
 
 Place a `.operatorignore` file in the workspace root to extend the denylist with additional patterns. Uses gitignore syntax:
 
+Ignore files are bounded to 1 MiB, 4,096 patterns, and 4,096 characters per pattern. An oversized file is rejected instead of being partially loaded.
+
 ```
 # Block all config directories
 config/secrets/
