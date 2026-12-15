@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from operator_core.path_jail import PathJailError, is_reparse_point, validate_path
+from operator_core.policy.engine import Mode, PolicyDecision, PolicyEngine
 from operator_core.redaction import Redactor
 from operator_core.runners.docker.runner import DockerRunner
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
@@ -150,6 +151,21 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
             return _mcp_error(f"cmd[{i}] must be a string")
         if len(item) > MAX_CMD_ITEM_LEN:
             return _mcp_error(f"cmd[{i}] exceeds max length ({MAX_CMD_ITEM_LEN})")
+
+    # MCP has no interactive confirmation channel. Reuse the command policy
+    # in non-interactive normal mode so dangerous, unknown, and hard-denied
+    # commands cannot bypass the policy gate merely by entering through MCP.
+    policy = PolicyEngine(mode=Mode.NORMAL, interactive=False)
+    decision = policy.check_command(cmd)
+    if decision.decision != PolicyDecision.ALLOW:
+        reason = ", ".join(decision.reason_codes) or "command_not_allowed"
+        logger.warning("MCP sandbox command denied by policy (%s): %r", reason, cmd)
+        return _mcp_error(
+            f"Command denied by sandbox policy ({reason}). "
+            "Run it through an interactive Operator session if it needs confirmation.",
+            error_code="POLICY_DENIED",
+            reason_codes=decision.reason_codes,
+        )
 
     cwd = arguments.get("cwd", ".")
     timeout = arguments.get("timeout", 60)
