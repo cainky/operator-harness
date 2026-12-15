@@ -180,13 +180,34 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
     timeout = min(int(timeout), MAX_EXEC_TIMEOUT)
 
     async with sandbox._lock:
-        result = await asyncio.to_thread(
-            sandbox._runner.run_cmd,
-            cmd=cmd,
-            workspace_root=sandbox.workspace,
-            cwd=cwd,
-            timeout_s=timeout,
+        worker = asyncio.create_task(
+            asyncio.to_thread(
+                sandbox._runner.run_cmd,
+                cmd=cmd,
+                workspace_root=sandbox.workspace,
+                cwd=cwd,
+                timeout_s=timeout,
+            )
         )
+        try:
+            # Cancelling an asyncio.to_thread await does not stop its OS thread.
+            # Keep the manager lock until the Docker call really exits, or a
+            # second MCP request could reuse/replace its container concurrently.
+            result = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if worker.done() and not worker.cancelled():
+                try:
+                    worker.result()
+                except BaseException:
+                    pass
+            raise
 
     # Apply redaction to command output if enabled
     _redaction_infos = []
