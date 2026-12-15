@@ -158,6 +158,8 @@ class AnchoredPath:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise OSError(errno.EINVAL, "Not a regular file", self.name)
+            if info.st_nlink > 1:
+                raise OSError(errno.EMLINK, "Hard-linked files are not allowed", self.name)
             if info.st_size > limit:
                 from operator_core.tools._safe_read import FileTooLargeError
                 raise FileTooLargeError(info.st_size, limit)
@@ -198,6 +200,15 @@ class AnchoredPath:
         class TagInfo(ctypes.Structure):
             _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
 
+        class StandardInfo(ctypes.Structure):
+            _fields_ = [
+                ("allocation_size", ctypes.c_longlong),
+                ("end_of_file", ctypes.c_longlong),
+                ("number_of_links", wintypes.DWORD),
+                ("delete_pending", wintypes.BOOLEAN),
+                ("directory", wintypes.BOOLEAN),
+            ]
+
         handle = self._nt_open(self.handles[-1], self.name, 0x80000000 | 0x100000,
                                0x1 | 0x2, 1, 0x40 | 0x00200000 | 0x20)
         try:
@@ -206,6 +217,11 @@ class AnchoredPath:
                 raise ctypes.WinError(ctypes.get_last_error())
             if info.attributes & (0x400 | 0x10):
                 raise OSError(errno.EINVAL, "Not a regular file", self.name)
+            standard = StandardInfo()
+            if not get_info(handle, 1, ctypes.byref(standard), ctypes.sizeof(standard)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if standard.number_of_links > 1:
+                raise OSError(errno.EMLINK, "Hard-linked files are not allowed", self.name)
             size = ctypes.c_longlong()
             if not get_size(handle, ctypes.byref(size)):
                 raise ctypes.WinError(ctypes.get_last_error())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -111,6 +112,20 @@ class TestSandboxRead:
         assert not _is_error(result)
         assert "line1" in _text(result)
         assert _data(result)["total_lines"] == 3
+
+    @pytest.mark.asyncio
+    async def test_read_rejects_hardlink_to_outside_file(self, sandbox, tmp_path):
+        outside = tmp_path / "outside-secret.txt"
+        outside.write_text("outside secret")
+        try:
+            os.link(outside, sandbox.workspace / "notes.txt")
+        except OSError as exc:
+            pytest.skip(f"Cannot create hard link: {exc}")
+
+        result = await handle_sandbox_read(sandbox, {"path": "notes.txt"})
+
+        assert _is_error(result)
+        assert "outside secret" not in _text(result)
 
     @pytest.mark.asyncio
     async def test_read_nonexistent_file(self, sandbox):

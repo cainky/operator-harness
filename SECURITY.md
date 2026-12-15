@@ -35,7 +35,7 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 
 ## Workspace roots
 
-`run --workspace` and `mcp-serve --sandbox-workspace` refuse a filesystem root, a system folder, your home folder, and any folder that contains your home folder. The denylist below guards the harness's file tools only: with the Docker runner or the MCP sandbox, the whole workspace is mounted into the container, and commands there can read every file in it. Point the workspace at a project folder.
+`run --workspace` and `mcp-serve --sandbox-workspace` refuse a filesystem root, a system folder, your home folder, and any folder that contains your home folder. The denylist below guards the harness's file tools only: with the Docker runner or the MCP sandbox, the whole workspace is mounted into the container, and commands there can read every file in it. A hard-linked workspace file also exposes its inode contents to commands even if the other name is outside the workspace; host file-tool reads reject multiply linked files, but command execution does not. Keep secrets and hard links to secrets outside the workspace. Point the workspace at a project folder.
 
 On Windows the path jail also refuses device names in any path component (`CON`, `NUL`, `AUX`, `PRN`, `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, also with an extension such as `nul.txt`): opening one reaches the device, not a file, so a write would report success while the data went nowhere (or to a port).
 
@@ -132,6 +132,7 @@ Operator validates paths before operations and anchors file access to opened dir
 - POSIX traversal uses no-follow directory descriptors and descriptor-relative reads, writes, listings, and deletes.
 - Windows opens each component relative to its parent handle, rejects reparse points, and performs reads, atomic replacements, listings, and deletes relative to those handles. Open directory handles deny delete sharing so Windows cannot rename a traversed component during the operation.
 - Writes remain atomic, and reads accept only regular files and enforce size limits on the open handle.
+- Reads reject files with more than one hard link, using the opened file's link count. A hard link can make an outside secret appear under an ordinary in-workspace name, so path-based sensitive checks alone cannot classify it.
 
 Race-injection tests replace an intermediate directory, the workspace root, or a workspace ancestor with an outside symlink/junction. Host file tools reject the swap without reading or changing the outside sentinel; handle-relative operations also remain anchored after opening. On POSIX, a same-user process that can rename an opened directory outside the workspace can move the directory object itself. This path jail is not an isolation boundary against arbitrary same-user filesystem actions. Native and WSL commands run with the host user's permissions. Docker mounts the validated canonical workspace path and destroys its container after each command; a same-user process that can replace that canonical path before the daemon opens it remains outside the guarantee. MCP sandbox operations share a lock, which prevents races through that MCP instance but does not constrain other same-user processes.
 
