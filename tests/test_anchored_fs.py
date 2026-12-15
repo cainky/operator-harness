@@ -154,8 +154,8 @@ def test_handle_relative_operations_survive_swap_after_open(
 
             monkeypatch.setattr(os, "scandir", swap_before_scan)
         with safe:
-            entries = safe.entries()
-        assert [entry.name for entry in entries] == ["file.txt"]
+            entries = [entry.name for entry in safe.entries()]
+        assert entries == ["file.txt"]
     else:
         with safe:
             if os.name == "nt":
@@ -175,3 +175,15 @@ def test_handle_relative_operations_survive_swap_after_open(
                 assert not (workspace / destination / "file.txt").exists()
 
     assert (outside / "file.txt").read_text() == "outside secret"
+
+
+def test_directory_entries_are_streamed(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "one.txt").write_text("1")
+    (workspace / "two.txt").write_text("2")
+
+    with anchored_path(workspace, workspace) as safe:
+        entries = safe.entries()
+        assert iter(entries) is entries
+        assert next(entries).name in {"one.txt", "two.txt"}

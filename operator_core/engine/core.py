@@ -1571,7 +1571,9 @@ def _summarize_result(result: ToolResult) -> str:
         return f"Wrote {result.bytes_written} bytes"
 
     if isinstance(result, ListDirResult):
-        return f"Listed {result.total_count} entries"
+        qualifier = "at least " if result.count_is_lower_bound else ""
+        suffix = " (scan capped)" if result.count_is_lower_bound else ""
+        return f"Listed {qualifier}{result.total_count} entries{suffix}"
 
     if isinstance(result, CmdResult):
         return f"Exit code {result.exit_code}"
@@ -1612,7 +1614,10 @@ def _result_to_content(result: ToolResult) -> str:
             prefix = "[DIR]" if entry.is_dir else f"{entry.size:>8}"
             lines.append(f"{prefix} {entry.name}")
         if result.truncated:
-            lines.append(f"[...and {result.total_count - len(result.entries)} more]")
+            if result.count_is_lower_bound:
+                lines.append(f"[Scan capped; at least {result.total_count} entries]")
+            else:
+                lines.append(f"[...and {result.total_count - len(result.entries)} more]")
         return "\n".join(lines) or "[Empty directory]"
 
     if isinstance(result, DeleteResult):

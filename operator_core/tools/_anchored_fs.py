@@ -368,7 +368,12 @@ class AnchoredPath:
             fd = os.open(self.name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                          getattr(os, "O_NOFOLLOW", 0), dir_fd=self.parent_fd)
             self.fds.append(fd)
-        return list(os.scandir(self.fds[-1]))
+        return self._entries_posix(self.fds[-1])
+
+    @staticmethod
+    def _entries_posix(fd):
+        with os.scandir(fd) as entries:
+            yield from entries
 
     @staticmethod
     def _entries_windows(handle):
@@ -385,7 +390,6 @@ class AnchoredPath:
         query.restype = ctypes.c_long
         status_block = IoStatusBlock()
         buffer = ctypes.create_string_buffer(65536)
-        entries = []
         restart = True
         while True:
             status = query(handle, None, None, None, ctypes.byref(status_block), buffer,
@@ -407,11 +411,10 @@ class AnchoredPath:
                 name = bytes(buffer[offset + 64:offset + 64 + name_length]).decode("utf-16-le")
                 if name not in {".", ".."}:
                     mode = stat.S_IFDIR if attrs & 0x10 else stat.S_IFREG
-                    entries.append(_WindowsEntry(name, mode, size))
+                    yield _WindowsEntry(name, mode, size)
                 if not next_offset:
                     break
                 offset += next_offset
-        return entries
 
     def close(self) -> None:
         for fd in reversed(self.fds):

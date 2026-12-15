@@ -1,5 +1,6 @@
 """Tests for filesystem tools."""
 
+import pytest
 
 from operator_core.tools.filesystem import (
     FILE_NOT_FOUND,
@@ -251,6 +252,29 @@ class TestListDir:
         assert len(result.entries) == 5
         assert result.total_count == 10
         assert result.truncated
+        assert not result.count_is_lower_bound
+
+    def test_list_caps_scan_work_for_huge_directories(self, tmp_path, monkeypatch):
+        import operator_core.tools.filesystem as filesystem
+
+        for i in range(6):
+            (tmp_path / f"file{i}.txt").write_text("x")
+        monkeypatch.setattr(filesystem, "MAX_LIST_SCAN_ENTRIES", 3)
+
+        result = list_dir(".", tmp_path, max_entries=2)
+
+        assert result.success
+        assert len(result.entries) <= 2
+        assert result.total_count <= 3
+        assert result.truncated
+        assert result.count_is_lower_bound
+
+    @pytest.mark.parametrize("max_entries", [-1, True, "bad"])
+    def test_list_rejects_invalid_max_entries(self, tmp_path, max_entries):
+        result = list_dir(".", tmp_path, max_entries=max_entries)
+
+        assert not result.success
+        assert result.error_code == "INVALID_ARGUMENT"
 
     def test_list_sorted_by_name(self, tmp_path):
         """Should return entries sorted by name."""
