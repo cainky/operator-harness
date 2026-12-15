@@ -156,6 +156,18 @@ class TestSandboxRead:
         assert _data(result)["truncated"] is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["offset", "limit"])
+    async def test_read_rejects_non_integer_pagination(self, sandbox, field):
+        (sandbox.workspace / "lines.txt").write_text("a\nb\n")
+
+        result = await handle_sandbox_read(
+            sandbox, {"path": "lines.txt", field: "invalid"}
+        )
+
+        assert _is_error(result)
+        assert f"{field} must be an integer" in _text(result)
+
+    @pytest.mark.asyncio
     async def test_read_large_file_rejected(self, sandbox):
         # Write file larger than MAX_READ_BYTES
         big = "x" * (MAX_READ_BYTES + 100)
@@ -274,6 +286,37 @@ class TestSandboxList:
         entries = _data(result)["entries"]
         assert len(entries) == 1
         assert _data(result)["truncated"] is True
+
+    @pytest.mark.asyncio
+    async def test_list_stops_scanning_after_entry_cap(self, sandbox, monkeypatch):
+        for index in range(5):
+            (sandbox.workspace / f"extra-{index}.txt").write_text("x")
+        monkeypatch.setattr("operator_core.mcp.sandbox.MAX_LIST_SCAN_ENTRIES", 3)
+
+        result = await handle_sandbox_list(sandbox, {"max_entries": 2})
+
+        assert not _is_error(result)
+        data = _data(result)
+        assert len(data["entries"]) <= 2
+        assert data["total_count"] <= 3
+        assert data["truncated"] is True
+        assert data["count_is_lower_bound"] is True
+        assert "scan limit" in _text(result)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [-1, True, "not-an-integer"])
+    async def test_list_rejects_invalid_max_entries(self, sandbox, value):
+        result = await handle_sandbox_list(sandbox, {"max_entries": value})
+
+        assert _is_error(result)
+        assert "max_entries" in _text(result)
+
+    @pytest.mark.asyncio
+    async def test_list_rejects_non_string_path(self, sandbox):
+        result = await handle_sandbox_list(sandbox, {"path": []})
+
+        assert _is_error(result)
+        assert "path must be a string" in _text(result)
 
     @pytest.mark.asyncio
     async def test_list_path_escape_blocked(self, sandbox):

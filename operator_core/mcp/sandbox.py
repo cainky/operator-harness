@@ -37,6 +37,7 @@ MAX_READ_BYTES = 512 * 1024  # 512 KiB
 MAX_READ_LINES = 10_000
 MAX_WRITE_BYTES = 500 * 1024  # 500 KiB
 MAX_LIST_ENTRIES = 500
+MAX_LIST_SCAN_ENTRIES = 10_000
 MAX_PATCH_TEXT_BYTES = 256 * 1024  # 256 KiB per old_text/new_text
 MAX_EXEC_TIMEOUT = 300
 MAX_CMD_ITEMS = 32
@@ -273,8 +274,12 @@ async def handle_sandbox_read(sandbox: SandboxManager, arguments: dict) -> dict:
             error_code=SENSITIVE_PATH_DENIED,
         )
 
-    offset = int(arguments.get("offset", 0))  # line offset (0-indexed)
-    limit = int(arguments.get("limit", MAX_READ_LINES))
+    offset = arguments.get("offset", 0)  # line offset (0-indexed)
+    limit = arguments.get("limit", MAX_READ_LINES)
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        return _mcp_error("offset must be an integer")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return _mcp_error("limit must be an integer")
     limit = min(limit, MAX_READ_LINES)
 
     async with sandbox._lock:
@@ -381,7 +386,16 @@ async def handle_sandbox_write(sandbox: SandboxManager, arguments: dict) -> dict
 async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
     """List directory contents (host-side via path jail)."""
     path = arguments.get("path", ".")
-    max_entries = min(int(arguments.get("max_entries", 200)), MAX_LIST_ENTRIES)
+    if not isinstance(path, str):
+        return _mcp_error("path must be a string")
+    max_entries = arguments.get("max_entries", 200)
+    if (
+        isinstance(max_entries, bool)
+        or not isinstance(max_entries, int)
+        or max_entries < 0
+    ):
+        return _mcp_error("max_entries must be a non-negative integer")
+    max_entries = min(max_entries, MAX_LIST_ENTRIES)
 
     async with sandbox._lock:
         if path == ".":
@@ -400,10 +414,21 @@ async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
 
         try:
             entries = []
+            parent_rel = "" if path == "." else path.replace("\\", "/")
+            scanned = 0
+            scan_limited = False
             with anchored_path(sandbox.workspace, validated) as safe_path:
                 for entry in safe_path.entries():
+                    if scanned >= MAX_LIST_SCAN_ENTRIES:
+                        scan_limited = True
+                        break
+                    scanned += 1
                     try:
                         entry_stat = entry.stat(follow_symlinks=False) if hasattr(entry, "stat") else entry.lstat()
+                        if sandbox._sensitive and sandbox._sensitive.is_sensitive(
+                            f"{parent_rel}/{entry.name}" if parent_rel else entry.name
+                        ):
+                            continue
                         is_dir = stat_module.S_ISDIR(entry_stat.st_mode)
                         entries.append(
                             {
@@ -417,19 +442,9 @@ async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
         except OSError as e:
             return _mcp_error(f"List error: {e}")
 
-    # Filter out sensitive entries
-    if sandbox._sensitive:
-        parent_rel = "" if path == "." else path.replace("\\", "/")
-        entries = [
-            e for e in entries
-            if not sandbox._sensitive.is_sensitive(
-                f"{parent_rel}/{e['name']}" if parent_rel else e["name"]
-            )
-        ]
-
     entries.sort(key=lambda e: e["name"].lower())
     total = len(entries)
-    truncated = total > max_entries
+    truncated = scan_limited or total > max_entries
     entries = entries[:max_entries]
 
     # Format as readable text + structured data
@@ -440,7 +455,9 @@ async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
         lines.append(f"  {kind}  {e['name']}{size}")
 
     text = "\n".join(lines) if lines else "(empty directory)"
-    if truncated:
+    if scan_limited:
+        text += f"\n  ... scan limit reached after {MAX_LIST_SCAN_ENTRIES} entries; more may exist"
+    elif truncated:
         text += f"\n  ... and {total - max_entries} more"
 
     return _mcp_text(
@@ -448,6 +465,7 @@ async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
         entries=entries,
         total_count=total,
         truncated=truncated,
+        count_is_lower_bound=scan_limited,
     )
 
 
@@ -649,8 +667,13 @@ SANDBOX_TOOL_SCHEMAS: list[dict] = [
                 },
                 "max_entries": {
                     "type": "integer",
-                    "description": f"Max entries to return (default 200, max {MAX_LIST_ENTRIES})",
+                    "description": (
+                        f"Max entries to return (default 200, max {MAX_LIST_ENTRIES}); "
+                        f"directory scan stops after {MAX_LIST_SCAN_ENTRIES} entries"
+                    ),
                     "default": 200,
+                    "minimum": 0,
+                    "maximum": MAX_LIST_ENTRIES,
                 },
             },
         },
