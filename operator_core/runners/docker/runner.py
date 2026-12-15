@@ -10,7 +10,6 @@ from operator_core.path_jail import PathJailError, validate_path
 from operator_core.runners.docker.ctl import (
     ContainerConfig,
     DockerCtlError,
-    container_running,
     create_container,
     ensure_image,
     exec_cmd,
@@ -42,14 +41,12 @@ class DockerRunnerError(Exception):
 class DockerRunner:
     """Execute commands inside an ephemeral Docker container.
 
-    Container lifecycle: created lazily on first run_cmd, reused for
-    subsequent calls in the same Operator run, destroyed on close().
+    Container lifecycle: created for a run_cmd call and destroyed as soon as
+    that command exits. The workspace bind mount preserves project files; the
+    container root and any background processes do not persist between calls.
 
-    Timeout contract: when a command times out, the host-side docker exec
-    process is killed. The in-container process may continue running
-    briefly, but the container is marked "tainted" and will be destroyed
-    and recreated before the next exec. This prevents zombie process
-    accumulation from repeated timeouts.
+    Timeout contract: a timed-out container is destroyed immediately after
+    docker exec returns. This also stops descendants the CLI could not kill.
 
     Workspace mount: the workspace bind mount is read-write even when
     --read-only root is enabled. Commands can write to /workspace and
@@ -90,42 +87,17 @@ class DockerRunner:
         self._tainted: bool = False
 
     def _ensure_container(self, workspace_root: Path) -> str:
-        """Lazily create and start the container.
-
-        If the container was previously created but has died (OOM, daemon
-        restart, timeout escalation that killed it), this detects it and
-        recreates.
-
-        Args:
-            workspace_root: Host workspace path (used for mount).
-
-        Returns:
-            Container ID.
-
-        Raises:
-            DockerRunnerError: If container creation fails.
-        """
+        """Create a fresh command container, removing any leftover first."""
         if self._container_id is not None:
-            if self._tainted:
-                # Previous command timed out; container may have zombie
-                # processes. Destroy and recreate for a clean slate.
-                log.info(
-                    "Container %s tainted by timeout, recreating",
-                    self._container_id[:12],
-                )
-                self._destroy_container()
-                self._tainted = False
-            elif container_running(self._container_id):
-                return self._container_id
-            else:
-                # Container died - clean up and recreate
-                log.warning(
-                    "Container %s is no longer running, recreating",
-                    self._container_id[:12],
-                )
-                self._destroy_container()
+            log.warning(
+                "Removing leftover command container %s before creating a fresh one",
+                self._container_id[:12],
+            )
+            self._destroy_container()
 
-        return self._create_fresh_container(workspace_root)
+        container_id = self._create_fresh_container(workspace_root)
+        self._tainted = False
+        return container_id
 
     def _create_fresh_container(self, workspace_root: Path) -> str:
         """Create and start a new container.
@@ -285,14 +257,20 @@ class DockerRunner:
             )
 
         # Execute inside container
-        result = exec_cmd(
-            container_id=container_id,
-            cmd=cmd,
-            workdir=container_workdir,
-            env=env_override,
-            timeout_s=timeout_s,
-            max_output_bytes=max_output_bytes,
-        )
+        try:
+            result = exec_cmd(
+                container_id=container_id,
+                cmd=cmd,
+                workdir=container_workdir,
+                env=env_override,
+                timeout_s=timeout_s,
+                max_output_bytes=max_output_bytes,
+            )
+        finally:
+            # A command can daemonize a child that survives docker exec. Tear
+            # down the container before host-side workspace tools can run so
+            # that child cannot race their path validation through the bind mount.
+            self.close()
 
         # Taint container on timeout so next call gets a clean slate
         # (prevents zombie process accumulation from repeated timeouts)

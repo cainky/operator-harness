@@ -336,7 +336,7 @@ operator-harness run "task" --runner docker --docker-image python:3.11-slim
 - Workspace mounted at `/workspace` (only directory accessible)
 - Network isolation by default (`--network none`)
 - Read-only root filesystem, `--cap-drop ALL`, `--security-opt no-new-privileges`
-- Container reused across commands, tainted and recreated on timeout
+- Fresh container per command; workspace files persist, background processes and container-local state do not
 - Container destroyed at run end
 - Blast radius contained even if policy misclassifies a command
 
