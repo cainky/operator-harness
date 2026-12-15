@@ -103,6 +103,22 @@ def test_workspace_root_swap_is_not_accepted(tmp_path, operation, location):
         assert (outside_parent / "workspace" / "file.txt").read_text() == "outside secret"
 
 
+def test_read_rejects_workspace_hardlink_to_outside_file(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("outside secret")
+    try:
+        os.link(outside, workspace / "notes.txt")
+    except OSError as exc:
+        pytest.skip(f"Cannot create hard link: {exc}")
+
+    result = filesystem.read_file("notes.txt", workspace)
+
+    assert not result.success
+    assert "outside secret" not in (result.content or "")
+
+
 @pytest.mark.parametrize("operation", ["read", "write", "list", "delete"])
 def test_handle_relative_operations_survive_swap_after_open(
     tmp_path, monkeypatch, operation
