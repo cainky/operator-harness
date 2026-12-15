@@ -175,7 +175,7 @@ Found in review and deliberately left as documented limits rather than hidden:
 
 ## Docker runner security defaults
 
-When using `--runner docker` or `--ci`, commands execute inside ephemeral containers with these defaults. (Memory, CPU and PID limits are not set by default; add them with `--docker-mem`, `--docker-cpus` and `--docker-pids`. The MCP sandbox does default to `512m` / 1 CPU / 256 PIDs.)
+When using `--runner docker` or `--ci`, commands execute inside ephemeral containers with these defaults. You can raise the CPU, memory, and PID limits with `--docker-cpus`, `--docker-mem`, and `--docker-pids`. The MCP sandbox defaults to `512m` / 1 CPU / 256 PIDs.
 
 | Setting | Value | Purpose |
 |---------|-------|---------|
@@ -183,8 +183,11 @@ When using `--runner docker` or `--ci`, commands execute inside ephemeral contai
 | `--cap-drop` | `ALL` | Drop all Linux capabilities |
 | `--security-opt` | `no-new-privileges` | Prevent privilege escalation |
 | `--read-only` | (root fs) | Root filesystem is read-only |
+| `--cpus` | `2` | Limit CPU consumption |
+| `--memory` | `2g` | Limit container memory |
+| `--pids-limit` | `512` | Bound process and thread creation |
 
-The workspace is bind-mounted read-write at `/workspace`. A fresh container runs each command and is destroyed immediately afterward, including after timeout. Workspace files persist through the bind mount; container-local files, installed tools and background processes do not persist between commands.
+The workspace is bind-mounted read-write at `/workspace`, with no disk quota; a command can still fill the host filesystem through workspace writes. A fresh container runs each command and is destroyed immediately afterward, including after timeout. Workspace files persist through the bind mount; container-local files, installed tools and background processes do not persist between commands.
 
 ## Policies and modes
 

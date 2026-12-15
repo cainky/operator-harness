@@ -77,9 +77,9 @@ class ContainerConfig:
     workspace_host: Path = field(default_factory=lambda: Path("."))
     workspace_container: str = "/workspace"
     network: str = "none"
-    cpus: str | None = None
-    memory: str | None = None
-    pids_limit: int | None = None
+    cpus: str | None = "2"
+    memory: str | None = "2g"
+    pids_limit: int | None = 512
     readonly_root: bool = True
     allow_root: bool = False
     extra_mounts: list[str] = field(default_factory=list)

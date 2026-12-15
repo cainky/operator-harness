@@ -97,15 +97,16 @@ class DockerRunner:
     - --cap-drop ALL
     - --security-opt no-new-privileges
     - non-root user (caller's UID:GID on Linux, skipped on Windows)
+    - resource limits (2 CPUs, 2 GiB memory, 512 processes)
     """
 
     def __init__(
         self,
         image: str = "python:3.11-slim",
         network: str = "none",
-        cpus: str | None = None,
-        memory: str | None = None,
-        pids_limit: int | None = None,
+        cpus: str | None = "2",
+        memory: str | None = "2g",
+        pids_limit: int | None = 512,
         readonly_root: bool = True,
         allow_root: bool = False,
     ):
