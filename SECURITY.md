@@ -35,7 +35,7 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 
 ## Workspace roots
 
-`run --workspace` and `mcp-serve --sandbox-workspace` refuse a filesystem root, a system folder, your home folder, and any folder that contains your home folder. The denylist below guards the harness's file tools only: with the Docker runner or the MCP sandbox, the whole workspace is mounted into the container, and commands there can read every file in it. Point the workspace at a project folder.
+`run --workspace` and `mcp-serve --sandbox-workspace` refuse a filesystem root, a system folder, your home folder, and any folder that contains your home folder. The denylist below guards the harness's file tools only: with the Docker runner or the MCP sandbox, the whole workspace is mounted into the container, and commands there can read every file in it. A hard-linked workspace file also exposes its inode contents to commands even if the other name is outside the workspace; host file-tool reads reject multiply linked files, but command execution does not. Keep secrets and hard links to secrets outside the workspace. Point the workspace at a project folder.
 
 On Windows the path jail also refuses device names in any path component (`CON`, `NUL`, `AUX`, `PRN`, `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, also with an extension such as `nul.txt`): opening one reaches the device, not a file, so a write would report success while the data went nowhere (or to a port).
 
