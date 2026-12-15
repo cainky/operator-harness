@@ -62,7 +62,7 @@ Operator assumes the LLM is **adversarial by default**. Every model-requested ac
 
 1. **Path jail** -- all file operations validated against the workspace root. Symlinks, junctions, UNC paths, drive letters, and ADS are rejected. Incremental reparse-point checks mitigate TOCTOU.
 2. **Policy engine** -- classifies every command as safe/dangerous/hard-deny. Safe mode prompts on everything; Normal mode prompts on dangerous; YOLO allows most, but dangerous commands still prompt (denied when non-interactive) and hard-deny always blocks.
-3. **Sensitive path denylist** -- built-in list blocks reads/writes to `.env`, `id_rsa`, `.git/config`, credentials files, etc. Extended via `.operatorignore` (gitignore syntax).
+3. **Sensitive path denylist** -- file tools block access to `.env`, `id_rsa`, `.git/config`, credential files, etc. Extended via `.operatorignore` (gitignore syntax). Commands can still access any files in the mounted workspace; keep secrets outside it.
 4. **Output redaction** -- `--redact-artifacts` scrubs AWS keys, GCP keys, GitHub tokens, JWTs, PEM blocks, and connection strings from command output before it is logged and before the model sees it.
 5. **Runner isolation** -- Docker runner adds container-level containment: `--network none`, `--cap-drop ALL`, `--read-only`, `--security-opt no-new-privileges`.
 6. **Budgets** -- hard caps on steps, tool calls, wall time, and failure count. Loop detection catches repetitive behavior.
@@ -437,7 +437,7 @@ See `docs/usage.md` for a full deployment walkthrough.
 
 | Tool | Description |
 |------|-------------|
-| `sandbox_exec` | Run a command (argv, no shell) inside an isolated Docker container |
+| `sandbox_exec` | Run an allowlisted command in Docker; dangerous, unknown, and hard-denied commands are refused because MCP cannot prompt |
 | `sandbox_read` | Read a file from the workspace (path-jailed, binary detection) |
 | `sandbox_write` | Write a file to the workspace (atomic, UTF-8 only, 500KB cap) |
 | `sandbox_list` | List directory contents with metadata |
@@ -454,7 +454,6 @@ See `docs/usage.md` for a full deployment walkthrough.
 - **Context management**: deterministic message pruning (keeps system + most recent N messages), token budget trimming
 - **Session bounds**: max 200 sessions, 24h TTL, LRU eviction with deterministic tie-breaking
 - **Sandbox serialization**: asyncio.Lock prevents interleaved writes and race conditions
-- **Sandbox command policy**: `sandbox_exec` applies the command classifier in non-interactive mode; allowlisted commands run, while dangerous, unknown, and hard-denied commands are refused because MCP cannot ask for confirmation
 - **Workspace safety**: symlink rejection; roots, system folders and your home folder (or anything above it) are refused as workspaces
 
 ### Server options

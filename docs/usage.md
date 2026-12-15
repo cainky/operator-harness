@@ -221,7 +221,9 @@ Or manually add to `~/.claude.json`:
 }
 ```
 
-Then use the `ask_model` tool to query your local LLM from within Claude Code, or use `sandbox_exec` / `sandbox_write` / etc. for sandboxed workspace operations.
+Use `ask_model` to query your configured model. Use `sandbox_read`, `sandbox_write`, and related tools for workspace operations. `sandbox_exec` runs commands in Docker with the command classifier. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED`. MCP has no confirmation channel, so use an interactive Operator session for commands that need approval.
+
+The container can read every file in its mounted workspace. Keep credentials outside that directory; the file-tool denylist does not constrain code run with `sandbox_exec`.
 
 ### Monitor usage
 

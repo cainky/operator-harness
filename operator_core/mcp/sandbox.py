@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import os
 import tempfile
 from collections.abc import Callable, Coroutine
@@ -149,6 +150,8 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
     for i, item in enumerate(cmd):
         if not isinstance(item, str):
             return _mcp_error(f"cmd[{i}] must be a string")
+        if "\x00" in item:
+            return _mcp_error(f"cmd[{i}] must not contain a NUL byte")
         if len(item) > MAX_CMD_ITEM_LEN:
             return _mcp_error(f"cmd[{i}] exceeds max length ({MAX_CMD_ITEM_LEN})")
 
@@ -169,8 +172,12 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
 
     cwd = arguments.get("cwd", ".")
     timeout = arguments.get("timeout", 60)
+    if not isinstance(cwd, str):
+        return _mcp_error("cwd must be a string")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 1:
         return _mcp_error("timeout must be a positive number of seconds")
+    if isinstance(timeout, float) and not math.isfinite(timeout):
+        return _mcp_error("timeout must be finite")
     timeout = min(int(timeout), MAX_EXEC_TIMEOUT)
 
     async with sandbox._lock:
