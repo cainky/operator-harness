@@ -13,6 +13,8 @@ import os
 import sys
 from pathlib import Path
 
+from operator_core.path_jail import is_reparse_point
+
 _POSIX_SYSTEM = frozenset(
     {"/root", "/home", "/Users", "/etc", "/var", "/tmp", "/usr", "/bin", "/sbin",
      "/lib", "/opt", "/boot", "/dev", "/proc", "/sys", "/private", "/System",
@@ -38,6 +40,13 @@ def _windows_system_dirs() -> set[str]:
 
 def dangerous_workspace_reason(path: Path) -> str | None:
     """Why `path` must not be a workspace, or None if it is acceptable."""
+    lexical = Path(os.path.abspath(path))
+    current = Path(lexical.anchor)
+    for component in lexical.parts[1:]:
+        current /= component
+        if is_reparse_point(current):
+            return "it contains a symbolic link or reparse point"
+
     p = Path(path).resolve()
     if p.parent == p:
         return "it is a filesystem root"

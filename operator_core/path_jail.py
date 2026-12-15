@@ -120,6 +120,16 @@ def validate_path(
     if len(rel.parts) > MAX_PATH_DEPTH:
         raise PathJailError(f"Path too deep (max {MAX_PATH_DEPTH} components)")
 
+    # Refuse a reparse point anywhere in the configured root chain before
+    # resolve() can turn a swapped root/ancestor into the new apparent jail.
+    # File operations repeat this protection while opening the root by handles.
+    workspace_absolute = Path(os.path.abspath(workspace_root))
+    current_root = Path(workspace_absolute.anchor)
+    for component in workspace_absolute.parts[1:]:
+        current_root /= component
+        if is_reparse_point(current_root):
+            raise PathJailError(f"Reparse point in workspace root: {current_root}")
+
     # Step 2: Resolve workspace root
     workspace_resolved = workspace_root.resolve()
 

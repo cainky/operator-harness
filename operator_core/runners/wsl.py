@@ -86,18 +86,15 @@ class WSLRunner:
         start_time = time.monotonic()
 
         # Validate cwd on Windows side (path jail)
-        if cwd == ".":
-            work_dir = workspace_root.resolve()
-        else:
-            try:
-                work_dir = validate_path(cwd, workspace_root)
-            except PathJailError as e:
-                return CmdResult(
-                    success=False,
-                    error_code=PATH_ESCAPE,
-                    error_message=str(e),
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                )
+        try:
+            work_dir = validate_path(cwd, workspace_root)
+        except PathJailError as e:
+            return CmdResult(
+                success=False,
+                error_code=PATH_ESCAPE,
+                error_message=str(e),
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+            )
 
         # Check cwd exists
         if not work_dir.exists():

@@ -15,6 +15,10 @@ from operator_core.tools._anchored_fs import AnchoredPath, anchored_path
 def _replace_with_outside_link(workspace, outside):
     source = workspace / "sub"
     source.rename(workspace / "sub_before_race")
+    _make_directory_link(source, outside)
+
+
+def _make_directory_link(source, outside):
     if os.name == "nt":
         result = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(source), str(outside)],
@@ -58,6 +62,45 @@ def test_filesystem_operations_reject_directory_swap_after_validation(
     result = calls[operation]()
     assert not result.success
     assert (outside / "file.txt").read_text() == "outside secret"
+
+
+@pytest.mark.parametrize("location", ["root", "ancestor"])
+@pytest.mark.parametrize("operation", ["read", "write", "list", "patch", "delete"])
+def test_workspace_root_swap_is_not_accepted(tmp_path, operation, location):
+    parent = tmp_path / "project_parent"
+    workspace = parent / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+    (workspace / "file.txt").write_text("workspace data")
+    (outside / "file.txt").write_text("outside secret")
+
+    if location == "root":
+        workspace.rename(parent / "workspace_before_race")
+        _make_directory_link(workspace, outside)
+    else:
+        outside_parent = tmp_path / "outside_parent"
+        (outside_parent / "workspace").mkdir(parents=True)
+        (outside_parent / "workspace" / "file.txt").write_text("outside secret")
+        parent.rename(tmp_path / "project_parent_before_race")
+        _make_directory_link(parent, outside_parent)
+
+    calls = {
+        "read": lambda: filesystem.read_file("file.txt", workspace),
+        "write": lambda: filesystem.write_file("file.txt", "overwritten", workspace),
+        "list": lambda: filesystem.list_dir(".", workspace),
+        "patch": lambda: filesystem.apply_patch(
+            "file.txt", "@@ -1 +1 @@\n-workspace data\n+changed", workspace
+        ),
+        "delete": lambda: filesystem.delete_file("file.txt", workspace),
+    }
+
+    result = calls[operation]()
+    assert not result.success
+    if location == "root":
+        assert (outside / "file.txt").read_text() == "outside secret"
+    else:
+        assert (outside_parent / "workspace" / "file.txt").read_text() == "outside secret"
 
 
 @pytest.mark.parametrize("operation", ["read", "write", "list", "delete"])

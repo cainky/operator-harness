@@ -13,7 +13,9 @@ from types import SimpleNamespace
 
 class AnchoredPath:
     def __init__(self, workspace: Path, target: Path, *, create_parents: bool = False):
-        self.workspace = workspace.resolve()
+        # Keep the configured root's lexical absolute path. Resolving it here
+        # would silently accept a root/ancestor symlink installed after setup.
+        self.workspace = Path(os.path.abspath(workspace))
         self.target = target
         try:
             self.parts = target.relative_to(self.workspace).parts
@@ -34,8 +36,11 @@ class AnchoredPath:
             self._open_windows(create_parents)
             return
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.workspace, flags)
+        fd = os.open(self.workspace.anchor or "/", flags)
         self.fds.append(fd)
+        for part in self.workspace.parts[1:]:
+            fd = os.open(part, flags, dir_fd=fd)
+            self.fds.append(fd)
         for part in self.parent_parts:
             try:
                 child = os.open(part, flags, dir_fd=fd)
@@ -60,7 +65,7 @@ class AnchoredPath:
         class TagInfo(ctypes.Structure):
             _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
 
-        workspace_name = str(self.workspace)
+        workspace_name = self.workspace.anchor
         nt_workspace_name = (
             "\\??\\UNC\\" + workspace_name.lstrip("\\")
             if workspace_name.startswith("\\\\")
@@ -76,12 +81,14 @@ class AnchoredPath:
         if info.attributes & 0x400:
             raise OSError(errno.ELOOP, "Workspace root is a reparse point", str(self.workspace))
 
-        components = list(self.parent_parts)
+        workspace_components = list(self.workspace.parts[1:])
+        components = workspace_components + list(self.parent_parts)
         if include_target and self.parts:
             components.append(self.name)
         parent = root
         for index, part in enumerate(components):
-            is_parent = index < len(self.parent_parts)
+            is_workspace_component = index < len(workspace_components)
+            is_parent = not is_workspace_component and index - len(workspace_components) < len(self.parent_parts)
             try:
                 handle = self._nt_open(parent, part, 0x1 | 0x20 | 0x80 | 0x100000,
                                        0x1 | 0x2, 3 if create_parents and is_parent else 1,

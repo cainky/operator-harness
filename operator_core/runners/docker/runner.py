@@ -206,33 +206,35 @@ class DockerRunner:
         """
         start_time = time.monotonic()
 
-        # Validate cwd on host side
-        if cwd != ".":
-            try:
-                work_dir = validate_path(cwd, workspace_root)
-            except PathJailError as e:
-                return CmdResult(
-                    success=False,
-                    error_code=PATH_ESCAPE,
-                    error_message=str(e),
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                )
+        # Validate the root even for cwd='.' so configured reparse points and
+        # already-swapped workspace ancestors are rejected before bind setup.
+        # The Docker daemon still resolves a host path later; this check is not
+        # OS isolation against a concurrent same-user path replacement.
+        try:
+            work_dir = validate_path(cwd, workspace_root)
+        except PathJailError as e:
+            return CmdResult(
+                success=False,
+                error_code=PATH_ESCAPE,
+                error_message=str(e),
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+            )
 
-            if not work_dir.exists():
-                return CmdResult(
-                    success=False,
-                    error_code=NOT_FOUND,
-                    error_message=f"Working directory not found: {cwd}",
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                )
+        if not work_dir.exists():
+            return CmdResult(
+                success=False,
+                error_code=NOT_FOUND,
+                error_message=f"Working directory not found: {cwd}",
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+            )
 
-            if not work_dir.is_dir():
-                return CmdResult(
-                    success=False,
-                    error_code=NOT_A_DIRECTORY,
-                    error_message=f"Not a directory: {cwd}",
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                )
+        if not work_dir.is_dir():
+            return CmdResult(
+                success=False,
+                error_code=NOT_A_DIRECTORY,
+                error_message=f"Not a directory: {cwd}",
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+            )
 
         # Translate cwd to container path
         try:
