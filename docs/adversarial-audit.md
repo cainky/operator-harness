@@ -134,7 +134,7 @@ if re.search(r"[/\\]\.[/\\]|[/\\]\.$", requested):
 
 1. **Model Compliance:** Policy enforcement assumes the model follows the tool schema. A sufficiently capable model could potentially find novel bypass vectors not covered by current classification.
 
-2. **Symlink Race Conditions:** The reparse point check happens at validation time. A TOCTOU (time-of-check-time-of-use) attack is theoretically possible if an attacker can create a symlink between validation and file access.
+2. **Symlink Race Conditions:** POSIX host file tools now use no-follow directory descriptors and descriptor-relative operations. Windows checks each component through reparse-point-aware handles, then still performs path-based operations, leaving a narrow same-user rename race. The path jail does not isolate the host process from a fully hostile same-user process.
 
 3. **Shell Metacharacters:** Commands are passed as argv arrays, not shell strings. If any code path constructs shell commands from user input, injection could occur.
 
@@ -215,8 +215,16 @@ The same pass found workspace `.operatorignore` files were read fully and split 
 
 ## Docker background-process and host-path race follow-up: 2026-12-14
 
-A deterministic Windows junction swap after `validate_path()` reproduced the documented TOCTOU boundary: `read_file()` returned an outside file and `write_file()` replaced an outside file. The write/read occurred only in disposable temporary directories. This is an actual boundary of path-based host filesystem operations when another process can mutate the workspace concurrently.
+A deterministic Windows junction swap after `validate_path()` reproduced the documented TOCTOU boundary: `read_file()` returned an outside file and `write_file()` replaced an outside file. The write/read occurred only in disposable temporary directories. POSIX host file operations now use no-follow directory descriptors and descriptor-relative access. Windows opens each directory component with reparse-point handling and rejects the injected swap before the file operation; its later path-based calls still have a narrow rename race. Regression tests inject the junction/symlink swap immediately after validation and verify reads, writes, listing, patching, and deletion fail without exposing or changing the outside sentinel.
 
-The managed Docker runner reused a container after successful commands, allowing a command to leave a background child alive to race later host-side file tools. It now destroys the container after every command, including timeouts; only the bind-mounted workspace persists. MCP sandbox operations already serialize command and host file operations with the sandbox lock. This closes the managed-container persistence path while retaining the general limitation against an independent same-user process concurrently mutating workspace paths. Native and WSL execution remain same-user and are not kernel-isolated.
+The managed Docker runner reused a container after successful commands, allowing a command to leave a background child alive to race later host-side file tools. It now destroys the container after every command, including timeouts; only the bind-mounted workspace persists. MCP sandbox operations serialize command and host file operations with the sandbox lock. Native and WSL execution remain same-user and are not kernel-isolated; the host path jail does not constrain arbitrary filesystem operations by a fully hostile same-user process.
 
 Validation: full repository suite passed (1,745 passed / 39 skipped); Ruff, git diff --check, and gitleaks passed. Focused Docker runner and MCP sandbox tests passed (78 passed / 26 skipped). The live background-child regression runs in the default CI suite on Linux. Final CI run 49449190676 passed on Ubuntu, Windows, and the v1 contract job; Ubuntu reported 1,687 passed, confirming the live Docker check executed. Windows skips only that Linux-image integration test and passes the mock lifecycle coverage. Local Docker is unavailable.
+
+## Filesystem path race hardening: 2026-12-14
+
+Host filesystem tools and MCP sandbox file handlers now use a shared anchored-path helper. POSIX traverses directories with `O_NOFOLLOW` directory descriptors and performs reads, atomic replacements, listings, and deletes relative to those descriptors. Windows opens each directory component with `FILE_FLAG_OPEN_REPARSE_POINT` and rejects reparse points before operations. A regression swaps an intermediate directory for an outside symlink/junction immediately after `validate_path()` and verifies read, write, list, patch, and delete do not expose or alter an outside sentinel.
+
+The Windows implementation still performs file operations by path after component checks. A sufficiently timed same-user rename/reparse swap in the smaller interval between those checks and file use can race it. POSIX descriptor-relative operations prevent symlink path substitution, but a same-user process that can move opened workspace directories outside the workspace remains outside the jail's isolation boundary. Native/WSL commands are same-user; Docker command containers are destroyed after each invocation.
+
+Validation on Windows: full suite 1,750 passed / 39 skipped; Ruff, `git diff --check`, and gitleaks passed. Focused filesystem/MCP tests included the five post-validation race-injection regressions. No Windows cross-handle rename safety claim is made.

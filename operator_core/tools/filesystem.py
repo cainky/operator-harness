@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import tempfile
+import stat as stat_module
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from operator_core.path_jail import PathJailError, SensitivePathError, validate_path
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
-from operator_core.tools._safe_read import FileTooLargeError, read_regular_file
+from operator_core.tools._anchored_fs import anchored_path
+from operator_core.tools._safe_read import FileTooLargeError
 from operator_core.tools.base import ToolResult
 
 # Largest file apply_patch will load (it holds the old and new text in memory).
@@ -181,7 +181,8 @@ def read_file(
         # Regular files only (a FIFO the model made would block forever), size checked
         # on the open handle, never more than max_bytes + 1 read.
         try:
-            data = read_regular_file(validated_path, max_bytes)
+            with anchored_path(workspace_root, validated_path) as safe_path:
+                data = safe_path.read(max_bytes)
         except FileTooLargeError as e:
             return ReadResult(
                 success=False,
@@ -312,31 +313,8 @@ def write_file(
         )
 
     try:
-        # Create parent directories
-        validated_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Atomic write: write to temp file then replace
-        # Use same directory for temp file to ensure same filesystem
-        fd, tmp_path = tempfile.mkstemp(
-            dir=validated_path.parent,
-            prefix=".tmp_",
-            suffix=".partial",
-        )
-        try:
-            os.write(fd, data)
-            os.close(fd)
-            fd = -1  # Mark as closed to avoid double-close in except block
-            # Atomic replace
-            Path(tmp_path).replace(validated_path)
-        except Exception:
-            # Clean up temp file on error
-            if fd >= 0:
-                os.close(fd)
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        with anchored_path(workspace_root, validated_path, create_parents=True) as safe_path:
+            safe_path.write(data)
 
         new_hash = _compute_hash(data)
 
@@ -403,19 +381,21 @@ def list_dir(
     try:
         # Get entries
         all_entries: list[DirEntry] = []
-        for entry in validated_path.iterdir():
-            try:
-                stat = entry.stat()
-                all_entries.append(
-                    DirEntry(
-                        name=entry.name,
-                        is_dir=entry.is_dir(),
-                        size=stat.st_size if not entry.is_dir() else 0,
+        with anchored_path(workspace_root, validated_path) as safe_path:
+            for entry in safe_path.entries():
+                try:
+                    entry_stat = entry.stat(follow_symlinks=False) if hasattr(entry, "stat") else entry.lstat()
+                    is_dir = stat_module.S_ISDIR(entry_stat.st_mode)
+                    all_entries.append(
+                        DirEntry(
+                            name=entry.name,
+                            is_dir=is_dir,
+                            size=entry_stat.st_size if not is_dir else 0,
+                        )
                     )
-                )
-            except OSError:
-                # Skip entries we can't stat
-                continue
+                except OSError:
+                    # Skip entries we can't stat
+                    continue
 
         # Filter out sensitive entries
         if sensitive_checker:
@@ -499,7 +479,8 @@ def delete_file(
         )
 
     try:
-        validated_path.unlink()
+        with anchored_path(workspace_root, validated_path) as safe_path:
+            safe_path.unlink()
         return DeleteResult(success=True)
     except OSError as e:
         return DeleteResult(
@@ -643,7 +624,8 @@ def apply_patch(
         )
 
     try:
-        data = read_regular_file(validated_path, MAX_PATCH_FILE_BYTES)
+        with anchored_path(workspace_root, validated_path) as safe_path:
+            data = safe_path.read(MAX_PATCH_FILE_BYTES)
     except FileTooLargeError as e:
         return ApplyPatchResult(
             success=False,
@@ -797,26 +779,8 @@ def apply_patch(
 
     # Atomic write
     try:
-        validated_path.parent.mkdir(parents=True, exist_ok=True)
-
-        fd, tmp_path = tempfile.mkstemp(
-            dir=validated_path.parent,
-            prefix=".tmp_",
-            suffix=".partial",
-        )
-        try:
-            os.write(fd, patched_data)
-            os.close(fd)
-            fd = -1
-            Path(tmp_path).replace(validated_path)
-        except Exception:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        with anchored_path(workspace_root, validated_path, create_parents=True) as safe_path:
+            safe_path.write(patched_data)
 
         return ApplyPatchResult(
             success=True,

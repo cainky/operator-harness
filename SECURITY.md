@@ -127,15 +127,13 @@ A malicious or compromised program executed via `run_cmd` could still attempt ha
 
 ### TOCTOU limitations
 
-Operator validates paths before operations and checks for reparse points, but cannot fully eliminate time-of-check/time-of-use races without OS-level primitives. This is mitigated via:
+Operator validates paths before operations and anchors file access to opened directory handles:
 
-- Incremental prefix checks for reparse points during traversal
-- Case-insensitive containment checks (Windows)
-- Atomic writes via `Path.replace()` semantics
-- Conservative denial of all suspicious path patterns
-- Reads open the final path without following a symlink and without blocking, accept only a regular file (never a FIFO or device the model created), and check the size on the open handle, so a swapped-in symlink, a pipe or a huge file cannot hang or exhaust the host process
+- POSIX traversal uses no-follow directory descriptors and descriptor-relative reads, writes, listings, and deletes.
+- Windows opens and checks directory components with reparse-point-aware handles before file operations.
+- Writes remain atomic, and reads accept only regular files and enforce size limits on the open handle.
 
-A symlink or junction swapped into an intermediate directory between the check and the use is still not caught against an independent process that can concurrently modify the workspace. The Docker runner now destroys its container after each command, preventing daemonized command children from persisting and racing later host-side file operations. MCP sandbox operations also share a lock. Native and WSL commands run with the host user's permissions and remain outside this protection; the path jail is not a security boundary against other same-user processes.
+Race-injection tests replace an intermediate directory with an outside symlink/junction immediately after path validation; host file tools reject the operation without reading or changing the outside sentinel. On POSIX, descriptor-relative operations also prevent later path-component swaps from redirecting an operation. On Windows, operations still use path-based file calls after component handles are checked, so a sufficiently timed rename/reparse-point swap can race those calls. A fully hostile same-user process can also rename workspace directories. Native and WSL commands run with the host user's permissions, and the path jail is not an isolation boundary against such a process. The Docker runner destroys its container after each command, and MCP sandbox operations share a lock.
 
 ### Network isolation
 
