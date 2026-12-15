@@ -389,6 +389,42 @@ class TestDockerRunnerCrashRecovery:
         mock_rm.assert_called_once_with("tainted_container")
         mock_create.assert_called_once()
 
+    def test_replaced_lexical_root_is_not_passed_to_docker(self, tmp_path, monkeypatch):
+        from operator_core.path_jail import validate_path as real_validate_path
+        from operator_core.runners.docker import runner as docker_runner
+
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "sentinel.txt").write_text("outside secret")
+        runner = DockerRunner.__new__(DockerRunner)
+
+        def validate_then_swap(requested, root):
+            validated = real_validate_path(requested, root)
+            if requested == "." and root == workspace:
+                workspace.rename(tmp_path / "ws_before_swap")
+                if os.name == "nt":
+                    result = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(workspace), str(outside)],
+                        capture_output=True,
+                        timeout=5,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if result.returncode:
+                        pytest.skip("Cannot create Windows junction")
+                else:
+                    workspace.symlink_to(outside, target_is_directory=True)
+            return validated
+
+        monkeypatch.setattr(docker_runner, "validate_path", validate_then_swap)
+        with patch.object(runner, "_ensure_container") as ensure_container:
+            result = runner.run_cmd(cmd=["python", "--version"], workspace_root=workspace)
+
+        assert not result.success
+        ensure_container.assert_not_called()
+        assert (outside / "sentinel.txt").read_text() == "outside secret"
+
     def test_timeout_destroys_container_and_sets_tainted_flag(self, tmp_path):
         """A timed-out command is marked tainted and its container is stopped immediately."""
         from operator_core.tools.command import TIMEOUT as T

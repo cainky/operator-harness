@@ -387,6 +387,23 @@ class TestSandboxExecDocker:
         assert _data(result)["exit_code"] != 0
 
     @pytest.mark.asyncio
+    async def test_timeout(self, sandbox):
+        # This test covers Docker timeout cleanup; policy gating is tested
+        # separately, so grant this synthetic sleep command for this case only.
+        from operator_core.policy.engine import PolicyDecision, PolicyEngine, PolicyResult
+
+        with patch.object(
+            PolicyEngine,
+            "check_command",
+            return_value=PolicyResult(PolicyDecision.ALLOW, ["timeout_test"]),
+        ):
+            result = await handle_sandbox_exec(
+                sandbox, {"cmd": ["sleep", "60"], "timeout": 2}
+            )
+        assert _is_error(result)
+        assert _data(result).get("error_code") == "TIMEOUT"
+
+    @pytest.mark.asyncio
     async def test_cwd_parameter(self, sandbox):
         (sandbox.workspace / "sub").mkdir()
         (sandbox.workspace / "sub" / "marker.txt").write_text("found")
