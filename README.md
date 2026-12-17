@@ -1,5 +1,7 @@
 # operator-harness
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-cainky-operator-harness-04bc4403/badge.svg)](https://www.tensorblock.co/mcp/servers/github-cainky-operator-harness-04bc4403)
+
 Local CLI runtime and MCP sandbox for running untrusted LLM coding tasks under deterministic path, command, budget and spend guardrails. It assumes the model is adversarial and records every decision in a replayable JSONL log.
 
 **What it defends against:** a model reading or writing outside the workspace (symlinks, junctions, UNC paths, drive letters, alternate data streams), touching secrets (`.env`, keys, credentials), running destructive commands, looping or running away on budget, leaking credentials into logs, and paying for things it shouldn't.
