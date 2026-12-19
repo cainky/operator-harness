@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>operator-harness: a sandbox for AI coding agents</title>
+<meta name="description" content="A local CLI runner and MCP sandbox that keeps an AI coding agent inside its folder, its rules and its budget, with a tamper-evident replayable log.">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#14213d;background:#fff}
+a{color:#1d4ed8}
+.wrap{max-width:860px;margin:0 auto;padding:0 20px}
+header{padding:20px 0;border-bottom:1px solid #e5e7eb}
+header .wrap{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.brand{font-weight:700;letter-spacing:-.01em}
+nav a{margin-left:18px;text-decoration:none;font-size:15px}
+.hero{padding:64px 0 40px}
+h1{font-size:clamp(32px,6vw,52px);line-height:1.1;margin:0 0 18px;letter-spacing:-.025em}
+.lead{font-size:20px;color:#374151;max-width:640px;margin:0 0 28px}
+.btns{display:flex;gap:12px;flex-wrap:wrap}
+.btn{display:inline-block;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600;min-height:44px}
+.btn.p{background:#1d4ed8;color:#fff}
+.btn.s{border:1px solid #c7d2e5;color:#14213d}
+pre{background:#0f172a;color:#e2e8f0;padding:16px 18px;border-radius:10px;overflow-x:auto;font:14px/1.55 ui-monospace,Consolas,monospace;margin:16px 0}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.92em}
+section{padding:36px 0;border-top:1px solid #e5e7eb}
+h2{font-size:26px;margin:0 0 14px;letter-spacing:-.015em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin-top:16px}
+.card{border:1px solid #e5e7eb;border-radius:10px;padding:16px 18px}
+.card h3{margin:0 0 6px;font-size:17px}
+.card p{margin:0;color:#4b5563;font-size:15px}
+.note{background:#f3f6fc;border-left:4px solid #1d4ed8;padding:14px 18px;border-radius:0 8px 8px 0}
+footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5e7eb}
+</style>
+</head>
+<body>
+<header><div class="wrap"><span class="brand">operator-harness</span><nav><a href="https://github.com/cainky/operator-harness">GitHub</a><a href="https://github.com/cainky/operator-harness/blob/main/SECURITY.md">Security model</a></nav></div></header>
+
+<main>
+<div class="wrap hero">
+<h1>Keep your AI coding agent inside its folder, its rules and its budget.</h1>
+<p class="lead">operator-harness is a local command-line runner and MCP sandbox. It assumes the model is adversarial, checks every action before it touches your machine, and writes each decision to a log you can replay and verify.</p>
+<div class="btns"><a class="btn p" href="https://github.com/cainky/operator-harness">View on GitHub</a><a class="btn s" href="#install">Install</a></div>
+</div>
+
+<div class="wrap">
+<section>
+<h2>What it stops</h2>
+<div class="grid">
+<div class="card"><h3>Escaping the folder</h3><p>File actions are checked against the workspace. Symlinks, junctions, UNC paths, drive letters and alternate data streams are rejected.</p></div>
+<div class="card"><h3>Touching secrets</h3><p>.env files, keys and credential files are blocked, and you can add your own rules in a .operatorignore file.</p></div>
+<div class="card"><h3>Dangerous commands</h3><p>Each command is classed safe, dangerous or hard-deny. Hard-deny always blocks. Dangerous ones prompt, or fail when nobody is there to answer.</p></div>
+<div class="card"><h3>Runaway runs</h3><p>Hard caps on steps, tool calls, wall time, failures and optional spend, plus loop detection.</p></div>
+<div class="card"><h3>Leaked credentials</h3><p>Output is scrubbed of cloud keys, tokens, JWTs, PEM blocks and connection strings before it is logged and before the model sees it.</p></div>
+<div class="card"><h3>Edited history</h3><p>The run log is hash-chained. Edits, deletions and reordering are caught, including by the model mid-run.</p></div>
+</div>
+</section>
+
+<section id="install">
+<h2>Install and run</h2>
+<pre>uv tool install .
+operator-harness doctor
+operator-harness run "add a /hello endpoint and run tests" --workspace ./my-repo</pre>
+<p>For CI, <code>--ci</code> uses the Docker runner, safe mode, JSON output and tight budgets. Replay and verify any run later:</p>
+<pre>operator-harness replay &lt;run_id&gt; --verify --strict
+operator-harness report &lt;run_id&gt;</pre>
+</section>
+
+<section>
+<h2>What it does not do</h2>
+<p class="note">On Windows the native runner is a path jail plus command rules. It is not a kernel sandbox and cannot fully remove timing races or kernel-level escapes. For stronger isolation use <code>--runner docker</code>: network off, capabilities dropped, read-only root. Read the <a href="https://github.com/cainky/operator-harness/blob/main/SECURITY.md">threat model</a> before trusting it with anything that matters.</p>
+</section>
+
+<section>
+<h2>Tested claims</h2>
+<p>Each protection above maps to tests in the repo: path jail and fuzzing, command policy bypass attempts, prompt injection, redaction, budgets, spend caps, log chaining and MCP server auth. The README has the table.</p>
+</section>
+</div>
+</main>
+
+<footer><div class="wrap">AGPL-3.0-or-later. Built by Kyle Cain, <a href="https://www.websystems.co">WebSystems</a>.</div></footer>
+</body>
+</html>
