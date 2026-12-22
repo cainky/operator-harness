@@ -1,7 +1,7 @@
 [project]
 name = "operator-harness"
 version = "1.0.0"
-description = "Local-first AI agent runtime"
+description = "Run untrusted LLM coding agents in a guarded sandbox and get back a reviewed patch"
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }
 requires-python = ">=3.11"

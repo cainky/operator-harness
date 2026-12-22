@@ -2,8 +2,12 @@
 
 ## What Operator Is
 
-Operator is a secure, deterministic agent runtime designed for real execution (files + commands), not just chat.
+Operator runs an untrusted LLM agent against a project (files + commands) and hands back a reviewed patch, not a modified working tree.
 It prioritizes defense-in-depth, auditability, and correctness under adversarial conditions.
+
+The core is the run loop: engine, policy, runners, done-checks, isolated patch export and the run log.
+The MCP server, chat runtime and spend budget are optional components layered on top; they are documented
+in `docs/` and are not required for a run.
 
 It supports:
 
@@ -135,7 +139,7 @@ PROGRESS:
 - [step 3] read src/main.py
 - [step 4] wrote config.json (hash: abc123)
 
-WORKSPACE STATE:
+WORKSPACE OBSERVATIONS (commands may change them):
 - src/main.py [read, hash: def456]
 - config.json [modified, hash: abc123]
 
@@ -155,23 +159,37 @@ Strict `>` semantics: exactly at threshold does not trigger.
 
 #### Algorithm
 
-1. Estimate tokens on actual message list
+1. Estimate tokens for messages, tool calls, and the tool schemas sent with the request
 2. Pin first system message and first user task message (by role)
 3. Preserve last *k* assistant exchanges (tool groups)
 4. Insert RunningSummary
 5. Escalate if needed: reduce tail, strip tool contents (header preserved)
-6. If system + task + summary don't fit: `ContextOverflowError`
+6. If system + task + summary and tool schemas don't fit: `ContextOverflowError`
 
 #### Integration
 
 - Checked before every LLM call
 - Cadence-based compaction if workspace is dirty
+- If a cadence-only summary does not fit, retain the original fitting context and retry later
 - Emits `CompactionEvent`
 - On overflow: engine exits with ERROR
+
+The engine reserves up to one quarter of the context remaining after tool
+schemas for the response, capped by `BudgetConfig.max_output_tokens` (4,096 by
+default), and sends that limit to the provider. Token counts are heuristics,
+not provider tokenizer results, so this is not a guarantee that a request fits
+the model's actual context window.
 
 ---
 
 ## Runners (Execution Isolation)
+
+Every runner's `close()` must return `True` to confirm cleanup, including when
+there is nothing to clean up. The engine treats any other result or exception as
+unconfirmed cleanup and will not publish a successful result. Custom runners
+that previously returned `None` must return `True` after successful cleanup.
+An unexpected command-runner exception or malformed result also stops the run,
+since the engine cannot tell whether a process was started or its cleanup completed.
 
 ### NativeRunner
 
@@ -184,16 +202,19 @@ Strict `>` semantics: exactly at threshold does not trigger.
 - Commands executed inside WSL
 - Files remain Windows-native
 - Path translation via `wslpath`
-- Same semantics as NativeRunner
+- The helper is a Linux child subreaper; each command runs in a fresh session, and its descendant tree is killed/reaped after normal exit, timeout, cancellation, or control-pipe closure
+- Timeout and cancellation travel through a control pipe; cleanup failure returns `KILL_FAILED`
+- WSL has no resource cgroups and is not a security boundary against same-user code that attacks the helper
 
 ### DockerRunner (Paranoid / CI / Sandbox)
 
 #### Key Properties
 
-- Lazy container creation
-- Container reused across commands
-- Taint-on-timeout: recreate next exec
-- Crash recovery (detect dead container)
+- A fresh container is created for each command and removed immediately after it finishes, including on timeout or MCP request cancellation
+- The MCP `SandboxManager` and its `DockerRunner` object can live across calls; the Docker container does not
+- Cleanup must confirm `docker rm -f`; failure returns `KILL_FAILED`, retains the container ID, and blocks reuse
+- A failed or malformed `docker create` response retains the generated name for cleanup; a missing name does not confirm removal when creation may still be in flight
+- Any unexpected leftover container is removed before a new one is created
 - Platform-aware mounts and user mapping
 
 #### Security Defaults
@@ -211,6 +232,14 @@ Strict `>` semantics: exactly at threshold does not trigger.
 operator-harness run "task" --runner docker
 operator-harness run "task" --ci   # docker (unless --runner is set) + safe mode + JSON output + tight budgets
 ```
+
+### Done-checks, tiers and isolated runs
+
+- `operator_core/engine/checks.py` validates `--check` commands and bounds failure output. After the model calls `finish`, the engine runs the checks through the selected runner; a failure bounces back to the model (up to `--check-rounds`) and a run that still fails ends `check_failed`, never `success`.
+- `operator_core/tiers.py` maps `--tier` (`trusted`, `standard`, `contained`, `isolated`) to runner, approval mode and check requirements, and rejects combinations it cannot satisfy.
+- `operator_core/isolated_workspace.py` copies the project to a disposable workspace, snapshots candidates for each check round, and exports a Git binary patch after checks and cleanup. `apply-isolated-patch` verifies a baseline fingerprint before applying.
+
+See `docs/isolated-runs.md` for behavior and limits.
 
 ---
 
@@ -301,12 +330,12 @@ The version is emitted in `run_start` events, reported by `operator-harness doct
 
 ## Testing
 
-- 1,300+ tests total
-- 76+ adversarial security tests (path fuzzing, policy bypass, prompt injection)
+- Unit, integration and adversarial suites under `tests/` (`uv run pytest -m "not integration"`)
+- Adversarial security tests in `tests/adversarial/` (path fuzzing, policy bypass, prompt injection)
 - Provider conformance harness (`operator-harness provider-validate`)
 - Docker integration tests auto-skip if unavailable
 - Determinism tests (byte-identical output)
-- Crash recovery and timeout/taint tests
+- Crash recovery, timeout cleanup, and container-removal failure tests
 - Concurrency smoke tests for sandbox serialization
 - Run log integrity verification (`operator-harness replay --verify`): hash chain over run.jsonl, head printed at run end and anchored outside the workspace (`operator_core/chain.py`)
 

@@ -11,7 +11,7 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 - **Sensitive file access**: Built-in denylist blocks reads/writes to credential files (`.env`, `id_rsa`, `.git/config`, etc.), extensible via `.operatorignore`
 - **Credential leakage**: `--redact-artifacts` scrubs secrets from command output before it is logged and before the model sees it
 - **Runaway execution**: Infinite loops and unbounded tool usage via budgets and loop detection
-- **Resource exhaustion**: Tool output capture is capped at 1 MB per stream; provider response bodies are capped at 1 MiB while streaming
+- **Resource exhaustion**: Tool output capture is capped at 1 MB per stream; provider responses request identity encoding, reject compression, and cap raw success bodies at 1 MiB
 - **Non-interactive failures**: Prompts cannot block in non-interactive (`--json` / `--ci`) runs; every prompt becomes a denial
 
 ### Defense mechanisms
@@ -100,7 +100,7 @@ Partial PEM blocks (truncated output containing `-----BEGIN` without `-----END`)
 | Configuration | Intended use | Security guarantees | Status |
 |---|---|---|---|
 | NativeRunner | Local development | Path jail, policy engine only. **No OS-level isolation.** | Supported (dev only) |
-| WSLRunner | Windows local dev | Same as NativeRunner, executed via WSL. | Supported |
+| WSLRunner | Windows local dev | Same-user access to `/mnt/c`; no Linux jail, resource quota, or cgroup-backed process cleanup. | Supported |
 | DockerRunner | CI, sandboxing, untrusted code | Network isolation, read-only root, dropped caps, resource limits. | **Recommended** |
 | `--ci` preset | CI pipelines | DockerRunner + Safe mode + strict budgets. | **Recommended** |
 | MCP Chat Runtime | Claude Code chat only | No filesystem or command access. | Supported |
@@ -129,16 +129,16 @@ A malicious or compromised program executed via `run_cmd` could still attempt ha
 
 Operator validates paths before operations and anchors file access to opened directory handles:
 
-- POSIX traversal uses no-follow directory descriptors and descriptor-relative reads, writes, listings, and deletes.
+- POSIX traversal requires `openat`-style `dir_fd` support plus `O_DIRECTORY` and `O_NOFOLLOW`; it fails closed when those primitives are unavailable. Reads, writes, listings, and deletes remain descriptor-relative.
 - Windows opens each component relative to its parent handle, rejects reparse points, and performs reads, atomic replacements, listings, and deletes relative to those handles. Open directory handles deny delete sharing so Windows cannot rename a traversed component during the operation.
 - Writes remain atomic, and reads accept only regular files and enforce size limits on the open handle.
 - Reads reject files with more than one hard link, using the opened file's link count. A hard link can make an outside secret appear under an ordinary in-workspace name, so path-based sensitive checks alone cannot classify it.
 
-Race-injection tests replace an intermediate directory, the workspace root, or a workspace ancestor with an outside symlink/junction. Host file tools reject the swap without reading or changing the outside sentinel; handle-relative operations also remain anchored after opening. On POSIX, a same-user process that can rename an opened directory outside the workspace can move the directory object itself. This path jail is not an isolation boundary against arbitrary same-user filesystem actions. Native and WSL commands run with the host user's permissions. Docker mounts the validated canonical workspace path and destroys its container after each command; a same-user process that can replace that canonical path before the daemon opens it remains outside the guarantee. MCP sandbox operations share a lock, which prevents races through that MCP instance but does not constrain other same-user processes.
+Race-injection tests replace an intermediate directory, the workspace root, or a workspace ancestor with an outside symlink/junction. Host file tools reject the swap without reading or changing the outside sentinel; handle-relative operations also remain anchored after opening. On POSIX, a same-user process that can rename an opened directory outside the workspace can move the directory object itself. This path jail is not an isolation boundary against arbitrary same-user filesystem actions. Native and WSL commands run with the host user's permissions. Docker mounts the validated canonical workspace path and destroys its container after each command; a same-user process that can replace that canonical path before the daemon opens it remains outside the guarantee. MCP sandbox operations share a lock within one `SandboxManager`, preventing races through that instance. Separate managers or processes using the same workspace have independent locks and can run concurrently against the same files; the lock is not a workspace-wide or cross-process boundary.
 
 ### Network isolation
 
-NativeRunner and WSLRunner do not block network access. Commands can make outbound connections. Sensitive operations like `curl`, `ssh`, and `git push` are classified as dangerous and require prompting in Normal mode, and still prompt in YOLO mode (denied when the run is non-interactive).
+NativeRunner and WSLRunner do not block network access. Commands can make outbound connections. Sensitive operations like `curl`, `ssh`, `git push`, package uploads (`npm publish`, `cargo publish`, `uv publish`, `twine upload`), image pushes (`docker push`), and GitHub release mutations are classified as dangerous and require prompting in Normal mode, and still prompt in YOLO mode (denied when the run is non-interactive).
 
 The Docker runner defaults to `--network none`, which blocks all network access from within the container. This can be overridden with `--docker-network` if network access is needed.
 
@@ -151,22 +151,24 @@ Chat token usage reported by providers is untrusted. The runtime floors reported
 `x402_pay` is exposed only when `--max-spend-usd` is set. Today the wallet is a mock ledger: no keys, no network, no real money.
 
 - **Host-side network access.** A real wallet makes HTTP requests from the host process, outside any container network namespace. `--max-spend-usd` with `--runner docker --docker-network none` is therefore refused unless you pass `--allow-host-payments`.
-- **SSRF guard.** Literal private/loopback/link-local IPs and `localhost`/`.local`/`.internal` names are always refused. For wallets that make real requests, the hostname is resolved first and refused if any answer is private or if it does not resolve.
+- **SSRF guard.** Literal private/loopback/link-local IPs and `localhost`/`.local`/`.internal` names are always refused. For wallets that make real requests, DNS resolution runs off the event loop with a 10-second deadline; the hostname is refused if any answer is private or if it does not resolve. The paycheck client independently pins public DNS results at connection time and refuses redirects.
 - **Keys.** The engine never holds keys. A real signer must run as a separate process (ideally under a separate OS user) and enforce its own cap independently.
 - **Quote pinning.** `authorize_and_pay` takes the approved quote; a signer must refuse if the seller's challenge changes (price above quote, different `pay_to`) after the quote.
 - **Verdicts come from the wallet backend, never the model.** `do_not_pay` is a hard deny in every mode, including YOLO.
 - **Logging.** URLs are logged without query strings, fragments or userinfo, in both `tool_call` and `spend` events.
 - **Exact arithmetic.** Money is handled as integer micro-USD.
-- **Paycheck transport limits.** Requests have one deadline across stdin writes and response reads. Backend output is capped at 1 MB per line, 32 queued lines and 128 levels of JSON nesting; excessive output fails closed. The backend process tree is stopped on failure or close (with the process-group escape limitations described for native execution).
+- **Paycheck transport limits.** Requests have one deadline across stdin writes and response reads. Backend output is capped at 1 MB per line, 32 queued lines, 128 levels of JSON nesting and 20,000 structural JSON characters, including the embedded tool result; excessive output fails closed. The child receives only the minimal environment needed to start Node; host `NODE_OPTIONS` preloads are not forwarded. Cleanup requests process-tree termination and waits at most 250 ms for the stdout reader. If an escaped descendant keeps the pipe open, cleanup returns failure, retains the process handles, and prevents reuse; the engine records the failure. POSIX process-group/session escape limits still apply.
 - **Quotes are checked too.** A quote with a verdict outside ok/caution/do_not_pay, a price that is not a finite non-negative number, a malformed network or recipient, or a URL other than the one that passed the SSRF guard (for example after a redirect) becomes `do_not_pay` and is logged for the requested URL.
-- **Signer reports are not trusted blindly.** A settlement report with an unknown status, or a settled amount that is not a finite, non-negative number, is logged as `mismatch` and charged at the quoted price. The budget never grows back from a reported refund, and a spend event is always written. Only `failed` and `not_attempted` count as nothing spent.
+- **Signer reports are not trusted blindly.** An unknown status or invalid amount is logged as `mismatch` and charged at the quoted price. Any reported settlement that differs from the quote is also a mismatch and is charged at least the quote; if the signer reports a larger outflow, the larger amount is charged. The budget never grows back from a reported refund, and a spend event is always written. Only `failed` and `not_attempted` count as nothing spent.
 
 ## Known limitations
 
 Found in review and deliberately left as documented limits rather than hidden:
 
 - **The run log is tamper-evident, not tamper-proof.** A hash chain shows that a log was changed; it cannot stop the change or restore the original. With the native or WSL runner a model command can also rewrite saved anchors of earlier runs (same OS user), so compare against the chain head printed at the end of the run when it matters.
-- **The command classifier is a speed bump, not a boundary.** Allowlisted interpreters (`python script.py`, `node app.js`, `npm run`, `cargo run`) run whatever code the model wrote into the workspace. Classification catches inline-code flags, shells, force pushes and similar, but only a container (`--runner docker`) contains what a command does.
+- **Anchor writes reject redirected state directories.** Sealing traverses from the filesystem root with no-follow/handle-relative operations, so a same-user command that replaces the configured anchor directory with a symlink or junction cannot make the harness overwrite a file in its target. The same-user command can still rewrite anchor files directly; use the printed chain head as the independent comparison value.
+- **Run-log verification is bounded.** `replay --verify` refuses to parse or hash logs above 64 MiB, lines above 8 MiB, or more than 20,000 physical lines. Event and anchor JSON are limited to 20,000 structural characters and 128 nested containers before decoding. Artifact hashing is capped at 16 MiB per file and 64 MiB per run; anchor files are capped at 64 KiB. Log limits are reported as unverified; artifact/anchor limits are errors or leave the run unanchored. Verification parses and hashes one byte stream so concurrent file replacement cannot mix structural checks with a separate chain snapshot.
+- **The command classifier is a speed bump, not a boundary.** Known script interpreters, Java/.NET launchers, common project build tools, Mypy type-check commands, `go generate`, `cargo install`, Python stdin scripts, uv remote/stdin scripts, package launchers (`npx`, `npm exec`, Yarn and pnpm `dlx`, `exec` and `create`, `pnpx`, `pnx`, `uvx`, `uv tool run`, `pipx run`), and Docker daemon or CLI-plugin operations are classified as dangerous. Mypy configs can import repository-controlled Python plugins, Go directives can launch arbitrary commands, Cargo build scripts run during install, package runners can fetch and execute tools, Docker CLI plugins execute external programs (including metadata discovery during root help), and Docker daemon commands can start privileged containers or build repository-controlled Dockerfiles. Read-only built-in Docker queries remain available without the new dangerous classification. Allowlisted workflows such as `npm run`, `cargo run`, `go run`, `go test`, `pytest`, and `pip install` still run repository-controlled code without a prompt. Cargo subcommands outside its built-in namespace prompt because Cargo can dispatch external `cargo-*` tools. Legacy npm v6 documents an `onload-script` config hook. Native and WSL child environments force `NPM_CONFIG_ONLOAD_SCRIPT=false` so project/user `.npmrc` files cannot enable it; explicit CLI or `env` overrides of that key are dangerous. The installed npm 10.9.9 did not execute the hook in a project `.npmrc` probe, so the mitigation is based on npm v6's documented config precedence and source behavior rather than a live v6 runtime test. Unknown programs can also execute arbitrary behavior. Only a container (`--runner docker`) contains what a command does.
 - **WSLRunner has no jail inside WSL.** Commands get a scrubbed environment but can reach `/mnt/c/...`. Treat it like NativeRunner.
 - **Redaction is per output chunk.** A secret split across two separate command outputs is not reassembled.
 - **Loop detection** catches the same step three times in a row and a 2-step cycle (A B A B A B) repeated three times, with identical arguments. Longer cycles are stopped by the failure and step budgets instead.
@@ -185,9 +187,12 @@ When using `--runner docker` or `--ci`, commands execute inside ephemeral contai
 | `--read-only` | (root fs) | Root filesystem is read-only |
 | `--cpus` | `2` | Limit CPU consumption |
 | `--memory` | `2g` | Limit container memory |
+| `--memory-swap` | `2g` | Disable swap by matching the total memory+swap ceiling to the memory limit |
 | `--pids-limit` | `512` | Bound process and thread creation |
 
-The workspace is bind-mounted read-write at `/workspace`, with no disk quota; a command can still fill the host filesystem through workspace writes. A fresh container runs each command and is destroyed immediately afterward, including after timeout. Workspace files persist through the bind mount; container-local files, installed tools and background processes do not persist between commands.
+The workspace is bind-mounted read-write at `/workspace`, with no disk quota; a command can still fill the host filesystem through workspace writes. A fresh container runs each command and is destroyed immediately afterward, including after timeout or MCP request cancellation. Cancellation signals the Docker exec client to stop; the sandbox lock stays held through confirmed container cleanup. Cleanup failure returns `KILL_FAILED`, retains the container ID, and blocks later commands until removal succeeds. Workspace files persist through the bind mount; container-local files, installed tools and background processes do not persist between commands.
+
+If the host process is forcibly terminated after Docker creates a container but before it starts, Docker can retain a stopped `created` container. The command never ran and could not access the configured workspace bind. Before creating the next container, the runner checks labeled `created` containers and removes only one whose generated name, state, and lease label still match while its cross-process claim lock is available. The owner holds that lock from before `docker create` until cleanup is confirmed; a concurrent live owner therefore prevents reclamation. A crash can leave this daemon resource until the next Docker command starts. Once a container has started, the lease watchdog and `--rm` handle owner-process death.
 
 ## Policies and modes
 
@@ -196,6 +201,8 @@ The workspace is bind-mounted read-write at `/workspace`, with no disk quota; a 
 | **Safe** | Untrusted repos | Prompt/deny | Prompt/deny | Prompt/deny |
 | **Normal** | Day-to-day work | Allow | Allow (allowlisted) | Prompt |
 | **YOLO** | Trusted automation | Allow | Allow | Prompt (denied when non-interactive) |
+
+Git commands that can invoke repository-controlled programs now classify as dangerous: `status`, `diff`, `add`, `checkout`, `clone`, `commit`, `fetch`, `pull`, `merge`, `rebase`, and `stash`. `log` and `show` also prompt because repository configuration can enable signature verification; `blame` prompts with `--ext-diff` or `--textconv`. Tag create/delete/sign/verify, branch ref mutations, reflog mutations, remote queries that contact a server, and remote configuration changes prompt. Explicit `<transport>::` remote-helper URLs and Git subcommands outside the explicitly reviewed safe set prompt as well, because local `!` aliases can execute shell commands. In Safe, Normal, and YOLO these commands require approval; non-interactive runs deny them. This policy gate reduces surprise execution but does not sandbox native commands or make the remaining allowlist safe against all repository configuration.
 
 ### Approval prompts
 
@@ -214,6 +221,16 @@ Commands started by a launcher (`uv run`, `uv tool run`, `uvx`, `npx`, `npm exec
 
 Every check (hard-deny and dangerous alike) also applies to the command after a wrapper (`env`, `nohup`, `timeout`, `nice`, `xargs`, `find -exec`, `start`, `cmd /c`, `ionice`, `taskset`, `chrt`, `flock`, `chroot`, `strace`, `valgrind`, `firejail`, `runuser`, `sg`, `parallel`, and others); tools that take a whole command as one string (`watch`, `script -c`, `flock -c`, `sg -c`, `runuser -c`) count as shells and to Windows name variants (trailing dot or space, `.exe` suffix, `::$DATA`).
 
+Windows `schtasks` mutations/launches, service-control changes or starts, `wmic process call create`, and Windows Installer install/repair actions are classified dangerous because they can execute or persist code. Read-only `schtasks /query` and `sc query` remain unclassified and are allowed in YOLO.
+
+Assembly installers/registration (`installutil`, `regasm`, `regsvcs`), XSLT transformations through `msxsl`, and ODBC configuration actions that register or load driver DLLs also prompt. `regasm /regfile` alone only generates a registration file and remains unclassified.
+
+File-association launchers (`explorer`, macOS `open`, `xdg-open`, and `gio open`) prompt because the selected application is resolved through system/user file associations and can start an executable or its handler.
+
+Additional applet/application launch paths prompt as well: GTK's `gtk-launch`, Windows `pcalua -a`, and `control` when given a `.cpl` applet. `control` without a `.cpl` target remains unclassified.
+
+HTML Help (`hh.exe`), App-V `ScriptRunner.exe -appvscript`, KDE `kioclient[5|6] exec`/`kfmclient openURL`, and `dex` desktop-entry execution also prompt. KDE file listing commands and ScriptRunner invocations without `-appvscript` remain unclassified.
+
 Batch files (`.bat`, `.cmd`, in any spelling Windows accepts) run through `cmd.exe`, which re-parses their arguments; Python does not escape them for it, so an argument like `x"&shutdown /s&"` would start a second command. Naming a batch file is classified dangerous (it always prompts, even in YOLO), and a batch file with any of ``& | < > ^ % ! "`` or a newline in a later argument is hard-denied. `npm` and `npx` on Windows run as `node npm-cli.js` / `node npx-cli.js`, so they never go through `cmd.exe`.
 
 These checks read the command line. In YOLO mode an unknown program is allowed, and a program can do anything internally, so YOLO's guarantee is limited to what the command line itself names: a wrapper this list does not know, or a script, can still run a dangerous command. Use the Docker runner when that matters.
@@ -222,7 +239,7 @@ These checks read the command line. In YOLO mode an unknown program is allowed, 
 
 ### Process handling
 
-Every command runs windowless in a Windows Job Object (on Unix, in its own process group). No process outlives the command that started it: background processes are killed when the command returns or times out. The WSL runner passes a scrubbed environment (no `WSLENV` forwarding), so host tokens do not cross into Linux.
+Native Windows commands run windowless in a kill-on-close Windows Job Object; startup fails closed if job assignment or process resume fails. Unix commands run in a new session and cleanup sends SIGKILL to the original process group. A descendant can leave that group with `setpgid()` or leave the session with `setsid()`, so this cleanup is not an OS sandbox. The WSL helper marks itself as a Linux child subreaper, launches each command in a fresh session, and kills/reaps its descendant tree on normal exit, timeout, cancellation, or control-pipe closure. The runner waits for the helper to confirm the process group and descendants are gone; otherwise it returns `KILL_FAILED`. WSL does not provide resource cgroups or a security boundary against same-user code that kills or otherwise attacks the helper. It also shares the user's access to `/mnt/c` and has no enforced CPU, memory, PID, or disk quota. The WSL runner passes a scrubbed environment (no `WSLENV` forwarding), so host environment tokens are not forwarded into Linux.
 
 ## Secrets and logging
 
@@ -273,18 +290,21 @@ A web page can send a POST to a local server: a `text/plain` body needs no CORS 
 
 - any request carrying an `Origin` header that is not allowed with `--allow-origin` (non-browser clients send none);
 - any `Content-Type` other than `application/json`;
-- when running without a token on loopback, any `Host` header other than `localhost`, `127.0.0.1` or `::1`.
+- when running without a token on loopback, any `Host` authority that is not a valid hostname or bracketed IPv6 literal with an optional numeric port, or whose normalized host is not `localhost`, `127.0.0.1` or `::1`.
 
 ### Rate limiting
 
 - Bounded per-IP token bucket runs before browser/auth checks; authenticated calls also use an isolated shared token-prefix bucket
 - Default: 10 req/s with burst of 20
 - Stale client buckets evicted after 10 minutes of inactivity
+- At most 64 HTTP requests are active at once; overflow receives HTTP 503 with `Retry-After: 1` before body parsing or tool dispatch
+- Request bodies must finish within 30 seconds; stalled bodies receive HTTP 408 and release their concurrency slot
 
 ### Request safety
 
 - Content-Length validation: rejects malformed, negative, or oversized values
 - Request body capped at 1MB
+- JSON nesting is capped at 128 levels and structural punctuation at 20,000 characters before decoding, limiting Python object-allocation amplification from compact arrays/objects
 - Untrusted method and request ID fields are escaped and truncated in logs; unknown method/tool errors cap reflected names.
 - Unexpected tool exceptions return and log only their type, without exception text or traceback. Denied commands log policy reasons and argument count, not command contents.
 - JSON parse errors return proper JSON-RPC error codes, not 500s

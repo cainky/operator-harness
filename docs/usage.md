@@ -41,7 +41,7 @@ operator-harness run "explain the architecture of this codebase" \
   --mode safe
 ```
 
-Safe mode prevents mutations, so the agent can only read and explain.
+Safe mode asks for approval before file mutations and commands; it is not a read-only sandbox.
 
 ### Audit dependencies
 
@@ -58,20 +58,30 @@ operator-harness run "list all dependencies and check for known vulnerabilities"
 ```bash
 operator-harness run "run the test suite and report results" \
   --workspace . \
+  --tier isolated \
   --yes \
   --json \
+  --docker-image my-project-test-image \
+  --check "pytest -q" \
+  --patch-out ../ci-run.patch \
   --timeout 300
 ```
 
-- `--yes`: Confirm YOLO mode (dangerous commands still prompt, and are denied under `--json`)
+- `--tier isolated`: Work on a disposable copy and export a patch after checks pass
+- `--yes`: Select YOLO mode (dangerous commands still prompt, and are denied under `--json`)
 - `--json`: Output JSONL to stdout for parsing
 - `--timeout`: Set appropriate timeout for CI
+
+Use a trusted image that already contains the project's test dependencies. The patch path must be new and outside the workspace.
+Review the patch, then apply it with `operator-harness apply-isolated-patch ../ci-run.patch --workspace .`. See [isolated-runs.md](isolated-runs.md) for patch application rules and limits.
 
 ### Parse results in CI
 
 ```bash
 #!/bin/bash
-operator-harness run "run tests" --yes --json > run.jsonl 2>run.log
+operator-harness run "run tests" --workspace . --tier isolated --yes --json \
+  --docker-image my-project-test-image --check "pytest -q" --patch-out ../ci-run.patch \
+  > run.jsonl 2>run.log
 
 # Check exit code
 if [ $? -eq 0 ]; then
@@ -166,7 +176,7 @@ operator-harness doctor --verbose
 
 ### Review run output
 
-`tool_result` events in `run.jsonl` record a one-line summary of each tool call (exit code, error code and message). Full command stdout/stderr is shown to the model but not saved; `artifacts/` is created empty.
+`tool_result` events in `run.jsonl` record a one-line summary of each tool call (exit code, error code and message). Command stdout/stderr is not saved; the model receives up to 4,096 bytes of recent output across both streams, or less with a small context budget. Omitted output is marked as truncated. `artifacts/` is created empty.
 
 ```bash
 cat .runs/20261210_143022_a1b2c3/run.jsonl | jq 'select(.event == "tool_result")'
@@ -178,205 +188,6 @@ cat .runs/20261210_143022_a1b2c3/run.jsonl | jq 'select(.event == "tool_result")
 operator-harness replay 20261210_143022_a1b2c3
 # Read through the events to find where things went wrong
 ```
-
-## MCP server
-
-### Start the MCP server
-
-```bash
-operator-harness mcp-serve --model ollama/qwen2.5-coder:14b
-```
-
-This listens on 127.0.0.1 only. To serve other machines, set a cryptographically random token of at least 32 bytes in `OPERATOR_HARNESS_MCP_TOKEN` and pass `--host`; a missing or shorter token is refused for non-loopback binds. The endpoint uses plain HTTP, so use an encrypted private network such as Tailscale or put it behind a TLS-terminating proxy.
-
-### Use with a different provider
-
-```bash
-# OpenAI
-export OPENAI_API_KEY="..."
-operator-harness mcp-serve --model openai/gpt-4o
-
-# Anthropic
-export ANTHROPIC_API_KEY="..."
-operator-harness mcp-serve --model anthropic/claude-3-5-sonnet
-```
-
-### Connect from Claude Code
-
-```bash
-claude mcp add --transport http operator-sandbox \
-  http://localhost:8741/mcp \
-  --header "Authorization: Bearer mysecret"
-```
-
-Or manually add to `~/.claude.json`:
-
-```json
-{
-  "mcpServers": {
-    "operator-sandbox": {
-      "type": "http",
-      "url": "http://localhost:8741/mcp",
-      "headers": {"Authorization": "Bearer mysecret"}
-    }
-  }
-}
-```
-
-Use `ask_model` to query your configured model. Use `sandbox_read`, `sandbox_write`, and related tools for workspace operations. `sandbox_exec` runs commands in Docker with the command classifier. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED`. MCP has no confirmation channel, so use an interactive Operator session for commands that need approval.
-
-The container can read every file in its mounted workspace. Keep credentials outside that directory; the file-tool denylist does not constrain code run with `sandbox_exec`.
-
-### Monitor usage
-
-The `model_status` tool returns live stats:
-
-- Active sessions and capacity (max_sessions, session_ttl_s)
-- Per-provider token usage (prompt, completion, total)
-- Eviction counter for debugging disappeared sessions
-
-### Session management
-
-Sessions persist across calls using `session_id`. To clear a session:
-
-Use the `chat_reset` tool with the session ID.
-
-Sessions are automatically evicted after 24 hours of inactivity or when the 200-session cap is reached (oldest evicted first).
-
-## Deploying MCP server on a homelab
-
-Full walkthrough for running the MCP sandbox server on an always-on Linux machine (e.g. homelab) and connecting to it from Claude Code over Tailscale.
-
-### Prerequisites
-
-- Linux server with Docker installed
-- Tailscale on both server and client
-- SSH access to the server
-
-### 1) Install uv and clone
-
-```bash
-ssh user@your-server.tail1234.ts.net
-
-# Install uv
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source ~/.local/bin/env
-
-# Clone and install
-git clone git@github.com:your-org/operator.git ~/operator
-cd ~/operator
-uv sync --all-extras
-```
-
-### 2) Pull the Docker image
-
-```bash
-docker pull python:3.11-slim
-```
-
-### 3) Create workspace directory
-
-```bash
-mkdir -p ~/operator-sandbox
-```
-
-### 4) Generate a bearer token
-
-```bash
-python3 -c "import secrets; print(secrets.token_hex(32))"
-```
-
-Save the output — you'll need it for both the server and client config. Put it in a file only your user can read, so it never appears on a command line:
-
-```bash
-printf 'OPERATOR_HARNESS_MCP_TOKEN=%s\n' "<token>" | sudo tee /etc/operator-mcp.env >/dev/null
-sudo chmod 600 /etc/operator-mcp.env   # systemd reads it as root
-```
-
-### 5) Create systemd service
-
-Create `/etc/systemd/system/operator-mcp.service`:
-
-```ini
-[Unit]
-Description=Operator MCP Server
-After=network.target docker.service
-Requires=docker.service
-
-[Service]
-Type=simple
-User=your-user
-Group=your-user
-WorkingDirectory=/home/your-user/operator
-EnvironmentFile=/etc/operator-mcp.env
-Environment=PATH=/home/your-user/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/home/your-user/.local/bin/uv run operator-harness mcp-serve \
-  --sandbox-workspace /home/your-user/operator-sandbox \
-  --host 0.0.0.0 \
-  --port 8741
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Then enable and start:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable operator-mcp
-sudo systemctl start operator-mcp
-sudo systemctl status operator-mcp
-```
-
-### 6) Verify from client
-
-```bash
-curl -s -X POST http://your-server.tail1234.ts.net:8741/mcp \
-  -H "Authorization: Bearer YOUR_TOKEN_HERE" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-```
-
-Should return 5 sandbox tools.
-
-### 7) Configure Claude Code
-
-```bash
-claude mcp add --transport http operator-sandbox \
-  http://your-server.tail1234.ts.net:8741/mcp \
-  --header "Authorization: Bearer YOUR_TOKEN_HERE"
-```
-
-Restart Claude Code. The sandbox tools will appear automatically.
-
-### Updating
-
-```bash
-ssh user@your-server.tail1234.ts.net \
-  "cd ~/operator && git pull && sudo systemctl restart operator-mcp"
-```
-
-### Checking logs
-
-```bash
-ssh user@your-server.tail1234.ts.net "sudo journalctl -u operator-mcp -f"
-```
-
-### Sandbox defaults
-
-| Setting | Default | Override flag |
-|---------|---------|-------------|
-| Docker image | `python:3.11-slim` | `--sandbox-image` |
-| Network | `none` (isolated) | `--sandbox-network` |
-| Memory | `512m` | `--sandbox-memory` |
-| CPUs | `1` | `--sandbox-cpus` |
-| PID limit | `256` | (hardcoded) |
-
-The direct Docker runner used by `--runner docker` and `--ci` defaults to 2 CPUs, 2 GiB of memory, and 512 processes. Raise these with `--docker-cpus`, `--docker-mem`, and `--docker-pids` for larger workloads.
-
-See `SECURITY.md` for the full Docker security defaults and supported configurations table.
 
 ## Tips
 
