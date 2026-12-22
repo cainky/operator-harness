@@ -770,7 +770,7 @@ class TestHelpCommand:
         """Test that --help works."""
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
-        assert "Local-first AI agent runtime" in _strip_ansi(result.output)
+        assert "Run untrusted LLM coding agents in a guarded sandbox" in _strip_ansi(result.output)
 
     def test_run_help_shows_options(self):
         """Test that run --help shows all options."""

@@ -164,7 +164,7 @@ def apply_ci_preset(
 
 app = typer.Typer(
     name="operator-harness",
-    help="Local-first AI agent runtime",
+    help="Run untrusted LLM coding agents in a guarded sandbox",
     no_args_is_help=True,
 )
 
@@ -197,7 +197,7 @@ def _main(
         help="Show the version and exit.",
     ),
 ) -> None:
-    """Local-first AI agent runtime"""
+    """Run untrusted LLM coding agents in a guarded sandbox"""
 
 
 def _generate_run_id() -> str:
