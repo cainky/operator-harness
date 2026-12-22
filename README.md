@@ -29,7 +29,6 @@ The product is the **run loop**: engine, policy, runners, done-checks, isolated 
 | Runners (native, WSL, Docker) and troubleshooting | [docs/runners.md](docs/runners.md) |
 | Run logs, replay, tamper-evident hash chain | [docs/run-logs.md](docs/run-logs.md) |
 | MCP server (sandbox tools and model proxy for Claude Code) | [docs/mcp.md](docs/mcp.md) |
-| Spend budget (`--max-spend-usd`, mock wallet) | [docs/spend.md](docs/spend.md) |
 | Recipes | [docs/usage.md](docs/usage.md) |
 | Design | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Threat model | [SECURITY.md](SECURITY.md) |
@@ -45,7 +44,6 @@ The product is the **run loop**: engine, policy, runners, done-checks, isolated 
 | Credential redaction in command output | `tests/test_redaction.py` |
 | Step / tool-call / wall-time / failure budgets and loop detection | `tests/test_engine.py` |
 | Done-checks gate `finish`; tiers reject unsatisfiable combinations | `tests/test_done_checks.py`, `tests/test_tiers.py`, `tests/test_isolated_workspace.py` |
-| Spend caps, payment policy, URL sanitizing, quote pinning, private-target refusal | `tests/test_spend.py` |
 | Deterministic run log, `CORE_API_VERSION = 1`, `replay --verify --strict` | `tests/test_verify.py`, `tests/test_golden.py`, `tests/test_events.py` |
 | Hash-chained run log: edits, deletions, reordering caught, including by the model mid-run | `tests/test_chain.py` |
 | MCP server auth, rate limits, sandbox tools | `tests/test_mcp_server.py`, `tests/test_mcp_sandbox.py` |
@@ -95,7 +93,7 @@ A run is non-interactive when `--json` or `--ci` is used (there is no TTY check)
 | `run "<task>"` (or `run -` for stdin) | Run a task. Key flags: `--workspace`, `--mode`, `--tier`, `--runner`, `--check`, `--patch-out`, `--max-steps`, `--timeout`, `--json`, `--ci` |
 | `apply-isolated-patch <patch> --workspace <dir>` | Apply a reviewed patch from an isolated run |
 | `replay <run_id> [--verify [--strict] [--expect-head H]]` | Replay a run, or verify its integrity |
-| `report <run_id> [--json]` | Deterministic summary: files, commands, failures, checks, budget, spend (no LLM calls) |
+| `report <run_id> [--json]` | Deterministic summary: files, commands, failures, checks, budget (no LLM calls) |
 | `explain <run_id>` | Step-by-step explanation of a run |
 | `list [--limit N]` | List recent runs |
 | `config` | Show defaults |
@@ -147,8 +145,10 @@ The engine reserves up to one quarter of the context remaining after tool schema
 | Tool schemas | Tool names, parameter names and types |
 | CLI exit codes | Numeric exit codes and their meanings |
 | Policy modes | `safe`, `normal`, `yolo` semantics |
-| Budget fields | `max_steps`, `max_tool_calls`, `max_wall_time_s` enforcement. `max_spend_usd` is optional and absent unless set |
+| Budget fields | `max_steps`, `max_tool_calls`, `max_wall_time_s` enforcement |
 | Run log format | JSONL structure, `run_start`/`run_end` envelope |
+
+The opt-in spend feature (`x402_pay` tool, `--max-spend-usd`, `max_spend_usd` budget field, `spend` event, `total_spend_usd` in `run_end`) was removed and is no longer part of the contract.
 
 **Unstable** (may change between minor releases): provider adapter internals, doctor check set, compaction heuristics, human-readable text formatting. Minor releases may add event types, tools, or CLI flags without bumping the version. Log readers should check `core_api_version` in `run_start`; `replay --verify --strict` errors on unsupported versions.
 

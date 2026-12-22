@@ -14,7 +14,7 @@ from operator_core.policy.engine import Mode, PolicyEngine
 from operator_core.provider import CompletionResult, FinishReason
 from operator_core.run_log import RunLog
 from operator_core.tools.base import ToolResult
-from tests.test_spend import ScriptedProvider, call, resp
+from tests.scripted import ScriptedProvider, call, resp
 
 
 @pytest.mark.asyncio
@@ -145,222 +145,14 @@ async def test_file_mutation_not_started_after_confirmation_uses_deadline(tmp_pa
     assert engine._budget_reason == "max_wall_time_s"
 
 
-@pytest.mark.parametrize("expire_at", ["quote", "approval"])
+@pytest.mark.parametrize("stage", ["read_file", "write_file"])
 @pytest.mark.asyncio
-async def test_payment_not_started_after_quote_or_approval_uses_deadline(tmp_path, expire_at):
-    from operator_core.spend import MockLedgerSigner
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-
-    class Signer(MockLedgerSigner):
-        attempts = 0
-
-        def quote(self, url):
-            result = super().quote(url)
-            if expire_at == "quote":
-                engine._stats.start_time -= 11
-            return result
-
-        def authorize_and_pay(self, quote):
-            self.attempts += 1
-            return super().authorize_and_pay(quote)
-
-    async def approve_after_deadline(*_args):
-        engine._stats.start_time -= 11
-        return True
-
-    signer = Signer(cap_usd=1, verdicts={"safe.example": "caution"})
-    engine = AgentEngine(
-        provider=ScriptedProvider([resp(call("x402_pay", {"url": "https://safe.example/x"}, "pay"))]),
-        workspace=workspace,
-        run_log=RunLog(runs_dir=tmp_path / "runs", run_id="payment-deadline"),
-        policy=PolicyEngine(mode=Mode.YOLO, interactive=True),
-        budget=BudgetConfig(max_wall_time_s=10, max_spend_usd=1),
-        signer=signer, confirmation_callback=approve_after_deadline,
-    )
-
-    assert await engine.run("task") == ExitCode.BUDGET_EXCEEDED
-    assert signer.attempts == 0
-    assert engine.stats.spend_usd == 0
-    spend = [event for event in engine.run_log.read_events() if event["event"] == "spend"]
-    assert len(spend) == 1 and spend[0]["settlement_status"] == "not_attempted"
-
-
-@pytest.mark.asyncio
-async def test_payment_dns_lookup_respects_run_deadline(tmp_path):
-    import threading
-    from contextlib import suppress
-
-    from operator_core.spend import MockLedgerSigner
-
-    started, release = threading.Event(), threading.Event()
-
-    def slow_dns(*_args):
-        started.set()
-        release.wait(timeout=5)
-        return [(2, 1, 6, "", ("93.184.216.34", 0))]
-
-    class Signer(MockLedgerSigner):
-        makes_network_requests = True
-        quoted = 0
-
-        def quote(self, url):
-            self.quoted += 1
-            return super().quote(url)
-
-    signer = Signer(cap_usd=1)
-    signer.makes_network_requests = True
-    signer.resolver = slow_dns
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    engine = AgentEngine(
-        provider=ScriptedProvider([resp(call("x402_pay", {"url": "https://slow.example/x"}, "p"))]),
-        workspace=workspace, run_log=RunLog(runs_dir=tmp_path / "runs", run_id="dns-deadline"),
-        policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
-        budget=BudgetConfig(max_wall_time_s=0.3, max_spend_usd=1), signer=signer,
-    )
-    task = asyncio.create_task(engine.run("task"))
-    try:
-        assert await asyncio.to_thread(started.wait, 2)
-        assert await asyncio.wait_for(asyncio.shield(task), timeout=2) == ExitCode.BUDGET_EXCEEDED
-        assert signer.quoted == 0
-        result = next(e for e in engine.run_log.read_events()
-                      if e.get("event") == "tool_result" and e.get("tool") == "x402_pay")
-        assert result["error_code"] == "TIMEOUT"
-    finally:
-        release.set()
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
-
-@pytest.mark.parametrize("stage", ["quote", "payment", "payment_error"])
-@pytest.mark.asyncio
-async def test_signer_is_interrupted_at_run_deadline_and_outcome_is_recorded(tmp_path, stage):
-    import threading
-    from contextlib import suppress
-
-    from operator_core.spend import MockLedgerSigner
-
-    entered, released, interrupted = (threading.Event() for _ in range(3))
-
-    class Signer(MockLedgerSigner):
-        def quote(self, url):
-            if stage == "quote":
-                entered.set()
-                released.wait(timeout=5)
-            return super().quote(url)
-
-        def authorize_and_pay(self, quote):
-            entered.set()
-            released.wait(timeout=5)
-            if stage == "payment_error":
-                raise RuntimeError("outcome unknown")
-            return super().authorize_and_pay(quote)
-
-        def cancel_pending(self):
-            interrupted.set()
-            released.set()
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    signer = Signer(cap_usd=1)
-    engine = AgentEngine(
-        provider=ScriptedProvider([resp(call("x402_pay", {"url": "https://safe.example/x"}, "p"))]),
-        workspace=workspace, run_log=RunLog(runs_dir=tmp_path / "runs", run_id="signer-deadline"),
-        policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
-        budget=BudgetConfig(max_wall_time_s=0.5, max_spend_usd=1), signer=signer,
-    )
-    task = asyncio.create_task(engine.run("task"))
-    try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        assert await asyncio.wait_for(asyncio.shield(task), timeout=2) == ExitCode.BUDGET_EXCEEDED
-        assert interrupted.is_set()
-        spend = [e for e in engine.run_log.read_events() if e.get("event") == "spend"]
-        if stage == "quote":
-            assert not spend or spend[0]["settlement_status"] == "not_attempted"
-        else:
-            assert spend[0]["settlement_status"] == ("mismatch" if stage == "payment_error" else "mock")
-            assert engine.stats.spend_micro == 10_000
-    finally:
-        released.set()
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
-
-@pytest.mark.asyncio
-async def test_timed_out_settlement_remains_owned_until_worker_returns(tmp_path):
-    import threading
-    from contextlib import suppress
-
-    from operator_core.spend import MockLedgerSigner
-
-    entered, release, interrupted, closed = (threading.Event() for _ in range(4))
-
-    class Signer(MockLedgerSigner):
-        def authorize_and_pay(self, quote):
-            entered.set()
-            release.wait(timeout=5)
-            return super().authorize_and_pay(quote)
-
-        def cancel_pending(self):
-            interrupted.set()
-
-        def close(self):
-            closed.set()
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    engine = AgentEngine(
-        provider=ScriptedProvider([resp(call("x402_pay", {"url": "https://safe.example/x"}, "p"))]),
-        workspace=workspace, run_log=RunLog(runs_dir=tmp_path / "runs", run_id="owned-settlement"),
-        policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
-        budget=BudgetConfig(max_wall_time_s=0.5, max_spend_usd=1), signer=Signer(cap_usd=1),
-    )
-    task = asyncio.create_task(engine.run("task"))
-    try:
-        assert await asyncio.to_thread(entered.wait, 2)
-        assert await asyncio.to_thread(interrupted.wait, 2)
-        assert not task.done()
-        assert not closed.is_set()
-        release.set()
-        assert await asyncio.wait_for(task, timeout=2) == ExitCode.BUDGET_EXCEEDED
-        assert engine.stats.spend_micro == 10_000
-        assert closed.is_set()
-    finally:
-        release.set()
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
-
-@pytest.mark.parametrize("stage", ["read_file", "write_file", "quote", "authorize_and_pay"])
-@pytest.mark.asyncio
-async def test_queued_file_or_signer_work_does_not_start_after_deadline(tmp_path, monkeypatch, stage):
-    from operator_core.spend import MockLedgerSigner
-
+async def test_queued_file_work_does_not_start_after_deadline(tmp_path, monkeypatch, stage):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     target = workspace / "target.txt"
     target.write_text("before", encoding="utf-8")
 
-    class Signer(MockLedgerSigner):
-        quoted = paid = False
-
-        def quote(self, url):
-            self.quoted = True
-            return super().quote(url)
-
-        def authorize_and_pay(self, quote):
-            self.paid = True
-            return super().authorize_and_pay(quote)
-
-    signer = Signer(cap_usd=1)
     reads = []
     if stage == "read_file":
         import operator_core.engine.core as core
@@ -372,9 +164,7 @@ async def test_queued_file_or_signer_work_does_not_start_after_deadline(tmp_path
             return original_read(*args, **kwargs)
 
         monkeypatch.setattr(core, "read_file", read_file)
-    if stage in ("quote", "authorize_and_pay"):
-        tool = call("x402_pay", {"url": "https://safe.example/x"}, "work")
-    elif stage == "write_file":
+    if stage == "write_file":
         tool = call("write_file", {"path": "target.txt", "content": "after"}, "work")
     else:
         tool = call("read_file", {"path": "target.txt"}, "work")
@@ -382,7 +172,7 @@ async def test_queued_file_or_signer_work_does_not_start_after_deadline(tmp_path
         provider=ScriptedProvider([resp(tool)]), workspace=workspace,
         run_log=RunLog(runs_dir=tmp_path / "runs", run_id="queued-deadline"),
         policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
-        budget=BudgetConfig(max_wall_time_s=10, max_spend_usd=1), signer=signer,
+        budget=BudgetConfig(max_wall_time_s=10),
     )
     original = engine._call_before_deadline
     called = []
@@ -398,12 +188,6 @@ async def test_queued_file_or_signer_work_does_not_start_after_deadline(tmp_path
     assert called == [stage]
     assert target.read_text(encoding="utf-8") == "before"
     assert reads == []
-    assert not signer.paid
-    if stage == "quote":
-        assert not signer.quoted
-    if stage == "authorize_and_pay":
-        spend = [event for event in engine.run_log.read_events() if event["event"] == "spend"]
-        assert len(spend) == 1 and spend[0]["settlement_status"] == "not_attempted"
 
 
 @pytest.mark.parametrize("stage,elapsed", [
@@ -499,14 +283,13 @@ async def test_queued_runner_and_snapshot_use_remaining_wall_time(tmp_path, stag
         assert calls and 0 < calls[0]["timeout_s"] <= 5
 
 
-@pytest.mark.parametrize("stage", ["file", "command", "snapshot", "payment"])
+@pytest.mark.parametrize("stage", ["file", "command", "snapshot"])
 @pytest.mark.asyncio
 async def test_cancelled_queued_work_does_not_start(tmp_path, stage):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import suppress
 
-    from operator_core.spend import MockLedgerSigner
     from operator_core.tools.command import CmdResult
 
     workspace = tmp_path / "workspace"
@@ -525,16 +308,6 @@ async def test_cancelled_queued_work_does_not_start(tmp_path, stage):
         def close(self):
             return True
 
-    class Signer(MockLedgerSigner):
-        paid = False
-
-        def authorize_and_pay(self, quote):
-            self.paid = True
-            return super().authorize_and_pay(quote)
-
-    signer = Signer(cap_usd=1)
-    quote = signer.quote("https://safe.example/x")
-
     def snapshot():
         snapshots.append(True)
         return workspace
@@ -543,27 +316,20 @@ async def test_cancelled_queued_work_does_not_start(tmp_path, stage):
         "file": call("write_file", {"path": "target.txt", "content": "after"}, "file"),
         "command": call("run_cmd", {"cmd": ["python", "--version"]}, "command"),
         "snapshot": call("finish", {"message": "done"}, "finish"),
-        "payment": call("x402_pay", {"url": "https://safe.example/x"}, "payment"),
     }
     engine = AgentEngine(
         provider=ScriptedProvider([resp(tools[stage])]), workspace=workspace,
         run_log=RunLog(runs_dir=tmp_path / "runs", run_id="cancel-queued"),
         policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
-        budget=BudgetConfig(max_wall_time_s=30, max_spend_usd=1),
-        runner=Runner(), signer=signer, done_checks=[["check"]] if stage == "snapshot" else [],
+        budget=BudgetConfig(max_wall_time_s=30),
+        runner=Runner(), done_checks=[["check"]] if stage == "snapshot" else [],
         prepare_check_workspace=snapshot if stage == "snapshot" else None,
     )
     method = {"file": "_run_file_tool", "command": "_run_runner_command",
-              "snapshot": "_run_done_checks", "payment": "_run_signer_call"}[stage]
+              "snapshot": "_run_done_checks"}[stage]
     original = getattr(engine, method)
-    signer_calls = 0
 
     async def marked(*args, **kwargs):
-        nonlocal signer_calls
-        if stage == "payment":
-            signer_calls += 1
-            if signer_calls == 1:
-                return quote, None, None
         queued.set()
         return await original(*args, **kwargs)
 
@@ -602,10 +368,6 @@ async def test_cancelled_queued_work_does_not_start(tmp_path, stage):
     assert target.read_text(encoding="utf-8") == "before"
     assert commands == []
     assert snapshots == []
-    assert not signer.paid
-    if stage == "payment":
-        spend = [event for event in engine.run_log.read_events() if event["event"] == "spend"]
-        assert len(spend) == 1 and spend[0]["settlement_status"] == "not_attempted"
 
 
 @pytest.mark.parametrize("cause", ["deadline", "cancellation"])

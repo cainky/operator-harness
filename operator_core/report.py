@@ -73,11 +73,6 @@ class RunReport:
     max_steps: int | None = None
     max_tool_calls: int | None = None
     max_wall_time_s: int | None = None
-    max_spend_usd: float | None = None
-
-    # Spend (from `spend` events; empty for runs without a wallet)
-    spend: list[dict[str, Any]] = field(default_factory=list)
-    total_spend_usd: float | None = None
 
     # Details
     files: list[FileAction] = field(default_factory=list)
@@ -125,12 +120,6 @@ class RunReport:
             ]
         if self.errors:
             d["errors"] = self.errors
-        if self.spend or self.max_spend_usd is not None:
-            d["spend"] = {
-                "total_usd": self.total_spend_usd or 0.0,
-                "max_usd": self.max_spend_usd,
-                "payments": self.spend,
-            }
         budget: dict[str, str] = {}
         if self.max_steps is not None:
             budget["steps"] = f"{self.total_steps} / {self.max_steps}"
@@ -211,17 +200,6 @@ class RunReport:
         lines.append(f"  wall time:  {self.duration_s:.0f}s"
                       + (f" / {self.max_wall_time_s}s" if self.max_wall_time_s is not None else ""))
         lines.append(f"  tokens:     {self.total_tokens}")
-        if self.spend or self.max_spend_usd is not None:
-            total = self.total_spend_usd or 0.0
-            paid = sum(1 for p in self.spend if p.get("settled_usd"))
-            lines.append(f"  spend:      ${total:.4f}"
-                          + (f" / ${self.max_spend_usd:.4f}" if self.max_spend_usd is not None else "")
-                          + f" ({paid} paid, {len(self.spend) - paid} denied/failed)")
-            for p in self.spend:
-                lines.append(f"    {p.get('settlement_status')}: {p.get('url')} "
-                             f"quoted ${p.get('quoted_usd', 0):.4f} [{p.get('verdict')}, "
-                             f"{p.get('policy_decision')}]")
-
         return "\n".join(lines)
 
 
@@ -265,7 +243,6 @@ def generate_report(run_dir: Path) -> RunReport:
                 report.max_steps = config.get("max_steps")
                 report.max_tool_calls = config.get("max_tool_calls")
                 report.max_wall_time_s = config.get("max_wall_time_s", config.get("timeout"))
-                report.max_spend_usd = config.get("max_spend_usd")
         except (json.JSONDecodeError, OSError, UnicodeError, ValueError, RecursionError):
             pass
 
@@ -304,7 +281,6 @@ def generate_report(run_dir: Path) -> RunReport:
             report.total_tokens = ev.get("total_tokens", 0)
             report.duration_s = ev.get("wall_time_s", 0)
             report.budget_reason = ev.get("budget_reason")
-            report.total_spend_usd = ev.get("total_spend_usd")
 
         elif event_type == "tool_call":
             tool = ev.get("tool", "")
@@ -369,14 +345,6 @@ def generate_report(run_dir: Path) -> RunReport:
                     kind="POLICY_DENIED",
                     detail=f"{tool} ({', '.join(reasons)})",
                 ))
-
-        elif event_type == "spend":
-            report.spend.append({
-                k: ev.get(k) for k in (
-                    "url", "verdict", "policy_decision", "quoted_usd", "settled_usd",
-                    "network", "pay_to", "tx_hash", "settlement_status", "step_id",
-                ) if ev.get(k) is not None
-            })
 
         elif event_type == "error":
             error_type = ev.get("error_type", "")

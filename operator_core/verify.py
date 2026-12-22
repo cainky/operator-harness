@@ -134,10 +134,6 @@ _REQUIRED_FIELDS: dict[str, list[str]] = {
     "model_request": ["model", "provider", "message_count"],
     "model_response": ["finish_reason", "tool_calls", "content_length", "latency_ms"],
     "policy_decision": ["tool", "decision", "reason_codes"],
-    "spend": [
-        "tool_call_id", "url", "verdict", "policy_decision",
-        "quoted_usd", "network", "pay_to", "settlement_status", "cumulative_usd",
-    ],
     "error": ["error_type", "error_message", "recoverable"],
     "compaction": ["level", "before_tokens", "after_tokens"],
     "user_prompt": ["prompt_kind", "default_action"],

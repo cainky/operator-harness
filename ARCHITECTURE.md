@@ -6,7 +6,7 @@ Operator runs an untrusted LLM agent against a project (files + commands) and ha
 It prioritizes defense-in-depth, auditability, and correctness under adversarial conditions.
 
 The core is the run loop: engine, policy, runners, done-checks, isolated patch export and the run log.
-The MCP server, chat runtime and spend budget are optional components layered on top; they are documented
+The MCP server and chat runtime are optional components layered on top; they are documented
 in `docs/` and are not required for a run.
 
 It supports:

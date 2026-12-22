@@ -8,7 +8,7 @@ from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
 from operator_core.events import reset_event_counter
 from operator_core.policy.engine import Mode, PolicyEngine
 from operator_core.run_log import RunLog
-from tests.test_spend import ScriptedProvider, call, resp
+from tests.scripted import ScriptedProvider, call, resp
 
 
 def _run(tmp_path, steps):

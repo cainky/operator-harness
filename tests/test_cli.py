@@ -376,20 +376,18 @@ async def test_engine_startup_failure_closes_all_resources_and_preserves_error(t
             self.closed += 1
             raise RuntimeError("provider close failed")
 
-    provider, runner_resource, check_resource, signer = Provider(), Resource(), Resource(), Resource()
+    provider, runner_resource, check_resource = Provider(), Resource(), Resource()
     with patch("operator_core.cli.create_provider", return_value=(provider, "model")), \
-            patch("operator_core.cli.MockLedgerSigner", return_value=signer), \
             patch("operator_core.cli.AgentEngine", side_effect=ValueError("startup failed")), \
             patch("operator_core.cli._seal_run_log") as seal:
         with pytest.raises(ValueError, match="startup failed"):
             await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
-                             tmp_path / "runs", runner=runner_resource, check_runner=check_resource,
-                             max_spend_usd=1)
-    assert (runner_resource.closed, check_resource.closed, signer.closed, provider.closed) == (1, 1, 1, 1)
+                             tmp_path / "runs", runner=runner_resource, check_runner=check_resource)
+    assert (runner_resource.closed, check_resource.closed, provider.closed) == (1, 1, 1)
     seal.assert_called_once()
 
 
-@pytest.mark.parametrize("failed_resource", ["work", "check", "signer"])
+@pytest.mark.parametrize("failed_resource", ["work", "check"])
 @pytest.mark.parametrize("failure", ["false", "exception"])
 @pytest.mark.asyncio
 async def test_startup_retries_unconfirmed_cleanup_without_masking_error(
@@ -415,16 +413,15 @@ async def test_startup_retries_unconfirmed_cleanup_without_masking_error(
                 return False
             return True
 
-    work, check, signer = (Resource(name) for name in ("work", "check", "signer"))
+    work, check = (Resource(name) for name in ("work", "check"))
     provider = AsyncMock()
     with patch("operator_core.cli.create_provider", return_value=(provider, "model")), \
-            patch("operator_core.cli.MockLedgerSigner", return_value=signer), \
             patch("operator_core.cli.AgentEngine", side_effect=ValueError("startup failed")), \
             patch("operator_core.cli._seal_run_log"):
         with pytest.raises(ValueError, match="startup failed"):
             await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
-                             tmp_path / "runs", runner=work, check_runner=check, max_spend_usd=1)
-    assert calls == ["check", "work", "signer", failed_resource]
+                             tmp_path / "runs", runner=work, check_runner=check)
+    assert calls == ["check", "work", failed_resource]
     provider.close.assert_awaited_once()
 
 
@@ -472,17 +469,6 @@ async def test_startup_reports_unconfirmed_runner_cleanup_without_masking_error(
     assert "Startup resource cleanup could not be confirmed" in caplog.text
 
 
-def test_startup_accepts_signer_close_without_confirmation(caplog):
-    from operator_core.cli import _close_unstarted_resources
-
-    class Signer:
-        def close(self):
-            return None
-
-    _close_unstarted_resources(signer=Signer())
-    assert "Startup resource cleanup" not in caplog.text
-
-
 def test_startup_cleanup_continues_if_close_attribute_raises(caplog):
     from operator_core.cli import _close_unstarted_resources
 
@@ -503,22 +489,6 @@ def test_startup_cleanup_continues_if_close_attribute_raises(caplog):
     assert clean.closed == 1
     assert "Startup resource cleanup failed: RuntimeError" in caplog.text
     assert "private cleanup detail" not in caplog.text
-
-
-@pytest.mark.parametrize("cleanup_result", [None, False, 0, 1, "yes"])
-def test_startup_reports_unconfirmed_resource_signer_cleanup(caplog, cleanup_result):
-    from operator_core.cli import _close_unstarted_resources
-    from operator_core.paycheck_signer import PaycheckSigner
-
-    class Signer(PaycheckSigner):
-        def __init__(self):
-            pass
-
-        def close(self):
-            return cleanup_result
-
-    _close_unstarted_resources(signer=Signer())
-    assert "Startup resource cleanup could not be confirmed" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -697,7 +667,6 @@ async def test_cancellation_waits_for_provider_close_before_returning(tmp_path):
 @pytest.mark.parametrize("extra", [
     ["--docker-allow-root"],
     ["--no-docker-readonly"],
-    ["--max-spend-usd", "1", "--allow-host-payments"],
 ])
 def test_contained_rejects_weakened_boundaries(extra):
     result = runner.invoke(app, ["run", "task", "--tier", "contained", "--check", "python -V", *extra])
@@ -821,7 +790,7 @@ class TestHelpCommand:
         result = runner.invoke(app, ["run", "--help"], env={"COLUMNS": "140"})
         output = _strip_ansi(result.output)
         assert result.exit_code == 0
-        assert "dangerous commands and caution payments prompt" in output
+        assert "dangerous commands still prompt" in output
 
 
 class TestRunCommand:

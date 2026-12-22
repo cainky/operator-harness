@@ -704,49 +704,6 @@ async def test_checks_use_separate_runner(ws, log):
     assert check_runner.ran == [["check-ok"]]
 
 
-@pytest.mark.parametrize("outcome", [None, False, 0, 1, "ok"])
-@pytest.mark.asyncio
-async def test_signer_cleanup_must_confirm_before_publication(ws, log, outcome):
-    from operator_core.paycheck_signer import PaycheckSigner
-
-    class Signer(PaycheckSigner):
-        def __init__(self):
-            pass
-
-        def close(self):
-            return outcome
-
-    published = []
-    provider = Scripted([_resp(_call("finish", {"message": "done"}, "f"))])
-    engine = _engine(provider, ws, log, FileCheckRunner(), None)
-    engine.signer = Signer()
-    engine.finalize_success = lambda: published.append(True)
-
-    assert await engine.run("task") == ExitCode.ERROR
-    assert not published
-    assert _end_event(log)["final_message"] == "Run resource cleanup failed"
-
-
-@pytest.mark.asyncio
-async def test_confirmed_signer_cleanup_allows_publication(ws, log):
-    from operator_core.paycheck_signer import PaycheckSigner
-
-    class Signer(PaycheckSigner):
-        def __init__(self):
-            pass
-
-        def close(self):
-            return True
-
-    published = []
-    provider = Scripted([_resp(_call("finish", {"message": "done"}, "f"))])
-    engine = _engine(provider, ws, log, FileCheckRunner(), None)
-    engine.signer = Signer()
-    engine.finalize_success = lambda: published.append(True)
-    assert await engine.run("task") == ExitCode.SUCCESS
-    assert published == [True]
-
-
 @pytest.mark.asyncio
 async def test_isolated_patch_is_exactly_the_checked_candidate(ws, log, tmp_path):
     import subprocess
@@ -1133,22 +1090,15 @@ async def test_invalid_mutated_budget_closes_owned_resources(ws, log):
             self.closed += 1
             return True
 
-    class Signer:
-        closed = 0
-
-        def close(self):
-            self.closed += 1
-            return True
-
-    runner, check_runner, signer = ClosingRunner(), ClosingRunner(), Signer()
+    runner, check_runner = ClosingRunner(), ClosingRunner()
     engine = AgentEngine(provider=Scripted([]), workspace=ws, run_log=log,
                          policy=PolicyEngine(mode=Mode.YOLO, interactive=False),
-                         runner=runner, check_runner=check_runner, signer=signer)
+                         runner=runner, check_runner=check_runner)
     engine.budget.max_context_tokens = 0
 
     with pytest.raises(ValueError, match="max_context_tokens"):
         await engine.run("task")
-    assert (runner.closed, check_runner.closed, signer.closed) == (1, 1, 1)
+    assert (runner.closed, check_runner.closed) == (1, 1)
     end = _end_event(log)
     assert end["stop_reason"] == "error" and end["wall_time_s"] < 5
     with pytest.raises(RuntimeError, match="only one run"):

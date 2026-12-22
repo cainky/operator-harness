@@ -21,7 +21,7 @@ from operator_core.policy.engine import Mode, PolicyEngine
 from operator_core.run_log import RunLog
 from operator_core.tools import _anchored_fs
 from operator_core.verify import verify_run
-from tests.test_spend import ScriptedProvider, call, resp
+from tests.scripted import ScriptedProvider, call, resp
 
 
 def _sealed_log(tmp_path: Path, run_id: str = "r1") -> RunLog:

@@ -17,10 +17,9 @@ class TestPolicyConfiguration:
         assert engine.mode is Mode.SAFE
         assert engine.check_filesystem_tool("write_file").decision is PolicyDecision.DENY
         assert engine.check_command(["python", "script.py"]).decision is PolicyDecision.DENY
-        assert engine.check_payment("ok").decision is PolicyDecision.DENY
         engine.mode = "normal"
         assert engine.mode is Mode.NORMAL
-        assert engine.check_payment("ok").decision is PolicyDecision.ALLOW
+        assert engine.check_filesystem_tool("read_file").decision is PolicyDecision.ALLOW
 
     @pytest.mark.parametrize("mode", [None, "sfae", 0, False])
     def test_invalid_mode_cannot_be_set(self, mode):

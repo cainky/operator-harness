@@ -181,38 +181,6 @@ class PolicyEngine:
             f"Unknown filesystem operation: {tool}. Allow?",
         )
 
-    def check_payment(self, verdict: str) -> PolicyResult:
-        """Check policy for a payment, given the signer backend's pre-flight verdict.
-
-        Payment matrix:
-            Verdict      | YOLO   | Normal | Safe
-            -------------|--------|--------|-------
-            ok           | allow  | allow  | prompt
-            caution      | prompt | prompt | prompt
-            do_not_pay   | block  | block  | block
-            (anything else is treated as do_not_pay)
-
-        Non-interactive sessions turn every prompt into a deny. do_not_pay is a
-        hard deny in every mode, including YOLO.
-        """
-        if verdict == "do_not_pay":
-            return PolicyResult(PolicyDecision.HARD_DENY, ["payment_do_not_pay"])
-        if verdict == "ok":
-            if self.mode == Mode.SAFE:
-                return self._resolve_decision(
-                    PolicyDecision.PROMPT,
-                    ["safe_mode_payment"],
-                    "Safe mode: Confirm payment?",
-                )
-            return PolicyResult(PolicyDecision.ALLOW, ["payment_verdict_ok"])
-        if verdict == "caution":
-            return self._resolve_decision(
-                PolicyDecision.PROMPT,
-                ["payment_verdict_caution"],
-                "Payment flagged caution. Allow?",
-            )
-        return PolicyResult(PolicyDecision.HARD_DENY, ["payment_unknown_verdict"])
-
     def check_command(self, argv: list[str]) -> PolicyResult:
         """
         Check policy for run_cmd tool.

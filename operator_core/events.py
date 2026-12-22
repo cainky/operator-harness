@@ -79,7 +79,6 @@ class RunEndEvent(BaseEvent):
     wall_time_s: float
     final_message: str | None = None
     budget_reason: str | None = None
-    total_spend_usd: float | None = None  # only present when a spend budget was set
     checks: str | None = None  # passed, failed, not_run or interrupted; absent when not configured
 
 
@@ -148,23 +147,6 @@ class PolicyDecisionEvent(BaseEvent):
     decision: str
     reason_codes: list[str]
     resolved_executable: str | None = None
-
-
-class SpendEvent(BaseEvent):
-    """Event emitted for every payment attempt (including denied ones)."""
-
-    event: str = "spend"
-    tool_call_id: str
-    url: str  # sanitized: no query string, fragment or userinfo
-    verdict: str  # ok | caution | do_not_pay (from the signer backend, not the model)
-    policy_decision: str
-    quoted_usd: float
-    settled_usd: float | None = None
-    network: str
-    pay_to: str
-    tx_hash: str | None = None
-    settlement_status: str  # mock | settled | failed | mismatch | not_attempted
-    cumulative_usd: float
 
 
 class UserPromptEvent(BaseEvent):

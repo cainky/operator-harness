@@ -146,21 +146,6 @@ MCP `sandbox_exec` applies the command classifier in non-interactive Normal mode
 
 Chat token usage reported by providers is untrusted. The runtime floors reported counts at local size estimates and falls back to estimates for malformed values, so zero or negative usage cannot bypass session and provider budgets.
 
-## Payments (`--max-spend-usd`)
-
-`x402_pay` is exposed only when `--max-spend-usd` is set. Today the wallet is a mock ledger: no keys, no network, no real money.
-
-- **Host-side network access.** A real wallet makes HTTP requests from the host process, outside any container network namespace. `--max-spend-usd` with `--runner docker --docker-network none` is therefore refused unless you pass `--allow-host-payments`.
-- **SSRF guard.** Literal private/loopback/link-local IPs and `localhost`/`.local`/`.internal` names are always refused. For wallets that make real requests, DNS resolution runs off the event loop with a 10-second deadline; the hostname is refused if any answer is private or if it does not resolve. The paycheck client independently pins public DNS results at connection time and refuses redirects.
-- **Keys.** The engine never holds keys. A real signer must run as a separate process (ideally under a separate OS user) and enforce its own cap independently.
-- **Quote pinning.** `authorize_and_pay` takes the approved quote; a signer must refuse if the seller's challenge changes (price above quote, different `pay_to`) after the quote.
-- **Verdicts come from the wallet backend, never the model.** `do_not_pay` is a hard deny in every mode, including YOLO.
-- **Logging.** URLs are logged without query strings, fragments or userinfo, in both `tool_call` and `spend` events.
-- **Exact arithmetic.** Money is handled as integer micro-USD.
-- **Paycheck transport limits.** Requests have one deadline across stdin writes and response reads. Backend output is capped at 1 MB per line, 32 queued lines, 128 levels of JSON nesting and 20,000 structural JSON characters, including the embedded tool result; excessive output fails closed. The child receives only the minimal environment needed to start Node; host `NODE_OPTIONS` preloads are not forwarded. Cleanup requests process-tree termination and waits at most 250 ms for the stdout reader. If an escaped descendant keeps the pipe open, cleanup returns failure, retains the process handles, and prevents reuse; the engine records the failure. POSIX process-group/session escape limits still apply.
-- **Quotes are checked too.** A quote with a verdict outside ok/caution/do_not_pay, a price that is not a finite non-negative number, a malformed network or recipient, or a URL other than the one that passed the SSRF guard (for example after a redirect) becomes `do_not_pay` and is logged for the requested URL.
-- **Signer reports are not trusted blindly.** An unknown status or invalid amount is logged as `mismatch` and charged at the quoted price. Any reported settlement that differs from the quote is also a mismatch and is charged at least the quote; if the signer reports a larger outflow, the larger amount is charged. The budget never grows back from a reported refund, and a spend event is always written. Only `failed` and `not_attempted` count as nothing spent.
-
 ## Known limitations
 
 Found in review and deliberately left as documented limits rather than hidden:
@@ -206,7 +191,7 @@ Git commands that can invoke repository-controlled programs now classify as dang
 
 ### Approval prompts
 
-A prompt shows exactly what will happen: the full command (every argument, quoted) and its working directory, the path for writes, patches and deletes, the content or patch text (content longer than 2,000 characters is cut, and the prompt says how much is not shown), and the amount, network, recipient, URL and findings for payments. Every model-chosen value is printed as plain text, never as terminal markup, and control or invisible characters (escape sequences, carriage returns, newlines inside an argument, bidirectional overrides, zero-width characters) are shown as visible escapes such as `\x1b` or `\u202e`, so a model cannot hide or redraw part of a prompt.
+A prompt shows exactly what will happen: the full command (every argument, quoted) and its working directory, the path for writes, patches and deletes, the content or patch text (content longer than 2,000 characters is cut, and the prompt says how much is not shown). Every model-chosen value is printed as plain text, never as terminal markup, and control or invisible characters (escape sequences, carriage returns, newlines inside an argument, bidirectional overrides, zero-width characters) are shown as visible escapes such as `\x1b` or `\u202e`, so a model cannot hide or redraw part of a prompt.
 
 ### Hard-deny list
 

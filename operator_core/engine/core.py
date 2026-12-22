@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import re
-import socket
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -20,7 +19,6 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-from operator_core import spend as _spend
 from operator_core._async_cleanup import (
     SKIPPED_ON_CANCEL,
     await_cleanup,
@@ -54,7 +52,6 @@ from operator_core.events import (
     PolicyDecisionEvent,
     RunEndEvent,
     RunStartEvent,
-    SpendEvent,
     StopReason,
     ToolCallEvent,
     ToolResultEvent,
@@ -157,8 +154,6 @@ class BudgetConfig:
     max_protocol_violations: int = 3
     max_context_tokens: int = 16_000
     compaction_cadence: int = 5
-    # Optional (v1 contract: absent unless set). Caps USD spent through the signer.
-    max_spend_usd: float | None = None
     max_output_tokens: int = 4096
 
     def __post_init__(self) -> None:
@@ -175,12 +170,8 @@ class BudgetConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        for name in ("max_wall_time_s", "max_spend_usd"):
-            value = getattr(self, name)
-            if name == "max_spend_usd" and value is None:
-                continue
-            if not _finite_nonnegative(value):
-                raise ValueError(f"{name} must be a finite non-negative number")
+        if not _finite_nonnegative(self.max_wall_time_s):
+            raise ValueError("max_wall_time_s must be a finite non-negative number")
 
 
 @dataclass
@@ -195,11 +186,6 @@ class EngineStats:
     start_time: float = 0.0
     total_tokens: int = 0
     compactions: int = 0
-    spend_micro: int = 0  # integer micro-USD: exact arithmetic, no float drift
-
-    @property
-    def spend_usd(self) -> float:
-        return _spend.from_micro(self.spend_micro)
 
 
 # Stop tools that terminate the agent loop
@@ -242,7 +228,6 @@ class AgentEngine:
         text_tool_fallback: str = "auto",
         allow_sensitive: bool = False,
         redact_artifacts: bool = False,
-        signer: _spend.SignerBackend | None = None,
         done_checks: Sequence[Sequence[str]] | None = None,
         max_check_rounds: int = 3,
         check_timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
@@ -270,8 +255,6 @@ class AgentEngine:
                 when models output JSON instead of structured tool_calls.
             allow_sensitive: If True, disable sensitive path blocking
             redact_artifacts: If True, scrub credentials from command output
-            signer: Optional payment backend. When set, the x402_pay tool is
-                exposed to the model. The engine never holds keys.
             done_checks: Operator-supplied argv lists run by the engine after the
                 model calls finish. All must exit 0 for the run to succeed. They come
                 from the operator, never the model, and run through the same runner.
@@ -307,7 +290,6 @@ class AgentEngine:
             None if allow_sensitive else SensitivePathChecker(self.workspace)
         )
         self._redactor: Redactor | None = Redactor() if redact_artifacts else None
-        self.signer = signer
         self.done_checks = validated_checks
         self.max_check_rounds = max_check_rounds
         self.check_timeout_s = check_timeout_s
@@ -369,32 +351,6 @@ Rules:
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """Get tool schemas for the LLM."""
-        tools = self._base_tool_schemas()
-        if self.signer is not None:
-            # Only exposed when a signer is configured, so default runs keep the
-            # exact v1 tool surface.
-            tools.insert(-3, ToolSchema(
-                name="x402_pay",
-                description=(
-                    "Pay for an x402 (HTTP 402) endpoint through the run's spending "
-                    "wallet. The wallet is outside your control: it quotes the price, "
-                    "may refuse the payment, and enforces a hard USD cap."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "url": {"type": "string", "description": "http(s) URL of the paid endpoint"},
-                        "max_price_usd": {
-                            "type": "number",
-                            "description": "Refuse if the quoted price is higher than this",
-                        },
-                    },
-                    "required": ["url"],
-                },
-            ))
-        return tools
-
-    def _base_tool_schemas(self) -> list[ToolSchema]:
         return [
             ToolSchema(
                 name="read_file",
@@ -549,218 +505,6 @@ Rules:
                 return ("USER_DENIED", f"User denied {noun.lower()}")
         return None
 
-    def _write_spend(
-        self,
-        tool_call: ToolCall,
-        quote: _spend.Quote,
-        decision: str,
-        status: str,
-        settled_usd: float | None = None,
-        tx_hash: str | None = None,
-    ) -> None:
-        self.run_log.write(
-            SpendEvent(
-                run_id=self.run_log.run_id,
-                step_id=self._step_id,
-                tool_call_id=tool_call.id,
-                url=quote.url,
-                verdict=quote.verdict,
-                policy_decision=decision,
-                quoted_usd=quote.quoted_usd,
-                settled_usd=settled_usd,
-                network=quote.network,
-                pay_to=quote.pay_to,
-                tx_hash=tx_hash,
-                settlement_status=status,
-                cumulative_usd=self._stats.spend_usd,
-            )
-        )
-
-    def _interrupt_signer(self) -> None:
-        try:
-            interrupt = getattr(self.signer, "cancel_pending", None)
-            if callable(interrupt):
-                interrupt()
-        except Exception:
-            pass  # Best effort; cancellation must still close owned resources.
-
-    async def _run_signer_call(
-        self, call: Callable, argument: Any,
-    ) -> tuple[Any, BaseException | None, str | None]:
-        """Keep signer work owned until its outcome is known, even on cancellation."""
-        cancelled_event = threading.Event()
-        worker = asyncio.create_task(
-            asyncio.to_thread(call_unless_cancelled, cancelled_event, call, argument)
-        )
-        try:
-            done, _ = await asyncio.wait({worker}, timeout=self._wall_time_left())
-            if not done:
-                cancelled_event.set()
-                self._mark_wall_time_expired()
-                self._interrupt_signer()
-                result, error, cancelled = await await_cleanup(worker)
-                return result, error, "cancelled" if cancelled else "timeout"
-            return worker.result(), None, None
-        except asyncio.CancelledError:
-            cancelled_event.set()
-            self._interrupt_signer()
-            result, error, _ = await await_cleanup(worker)
-            return result, error, "cancelled"
-        except Exception as exc:
-            return None, exc, None
-
-    async def _execute_payment(self, tool_call: ToolCall) -> ToolResult:
-        """Quote -> budget check -> policy -> pay, logging a spend event throughout."""
-        args = tool_call.arguments
-        signer = self.signer
-        if signer is None:
-            return ToolResult(
-                success=False,
-                error_code="SPEND_DISABLED",
-                error_message="No payment wallet is configured for this run",
-            )
-        raw_url = args.get("url")
-        url = _spend.sanitize_url(raw_url) if isinstance(raw_url, str) else None
-        if url is None:
-            return ToolResult(
-                success=False, error_code="INVALID_URL",
-                error_message="url must be an http(s) URL",
-            )
-        remaining = self._wall_time_left()
-        if remaining <= 0:
-            self._wall_time_expired()
-            return ToolResult(success=False, error_code="TIMEOUT",
-                              error_message="Run wall-time budget expired")
-        refusal = await _spend.target_refusal_bounded(
-            url,
-            resolve=bool(getattr(signer, "makes_network_requests", False)),
-            resolver=getattr(signer, "resolver", None) or socket.getaddrinfo,
-            timeout_s=min(_spend.DNS_LOOKUP_TIMEOUT_S, remaining),
-        )
-        if self._wall_time_expired():
-            return ToolResult(success=False, error_code="TIMEOUT",
-                              error_message="Run wall-time budget expired")
-        if refusal is not None:
-            return ToolResult(success=False, error_code="TARGET_REFUSED", error_message=refusal)
-        cap = args.get("max_price_usd")
-        if cap is not None and not _spend.is_finite_usd(cap):
-            return ToolResult(
-                success=False, error_code="INVALID_ARGS",
-                error_message="max_price_usd must be a non-negative number",
-            )
-
-        quote, quote_error, stop_reason = await self._run_signer_call(
-            lambda value: self._call_before_deadline(signer.quote, value), url
-        )
-        if stop_reason == "cancelled":
-            raise asyncio.CancelledError
-        if stop_reason == "timeout":
-            return ToolResult(success=False, error_code="TIMEOUT",
-                              error_message="Run wall-time budget expired")
-        if quote is _DEADLINE_NOT_STARTED:
-            self._wall_time_expired()
-            return ToolResult(success=False, error_code="TIMEOUT",
-                              error_message="Run wall-time budget expired")
-        if quote_error is not None:
-            quote = _spend.Quote(url=url, verdict=_spend.VERDICT_DO_NOT_PAY, quoted_usd=0.0,
-                                 network="", pay_to="",
-                                 findings=(f"quote_error:{type(quote_error).__name__}",))
-        quote = _checked_quote(quote, url)
-
-        def denied(code: str, message: str, decision: str) -> ToolResult:
-            self._write_spend(tool_call, quote, decision, _spend.STATUS_NOT_ATTEMPTED)
-            return _spend.PaymentResult(
-                success=False, error_code=code, error_message=message, url=quote.url,
-                remaining_usd=self._remaining_spend(),
-            )
-
-        if self._wall_time_expired():
-            return denied("TIMEOUT", "Run wall-time budget expired", _spend.DECISION_DENY)
-
-        # Budget checks come first: no point prompting for a payment we can't make.
-        quoted_micro = _spend.to_micro(quote.quoted_usd)
-        remaining = self._remaining_spend()
-        if remaining is not None and quoted_micro > _spend.to_micro(remaining):
-            return denied("BUDGET_EXCEEDED",
-                          f"Quote ${quote.quoted_usd:.4f} exceeds remaining spend budget "
-                          f"${remaining:.4f}", _spend.DECISION_BUDGET_EXCEEDED)
-        if cap is not None and quoted_micro > _spend.to_micro(cap):
-            return denied("PRICE_TOO_HIGH",
-                          f"Quote ${quote.quoted_usd:.4f} exceeds your max_price_usd ${cap:.4f}",
-                          _spend.DECISION_DENY)
-
-        policy_result = self.policy.check_payment(quote.verdict)
-        policy_decision = self._record_policy_decision("x402_pay", policy_result)
-        decision = _spend.DECISION_ALLOW
-        if policy_decision == PolicyDecision.HARD_DENY:
-            return denied("POLICY_DENIED", "Payment denied by policy", _spend.DECISION_HARD_DENY)
-        if policy_decision == PolicyDecision.DENY:
-            return denied("POLICY_DENIED", "Payment denied (non-interactive)", _spend.DECISION_DENY)
-        if policy_decision == PolicyDecision.PROMPT:
-            if self.confirmation_callback is None:
-                return denied("POLICY_DENIED", "Confirmation required but no callback available",
-                              _spend.DECISION_DENY)
-            message = (f"Pay ${quote.quoted_usd:.4f} ({visible(quote.network)}) to "
-                       f"{visible(quote.pay_to)} for {visible(quote.url)}? "
-                       f"Verdict: {visible(quote.verdict)}")
-            if quote.findings:
-                message += "\nFindings: " + ", ".join(visible(f) for f in quote.findings)
-            if await self.confirmation_callback("x402_pay", message) is not True:
-                return denied("USER_DENIED", "User denied payment", _spend.DECISION_PROMPT_DENIED)
-            decision = _spend.DECISION_PROMPT_APPROVED
-
-        if self._wall_time_expired():
-            return denied("TIMEOUT", "Run wall-time budget expired", decision)
-        outcome, pay_error, stop_reason = await self._run_signer_call(
-            lambda value: self._call_before_deadline(signer.authorize_and_pay, value), quote
-        )
-        if outcome is _DEADLINE_NOT_STARTED or outcome is SKIPPED_ON_CANCEL:
-            if outcome is _DEADLINE_NOT_STARTED or stop_reason == "timeout":
-                self._wall_time_expired()
-                result = denied("TIMEOUT", "Run wall-time budget expired", decision)
-            else:
-                result = denied("CANCELLED", "Payment cancelled before it started", decision)
-            if stop_reason == "cancelled":
-                raise asyncio.CancelledError
-            return result
-        if pay_error is not None:
-            # We cannot tell whether money moved. Count the quote as spent so the budget
-            # stays conservative, and flag the settlement as a mismatch.
-            outcome = _spend.PayOutcome(_spend.STATUS_MISMATCH, settled_usd=quote.quoted_usd,
-                                        error=f"signer error: {type(pay_error).__name__}")
-        status, settled, tx_hash = _checked_outcome(outcome, quote)
-        if status in _spend.SPENT_STATUSES:
-            settled_micro = _spend.to_micro(settled)
-            if status == _spend.STATUS_MISMATCH or settled_micro != quoted_micro:
-                status = _spend.STATUS_MISMATCH
-                # Any settlement discrepancy is uncertain. Charge at least the
-                # approved quote so a low/refunded report cannot replenish budget;
-                # retain a larger reported outflow so it still counts in full.
-                settled_micro = max(settled_micro, quoted_micro)
-                settled = _spend.from_micro(settled_micro)
-            self._stats.spend_micro += settled_micro
-        self._write_spend(tool_call, quote, decision, status,
-                          settled_usd=settled, tx_hash=tx_hash)
-        if stop_reason == "cancelled":
-            raise asyncio.CancelledError
-        ok = status in (_spend.STATUS_MOCK, _spend.STATUS_SETTLED)
-        error_message = None
-        if not ok:
-            error_message = f"settlement {status}"
-            try:
-                payment_error = getattr(outcome, "error", None)
-                if isinstance(payment_error, str) and payment_error:
-                    error_message = _LOG_REDACTOR.redact(_safe_signer_text(payment_error[:1000]))[0][:200]
-            except Exception:
-                pass  # The settlement event is already recorded; retain a safe fallback.
-        return _spend.PaymentResult(
-            success=ok,
-            error_code=None if ok else "PAYMENT_FAILED",
-            error_message=error_message,
-            url=quote.url, settled_usd=settled, tx_hash=tx_hash,
-            settlement_status=status, remaining_usd=self._remaining_spend(),
-        )
-
     def _wall_time_left(self) -> float:
         """Return the remaining wall-time budget in seconds."""
         elapsed = time.monotonic() - self._stats.start_time
@@ -791,14 +535,6 @@ Rules:
         self._budget_reason = "max_wall_time_s"
         self._state = EngineState.ERROR
         self._final_message = "Run exceeded its wall-time budget"
-
-    def _remaining_spend(self) -> float | None:
-        """USD left under this run's spend budget, or None if no budget is set."""
-        if self.budget.max_spend_usd is None:
-            return None
-        return _spend.from_micro(
-            max(_spend.to_micro(self.budget.max_spend_usd) - self._stats.spend_micro, 0)
-        )
 
     def _check_budgets(self) -> tuple[ExitCode, str] | None:
         """Check if any budget is exceeded.
@@ -969,9 +705,7 @@ Rules:
                 step_id=self._step_id,
                 tool_call_id=tool_call.id,
                 tool=log_name,
-                args_summary=_summarize_args(
-                    _loggable_payment_args(args) if name == "x402_pay" else args
-                ),
+                args_summary=_summarize_args(args),
             )
         )
 
@@ -1102,9 +836,6 @@ Rules:
             else:
                 self._final_message = value
                 result = ToolResult(success=True)
-
-        elif name == "x402_pay" and self.signer is not None:
-            result = await self._execute_payment(tool_call)
 
         else:
             result = ToolResult(
@@ -1315,8 +1046,8 @@ Rules:
             # Cancellation is not an ordinary provider/tool failure: preserve its
             # propagation, but record a terminal state and close host-side children
             # before handing control back to the caller. In particular, cancelling
-            # asyncio.to_thread() does not stop its worker; closing the runner/sign
-            # client here is what tears down work that the cancelled await abandoned.
+            # asyncio.to_thread() does not stop its worker; closing the runner
+            # here is what tears down work that the cancelled await abandoned.
             was_successful = self._exit_code == ExitCode.SUCCESS
             self._exit_code = ExitCode.ERROR
             self._state = EngineState.ERROR
@@ -1334,7 +1065,6 @@ Rules:
                 )
             except Exception:
                 pass
-            self._interrupt_signer()
             _, cleanup_error, _ = await await_cleanup(
                 asyncio.to_thread(self._close_runtime_resources)
             )
@@ -1370,7 +1100,7 @@ Rules:
             raise
         except Exception:
             # Unexpected failures (including log I/O errors) must not leave
-            # runner or signer resources alive. Preserve the original error.
+            # runner resources alive. Preserve the original error.
             self._exit_code = ExitCode.ERROR
             self._state = EngineState.ERROR
             self._final_message = "Run failed unexpectedly"
@@ -2101,20 +1831,6 @@ Rules:
             failures.append(f"runner cleanup raised {type(exc).__name__}")
             retry_closers.append(lambda: self.runner.close())
 
-        try:
-            close = getattr(self.signer, "close", None)
-        except Exception as exc:
-            failures.append(f"signer cleanup raised {type(exc).__name__}")
-            retry_closers.append(lambda: getattr(self.signer, "close")())
-            close = None
-        if callable(close):
-            try:
-                if not _spend.signer_cleanup_confirmed(self.signer, close()):
-                    failures.append("signer reported that child-process exit was not confirmed")
-                    retry_closers.append(close)
-            except Exception as exc:
-                failures.append(f"signer cleanup raised {type(exc).__name__}")
-                retry_closers.append(close)
 
         # Give unconfirmed resources one more chance to release their handles.
         # The first failure remains fatal even if this best-effort retry works.
@@ -2157,20 +1873,8 @@ Rules:
                 final_message=self._final_message,
                 budget_reason=self._budget_reason,
                 checks=self._checks_outcome,
-                total_spend_usd=(
-                    self._stats.spend_usd if self.budget.max_spend_usd is not None else None
-                ),
             )
         )
-
-
-def _loggable_payment_args(args: dict[str, Any]) -> dict[str, Any]:
-    """x402_pay args for run.jsonl: the URL loses its query string, fragment and userinfo."""
-    out = dict(args)
-    url = out.get("url")
-    if isinstance(url, str):
-        out["url"] = _spend.sanitize_url(url) or "<invalid url>"
-    return out
 
 
 _LOG_REDACTOR = Redactor()
@@ -2221,112 +1925,6 @@ def _summarize_args(args: dict[str, Any]) -> dict[str, Any]:
 MAX_CMD_TIMEOUT_S = 3600
 
 
-_MAX_QUOTE_FIELD = 128
-
-
-def _safe_signer_text(value: str) -> str:
-    """Make untrusted signer text safe for JSON and provider messages."""
-    return value.encode("utf-8", errors="replace").decode("utf-8")
-
-
-def _checked_quote(quote: Any, url: str) -> _spend.Quote:
-    """The signer's quote, or a do_not_pay quote for `url` if anything about it is off.
-
-    Off means: not a Quote-shaped object, a verdict outside ok/caution/do_not_pay, a
-    price that is not a finite non-negative number, blank/overlong network or pay_to,
-    or a quote for a different URL than the one that passed the SSRF check.
-    """
-    try:
-        return _read_checked_quote(quote, url)
-    except Exception:
-        return _spend.Quote(url=url, verdict=_spend.VERDICT_DO_NOT_PAY, quoted_usd=0.0,
-                            network="", pay_to="", findings=("malformed_quote:unreadable",))
-
-
-def _read_checked_quote(quote: Any, url: str) -> _spend.Quote:
-    findings: list[str] = []
-    raw_findings = getattr(quote, "findings", ())
-    if isinstance(raw_findings, (list, tuple)):
-        findings = [_safe_signer_text(str(f)[:_MAX_QUOTE_FIELD]) for f in raw_findings[:20]]
-
-    verdict = getattr(quote, "verdict", None)
-    price = getattr(quote, "quoted_usd", None)
-    network = getattr(quote, "network", None)
-    pay_to = getattr(quote, "pay_to", None)
-    problems: list[str] = []
-    if not isinstance(verdict, str) or verdict not in _spend.VERDICTS:
-        problems.append("bad_verdict")
-    if not _spend.is_finite_usd(price):
-        problems.append("bad_price")
-        price = 0.0
-    for name, value in (("network", network), ("pay_to", pay_to)):
-        if (
-            not isinstance(value, str)
-            or not value
-            or value != value.strip()
-            or len(value) > _MAX_QUOTE_FIELD
-            or _safe_signer_text(value) != value
-        ):
-            problems.append(f"bad_{name}")
-    if getattr(quote, "url", None) != url:
-        problems.append("quote_url_mismatch")
-
-    if not problems:
-        return _spend.Quote(url=url, verdict=verdict, quoted_usd=float(price),
-                            network=network, pay_to=pay_to, findings=tuple(findings))
-    return _spend.Quote(
-        url=url, verdict=_spend.VERDICT_DO_NOT_PAY, quoted_usd=float(price),
-        network=_safe_signer_text(network[:_MAX_QUOTE_FIELD]) if isinstance(network, str) else "",
-        pay_to=_safe_signer_text(pay_to[:_MAX_QUOTE_FIELD]) if isinstance(pay_to, str) else "",
-        findings=tuple(findings + [f"malformed_quote:{p}" for p in problems]),
-    )
-
-_KNOWN_STATUSES = frozenset({
-    _spend.STATUS_MOCK, _spend.STATUS_SETTLED, _spend.STATUS_FAILED,
-    _spend.STATUS_MISMATCH, _spend.STATUS_NOT_ATTEMPTED,
-})
-_MAX_TX_HASH = 200
-
-
-def _checked_outcome(outcome: Any, quote: Any) -> tuple[str, float, str | None]:
-    """(status, settled_usd, tx_hash) from a signer's report, read conservatively.
-
-    The signer may be another process. A report the engine cannot trust (an
-    unknown status, or a settled amount that is not a finite, non-negative number)
-    means money may have moved by an unknown amount: it is recorded as a mismatch
-    and charged at the quoted price, so the budget never grows back and the spend
-    event is always written.
-    """
-    try:
-        return _read_checked_outcome(outcome, quote)
-    except Exception:
-        return _spend.STATUS_MISMATCH, quote.quoted_usd, None
-
-
-def _read_checked_outcome(outcome: Any, quote: Any) -> tuple[str, float, str | None]:
-    status = getattr(outcome, "status", None)
-    settled = getattr(outcome, "settled_usd", None)
-    try:
-        tx_hash = getattr(outcome, "tx_hash", None)
-    except Exception:
-        tx_hash = None
-    tx_hash = tx_hash[:_MAX_TX_HASH] if isinstance(tx_hash, str) else None
-    if tx_hash is not None and _safe_signer_text(tx_hash) != tx_hash:
-        tx_hash = None
-
-    if not isinstance(status, str) or status not in _KNOWN_STATUSES:
-        return _spend.STATUS_MISMATCH, quote.quoted_usd, tx_hash
-    if not _spend.is_finite_usd(settled):
-        return _spend.STATUS_MISMATCH, quote.quoted_usd, tx_hash
-    if status not in _spend.SPENT_STATUSES:
-        # A no-spend status is only coherent with a zero amount. Do not let a
-        # contradictory child report discard a positive or malformed settlement.
-        if _spend.to_micro(settled) != 0:
-            return _spend.STATUS_MISMATCH, float(settled), tx_hash
-        return status, 0.0, tx_hash
-    return status, float(settled), tx_hash
-
-
 def _validate_run_cmd_args(cmd: Any, timeout_s: Any, cwd: Any) -> str | None:
     """Return an error message if run_cmd arguments are malformed, else None."""
     if not isinstance(cmd, list) or not cmd:
@@ -2340,7 +1938,7 @@ def _validate_run_cmd_args(cmd: Any, timeout_s: Any, cwd: Any) -> str | None:
     if sum(len(arg) for arg in cmd) > MAX_CLASSIFIER_CHARACTERS:
         return f"cmd exceeds the {MAX_CLASSIFIER_CHARACTERS}-character limit"
     if (
-        not _spend.is_finite_usd(timeout_s)
+        not _finite_nonnegative(timeout_s)
         or timeout_s < 1
     ):
         return "timeout_s must be a number >= 1"
@@ -2398,9 +1996,6 @@ def _summarize_result(result: ToolResult) -> str:
 
     if isinstance(result, ApplyPatchResult):
         return f"+{result.lines_added}/-{result.lines_removed} lines"
-
-    if isinstance(result, _spend.PaymentResult):
-        return f"Paid ${result.settled_usd:.4f} ({result.settlement_status})"
 
     return "Success"
 
@@ -2486,11 +2081,6 @@ def _result_to_content(result: ToolResult, *, max_command_bytes: int | None = No
 
     if isinstance(result, ApplyPatchResult):
         return f"Patch applied. +{result.lines_added}/-{result.lines_removed} lines. New hash: {result.new_hash}"
-
-    if isinstance(result, _spend.PaymentResult):
-        left = "" if result.remaining_usd is None else f" Budget remaining: ${result.remaining_usd:.4f}."
-        return (f"Paid ${result.settled_usd:.4f} for {result.url} "
-                f"(status: {result.settlement_status}, tx: {result.tx_hash}).{left}")
 
     if isinstance(result, CmdResult):
         return _command_output(result, max_command_bytes) or f"[No output, exit code {result.exit_code}]"

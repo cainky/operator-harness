@@ -18,11 +18,10 @@ from operator_core.policy.engine import Mode, PolicyEngine
 from operator_core.report import generate_report
 from operator_core.run_log import RunLog
 from operator_core.sensitive import SensitivePathChecker
-from operator_core.spend import MockLedgerSigner
 from operator_core.tools import command as command_mod
 from operator_core.tools.filesystem import apply_patch, read_file, write_file
 from operator_core.verify import verify_run
-from tests.test_spend import ScriptedProvider, call, events, resp
+from tests.scripted import ScriptedProvider, call, events, resp
 
 # ---------------------------------------------------------------------------
 # Command classifier
@@ -126,24 +125,6 @@ async def test_tool_exception_becomes_failed_result_and_run_still_ends(ws, tmp_p
     [res] = [e for e in events(log, "tool_result") if e["tool"] == "list_dir"]
     assert res["error_code"] == "TOOL_EXCEPTION" and events(log, "run_end")
     assert engine.stats.total_failures == 1
-
-
-@pytest.mark.parametrize("price", [float("nan"), float("inf"), 1e308])
-async def test_non_finite_payment_args_do_not_crash(ws, tmp_path, price):
-    signer = MockLedgerSigner(cap_usd=1)
-    engine, log, _ = make(ws, tmp_path, [resp(call("x402_pay", {
-        "url": "https://a.example/x", "max_price_usd": price}, "t1"))], signer=signer)
-    await engine.run("x")
-    assert events(log, "run_end")
-
-
-async def test_unrepresentably_large_payment_cap_is_invalid_args(ws, tmp_path):
-    signer = MockLedgerSigner(cap_usd=1)
-    engine, log, _ = make(ws, tmp_path, [resp(call("x402_pay", {
-        "url": "https://a.example/x", "max_price_usd": 10**1000}, "t1"))], signer=signer)
-    await engine.run("x")
-    [result] = [e for e in events(log, "tool_result") if e["tool"] == "x402_pay"]
-    assert result["error_code"] == "INVALID_ARGS"
 
 
 async def test_secrets_in_tool_arguments_never_reach_the_log(ws, tmp_path):

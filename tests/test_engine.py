@@ -581,47 +581,6 @@ async def test_cancellation_waits_for_runner_cleanup_retry(temp_workspace, run_l
 
 
 @pytest.mark.asyncio
-async def test_unconfirmed_signer_cleanup_is_retried_without_publishing(temp_workspace, run_log, policy):
-    class Signer:
-        close_requires_confirmation = True
-        close_calls = 0
-
-        def close(self):
-            self.close_calls += 1
-            return self.close_calls > 1
-
-    signer = Signer()
-    published = []
-    engine = AgentEngine(
-        provider=MockProvider([make_response(tool_calls=[make_tool_call("finish", {"message": "done"})])]),
-        workspace=temp_workspace, run_log=run_log, policy=policy, signer=signer,
-        finalize_success=lambda: published.append(True),
-    )
-    assert await engine.run("task") == ExitCode.ERROR
-    assert signer.close_calls == 2 and not published
-
-
-@pytest.mark.asyncio
-async def test_signer_close_attribute_failure_is_reported_without_raising(temp_workspace, run_log, policy):
-    class Signer:
-        @property
-        def close(self):
-            raise RuntimeError("private cleanup detail")
-
-    published = []
-    engine = AgentEngine(
-        provider=MockProvider([make_response(tool_calls=[make_tool_call("finish", {"message": "done"})])]),
-        workspace=temp_workspace, run_log=run_log, policy=policy, signer=Signer(),
-        finalize_success=lambda: published.append(True),
-    )
-    assert await engine.run("task") == ExitCode.ERROR
-    events = run_log.read_events()
-    assert events[-1]["final_message"] == "Run resource cleanup failed"
-    assert "private cleanup detail" not in str(events)
-    assert not published
-
-
-@pytest.mark.asyncio
 async def test_noisy_failed_command_preserves_diagnostics_within_context(temp_workspace, run_log, policy):
     from operator_core.chat.context import estimate_tool_schemas_tokens
     from operator_core.tools.command import CmdResult
@@ -1252,11 +1211,10 @@ def test_engine_count_budgets_require_nonnegative_integers(field, value):
         BudgetConfig(**{field: value})
 
 
-@pytest.mark.parametrize("field", ["max_wall_time_s", "max_spend_usd"])
 @pytest.mark.parametrize("value", [-1, True, float("nan"), float("inf"), "1"])
-def test_engine_duration_and_spend_budgets_require_finite_nonnegative_numbers(field, value):
-    with pytest.raises(ValueError, match=field):
-        BudgetConfig(**{field: value})
+def test_engine_duration_budget_requires_finite_nonnegative_number(value):
+    with pytest.raises(ValueError, match="max_wall_time_s"):
+        BudgetConfig(max_wall_time_s=value)
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, float("nan")])
@@ -1267,7 +1225,7 @@ def test_engine_context_budget_requires_positive_integer(value):
 
 def test_engine_budget_accepts_zero_limits_and_fractional_wall_time():
     budget = BudgetConfig(max_steps=0, max_tool_calls=0, compaction_cadence=0,
-                          max_wall_time_s=0.25, max_spend_usd=0)
+                          max_wall_time_s=0.25)
     assert budget.max_steps == 0 and budget.max_wall_time_s == 0.25
 
 
@@ -2051,41 +2009,6 @@ class TestProviderErrors:
 class TestEventLogging:
     """Tests for event logging."""
 
-    @pytest.mark.asyncio
-    async def test_cancel_closes_resources_when_signer_interrupt_lookup_fails(
-        self, temp_workspace, run_log, policy
-    ):
-        entered = asyncio.Event()
-        closed = []
-
-        class WaitingProvider:
-            async def chat_completion(self, **kwargs):
-                entered.set()
-                await asyncio.Event().wait()
-
-        class BrokenInterruptSigner:
-            @property
-            def cancel_pending(self):
-                raise RuntimeError("interrupt unavailable")
-
-            def close(self):
-                closed.append("signer")
-
-        class Runner:
-            def close(self):
-                closed.append("runner")
-                return True
-
-        engine = AgentEngine(provider=WaitingProvider(), workspace=temp_workspace, run_log=run_log,
-                             policy=policy, runner=Runner(), signer=BrokenInterruptSigner())
-        task = asyncio.create_task(engine.run("task"))
-        await entered.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert closed == ["runner", "signer"]
-        assert run_log.read_events()[-1]["final_message"] == "Run cancelled"
-
     @pytest.mark.parametrize("stage", ["cleanup", "publication"])
     @pytest.mark.asyncio
     async def test_cancellation_waits_for_finalization_without_blocking_event_loop(
@@ -2212,14 +2135,12 @@ class TestEventLogging:
                 self.closed = True
 
         runner = CloseProbe()
-        signer = CloseProbe()
         engine = AgentEngine(
             provider=BlockingProvider(),
             workspace=temp_workspace,
             run_log=run_log,
             policy=policy,
             runner=runner,
-            signer=signer,
         )
 
         task = asyncio.create_task(engine.run("wait for cancellation"))
@@ -2228,7 +2149,7 @@ class TestEventLogging:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert runner.closed and signer.closed
+        assert runner.closed
         events = run_log.read_events()
         assert [event["event"] for event in events].count("run_end") == 1
         assert any(
@@ -2258,7 +2179,6 @@ class TestEventLogging:
             await asyncio.Event().wait()
 
         runner = CloseProbe()
-        signer = CloseProbe()
         provider = MockProvider([
             make_response(tool_calls=[make_tool_call("read_file", {"path": "x"})])
         ])
@@ -2268,7 +2188,6 @@ class TestEventLogging:
             run_log=run_log,
             policy=policy,
             runner=runner,
-            signer=signer,
         )
         engine._dispatch_tool = blocked_dispatch
 
@@ -2278,7 +2197,7 @@ class TestEventLogging:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert runner.closed and signer.closed
+        assert runner.closed
         events = run_log.read_events()
         assert events[-1]["event"] == "run_end"
         assert events[-1]["stop_reason"] == "error"

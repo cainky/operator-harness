@@ -50,7 +50,7 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 <div class="card"><h3>Escaping the folder</h3><p>File actions are checked against the workspace. Symlinks, junctions, UNC paths, drive letters and alternate data streams are rejected.</p></div>
 <div class="card"><h3>Touching secrets</h3><p>.env files, keys and credential files are blocked, and you can add your own rules in a .operatorignore file.</p></div>
 <div class="card"><h3>Dangerous commands</h3><p>Each command is classed safe, dangerous or hard-deny. Hard-deny always blocks. Dangerous ones prompt, or fail when nobody is there to answer.</p></div>
-<div class="card"><h3>Runaway runs</h3><p>Hard caps on steps, tool calls, wall time, failures and optional spend, plus loop detection.</p></div>
+<div class="card"><h3>Runaway runs</h3><p>Hard caps on steps, tool calls, wall time, and failures, plus loop detection.</p></div>
 <div class="card"><h3>Leaked credentials</h3><p>Output is scrubbed of cloud keys, tokens, JWTs, PEM blocks and connection strings before it is logged and before the model sees it.</p></div>
 <div class="card"><h3>Edited history</h3><p>The run log is hash-chained. Edits, deletions and reordering are caught, including by the model mid-run.</p></div>
 </div>
@@ -73,7 +73,7 @@ operator-harness report &lt;run_id&gt;</pre>
 
 <section>
 <h2>Tested claims</h2>
-<p>Each protection above maps to tests in the repo: path jail and fuzzing, command policy bypass attempts, prompt injection, redaction, budgets, spend caps, log chaining and MCP server auth. The README has the table.</p>
+<p>Each protection above maps to tests in the repo: path jail and fuzzing, command policy bypass attempts, prompt injection, redaction, budgets, log chaining and MCP server auth. The README has the table.</p>
 </section>
 </div>
 </main>

@@ -28,7 +28,6 @@ from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
 from operator_core.engine.checks import DEFAULT_CHECK_TIMEOUT_S, validate_done_checks
 from operator_core.events import reset_event_counter
 from operator_core.isolated_workspace import IsolatedWorkspace, IsolationError, apply_isolated_patch
-from operator_core.paycheck_signer import PaycheckSigner
 from operator_core.policy import Mode, PolicyEngine
 from operator_core.policy.display import visible_lines
 from operator_core.provider.factory import create_provider
@@ -36,7 +35,6 @@ from operator_core.provider.text_tool_fallback import validate_text_tool_fallbac
 from operator_core.run_log import RunLog, validate_run_id
 from operator_core.runners import NativeRunner, Runner
 from operator_core.runners.docker import DockerRunnerError
-from operator_core.spend import MockLedgerSigner, SignerBackend, signer_cleanup_confirmed
 from operator_core.workspace_guard import dangerous_workspace_reason
 
 log = logging.getLogger(__name__)
@@ -271,11 +269,11 @@ def _parse_mode(mode_str: str, yes_flag: bool) -> Mode:
     return Mode.YOLO if yes_flag else parsed
 
 
-def _close_unstarted_resources(*runners: object | None, signer: object | None = None) -> None:
+def _close_unstarted_resources(*runners: object | None) -> None:
     """Close startup resources, retrying only unconfirmed cleanup."""
     seen: set[int] = set()
     retry_closers: list[Callable[[], object]] = []
-    for resource, require_confirmation in [*((runner, True) for runner in runners), (signer, False)]:
+    for resource in runners:
         if resource is None or id(resource) in seen:
             continue
         seen.add(id(resource))
@@ -286,12 +284,11 @@ def _close_unstarted_resources(*runners: object | None, signer: object | None = 
             retry_closers.append(lambda resource=resource: getattr(resource, "close")())
             continue
         if not callable(close):
-            if require_confirmation:
-                log.warning("Startup resource cleanup could not be confirmed")
+            log.warning("Startup resource cleanup could not be confirmed")
             continue
         try:
             result = close()
-            if not (result is True if require_confirmation else signer_cleanup_confirmed(resource, result)):
+            if result is not True:
                 log.warning("Startup resource cleanup could not be confirmed")
                 retry_closers.append(close)
         except Exception as exc:
@@ -316,9 +313,6 @@ async def _run_agent(
     text_tool_fallback: str = "auto",
     allow_sensitive: bool = False,
     redact_artifacts: bool = False,
-    max_spend_usd: float | None = None,
-    spend_backend: str = "mock",
-    paycheck_server: Path | None = None,
     done_checks: list[list[str]] | None = None,
     max_check_rounds: int = 3,
     tier: str | None = None,
@@ -332,7 +326,6 @@ async def _run_agent(
     """Run the agent engine."""
     provider = None
     run_log = None
-    signer: SignerBackend | None = None
     engine_started = False
     exit_code: ExitCode | None = None
     provider_close_attempted = False
@@ -356,7 +349,7 @@ async def _run_agent(
         provider, model_name = create_provider(model=model, base_url=base_url, api_key=api_key)
         policy = PolicyEngine(mode=mode, interactive=not json_output)
         budget = BudgetConfig(max_steps=max_steps, max_wall_time_s=timeout,
-                              max_spend_usd=max_spend_usd, max_context_tokens=max_context_tokens,
+                              max_context_tokens=max_context_tokens,
                               max_output_tokens=max_output_tokens)
         config = {
             "task": task, "model": model, "mode": mode.value, "workspace": str(workspace),
@@ -376,8 +369,6 @@ async def _run_agent(
             if done_checks:
                 check_backend = check_runner if check_runner is not None else runner
                 config["check_workspace_readonly"] = check_backend.readonly_workspace
-        if max_spend_usd is not None:
-            config["max_spend_usd"] = max_spend_usd
         if tier:
             config["tier"] = tier
         if source_workspace is not None:
@@ -390,12 +381,6 @@ async def _run_agent(
 
         run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config,
                          echo=sys.stdout if json_output else None)
-        if max_spend_usd is not None:
-            signer = (
-                PaycheckSigner(max_spend_usd, ["node", str(paycheck_server)])
-                if spend_backend == "paycheck" and paycheck_server is not None
-                else MockLedgerSigner(cap_usd=max_spend_usd)
-            )
 
         engine = AgentEngine(
             provider=provider, workspace=workspace, run_log=run_log, policy=policy,
@@ -403,7 +388,7 @@ async def _run_agent(
             confirmation_callback=_make_confirmation_callback(json_output, console),
             runner=runner, check_runner=check_runner, prepare_check_workspace=prepare_check_workspace,
             text_tool_fallback=text_tool_fallback,
-            allow_sensitive=allow_sensitive, redact_artifacts=redact_artifacts, signer=signer,
+            allow_sensitive=allow_sensitive, redact_artifacts=redact_artifacts,
             done_checks=done_checks, max_check_rounds=max_check_rounds,
             finalize_success=finalize_success, before_finalize_success=close_provider,
             source_workspace=source_workspace,
@@ -415,7 +400,7 @@ async def _run_agent(
             console.print(f"Model: {model}")
             console.print(f"Mode: {mode.value}")
 
-        engine_started = True  # The engine now owns runner and signer cleanup.
+        engine_started = True  # The engine now owns runner cleanup.
         exit_code = await engine.run(task)
 
         if not json_output:
@@ -431,7 +416,7 @@ async def _run_agent(
         # supplied resource. Preserve the startup error if cleanup also fails.
         if not engine_started:
             _, error, cleanup_cancelled = await await_cleanup(
-                asyncio.to_thread(_close_unstarted_resources, check_runner, runner, signer=signer)
+                asyncio.to_thread(_close_unstarted_resources, check_runner, runner)
             )
             if error is not None:
                 log.warning("Startup resource cleanup failed: %s", type(error).__name__)
@@ -476,7 +461,7 @@ def run(
         "normal", "--mode", help="Execution mode: normal, safe, or yolo (yolo also needs --yes)"
     ),
     yes: bool = typer.Option(
-        False, "--yes", "-y", help="YOLO: dangerous commands and caution payments prompt"
+        False, "--yes", "-y", help="YOLO: dangerous commands still prompt"
     ),
     ci: bool = typer.Option(
         False, "--ci", help="CI preset: docker runner, safe mode, non-interactive, tight budgets"
@@ -548,19 +533,6 @@ def run(
         False, "--redact-artifacts",
         help="Scrub credentials (PEM, AWS keys, tokens) from command output"
     ),
-    max_spend_usd: float | None = typer.Option(
-        None, "--max-spend-usd", min=0.0,
-        help="Enable the x402_pay tool with this USD cap (MOCK ledger: no real payments yet)",
-    ),
-    spend_backend: str = typer.Option(
-        "mock", "--spend-backend",
-        help="mock: in-memory prices (offline). paycheck: real pre-flight checks of x402 "
-             "sellers through a local paycheck-mcp server; settlement is still a mock.",
-    ),
-    paycheck_server: Path | None = typer.Option(
-        None, "--paycheck-server",
-        help="Path to paycheck-mcp's dist/server.js (needs Node; for --spend-backend paycheck)",
-    ),
     check: list[str] = typer.Option(
         [], "--check",
         help="Command the engine runs after the model calls finish (repeatable). "
@@ -577,11 +549,6 @@ def run(
     ),
     patch_out: Path | None = typer.Option(
         None, "--patch-out", help="New patch file outside the workspace (required for isolated tier)"
-    ),
-    allow_host_payments: bool = typer.Option(
-        False, "--allow-host-payments",
-        help="Allow --max-spend-usd with --runner docker --docker-network none. "
-             "Payments make HTTP requests from the HOST, outside the container's network.",
     ),
 ) -> None:
     """Execute a task."""
@@ -671,9 +638,6 @@ def run(
         if tier in ("contained", "isolated") and (not docker_readonly or docker_allow_root):
             typer.echo(f"Error: --tier {tier} requires a read-only container root and non-root execution", err=True)
             raise typer.Exit(code=1)
-        if tier in ("contained", "isolated") and max_spend_usd is not None:
-            typer.echo(f"Error: --tier {tier} does not allow host-side payments", err=True)
-            raise typer.Exit(code=1)
     done_checks: list[list[str]] = []
     for raw_check in check:
         try:
@@ -699,37 +663,7 @@ def run(
         typer.echo("Error: --patch-out requires --tier isolated", err=True)
         raise typer.Exit(code=1)
 
-    if max_spend_usd is not None and not math.isfinite(max_spend_usd):
-        typer.echo("Error: --max-spend-usd must be a finite number", err=True)
-        raise typer.Exit(code=1)
     runner_type = runner_type or "native"
-    if spend_backend not in ("mock", "paycheck"):
-        typer.echo("Error: --spend-backend must be 'mock' or 'paycheck'", err=True)
-        raise typer.Exit(code=1)
-    if spend_backend == "paycheck":
-        if max_spend_usd is None:
-            typer.echo("Error: --spend-backend paycheck needs --max-spend-usd", err=True)
-            raise typer.Exit(code=1)
-        if paycheck_server is None or not paycheck_server.is_file():
-            typer.echo("Error: --paycheck-server must point to paycheck-mcp's dist/server.js",
-                       err=True)
-            raise typer.Exit(code=1)
-
-    # x402_pay talks to the network from the host process. An offline container
-    # (--docker-network none) must not quietly gain a host-side HTTP client.
-    if (
-        max_spend_usd is not None
-        and runner_type.lower() == "docker"
-        and docker_network == "none"
-        and not allow_host_payments
-    ):
-        typer.echo(
-            "Error: --max-spend-usd with --runner docker --docker-network none: payments "
-            "make HTTP requests from the host, outside the container's network isolation.\n"
-            "Pass --allow-host-payments to accept that, or drop --max-spend-usd.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
 
     docker_user = (
         "65534:65534"
@@ -828,9 +762,6 @@ def run(
                     text_tool_fallback=text_tool_fallback,
                     allow_sensitive=allow_sensitive,
                     redact_artifacts=redact_artifacts,
-                    max_spend_usd=max_spend_usd,
-                    spend_backend=spend_backend,
-                    paycheck_server=paycheck_server,
                     done_checks=done_checks,
                     max_check_rounds=check_rounds,
                     tier=tier,
