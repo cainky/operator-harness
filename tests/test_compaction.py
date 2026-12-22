@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-import pytest
+import json
 
+import pytest
+from jsonschema import Draft202012Validator
+
+from operator_core.chat.context import estimate_messages_tokens
 from operator_core.chat.errors import ContextOverflowError
 from operator_core.engine.compaction import (
     CompactionLevel,
@@ -17,7 +21,14 @@ from operator_core.engine.compaction import (
     extract_objective,
     format_cmd_summary,
 )
-from operator_core.provider import Message
+from operator_core.provider import Message, ToolCall
+
+_TEST_TOOL_VALIDATORS = {
+    "run_cmd": Draft202012Validator({"type": "object", "properties": {
+        "cmd": {"type": "array", "items": {"type": "string"}}}, "required": ["cmd"]}),
+    "read_file": Draft202012Validator({"type": "object", "properties": {
+        "path": {"type": "string"}}, "required": ["path"]}),
+}
 
 # ===================================================================
 # determine_compaction_level
@@ -116,17 +127,24 @@ class TestWorkspaceIndex:
         assert idx.files["src/main.py"].hash == "abc123"
         assert idx.dirty is True
 
-    def test_record_write_new_file(self):
+    def test_record_write_does_not_assume_file_was_new(self):
         idx = WorkspaceIndex()
         idx.record_write("new.txt", "def456", 2)
-        assert idx.files["new.txt"].status == FileStatus.CREATED
+        assert idx.files["new.txt"].status == FileStatus.WRITTEN
         assert idx.files["new.txt"].hash == "def456"
 
     def test_record_write_existing_file(self):
         idx = WorkspaceIndex()
         idx.record_read("existing.txt", "old", 1)
         idx.record_write("existing.txt", "new", 2)
-        assert idx.files["existing.txt"].status == FileStatus.MODIFIED
+        assert idx.files["existing.txt"].status == FileStatus.WRITTEN
+
+    def test_read_after_delete_marks_file_present(self):
+        idx = WorkspaceIndex()
+        idx.record_delete("recreated.txt", 1)
+        idx.record_read("recreated.txt", "new", 2)
+        assert idx.files["recreated.txt"].status == FileStatus.READ
+        assert "recreated.txt [deleted" not in RunningSummary.render(idx, "task", 2)
 
     def test_record_patch(self):
         idx = WorkspaceIndex()
@@ -190,7 +208,7 @@ class TestRunningSummary:
         assert "OBJECTIVE: Do something" in result
         assert "RUNNING SUMMARY" in result
         assert "PROGRESS" not in result
-        assert "WORKSPACE STATE" not in result
+        assert "WORKSPACE OBSERVATIONS" not in result
 
     def test_with_files(self):
         idx = WorkspaceIndex()
@@ -198,8 +216,8 @@ class TestRunningSummary:
         idx.record_write("b.py", "def", 2)
         result = RunningSummary.render(idx, "task", 2)
         assert "a.py [read, hash: abc, step 1]" in result
-        assert "b.py [created, hash: def, step 2]" in result
-        assert "WORKSPACE STATE (2 files)" in result
+        assert "b.py [written, hash: def, step 2]" in result
+        assert "WORKSPACE OBSERVATIONS (2 files; commands may change them)" in result
 
     def test_with_failures(self):
         idx = WorkspaceIndex()
@@ -372,6 +390,218 @@ def _make_messages(
 
 
 class TestCompactMessages:
+    def test_large_workspace_summary_keeps_recent_observations(self):
+        index = WorkspaceIndex()
+        for step in range(120):
+            index.record_write(f"file_{step:03}.txt", None, step)
+        messages = _make_messages(exchanges=4, tool_content_size=2000)
+
+        compacted, _, reasons = compact_messages(messages, index, "task", budget_tokens=400)
+
+        summary = compacted[2].content
+        assert "file_119.txt" in summary
+        assert "file_000.txt" not in summary
+        assert "omitted" in summary
+        assert "reduced_summary" in reasons
+
+    def test_large_summary_can_fall_back_to_omission_notice(self):
+        index = WorkspaceIndex()
+        for step in range(30):
+            index.record_write(f"{step:03}-" + "x" * 150, None, step)
+        messages = _make_messages(exchanges=3, tool_content_size=1000)
+
+        compacted, _, reasons = compact_messages(messages, index, "task", budget_tokens=110)
+
+        assert "omitted" in compacted[2].content
+        assert "reduced_summary" in reasons
+
+    def test_compaction_preserves_latest_user_instruction_without_assistant_history(self):
+        messages = [
+            Message(role="system", content="system"),
+            Message(role="user", content="task"),
+            Message(role="user", content="Please correct the tool call."),
+        ]
+
+        compacted, _, _ = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=100, force=True)
+
+        assert compacted[-1].content == "Please correct the tool call."
+
+    def test_compaction_fails_when_latest_user_instruction_cannot_fit(self):
+        messages = [
+            Message(role="system", content="system"),
+            Message(role="user", content="task"),
+            Message(role="user", content="Please correct: " + "x" * 6000),
+        ]
+        index = WorkspaceIndex()
+        pinned = messages[:2] + [Message(role="user", content=RunningSummary.render(index, "task", 0))]
+
+        with pytest.raises(ContextOverflowError):
+            compact_messages(messages, index, "task", budget_tokens=estimate_messages_tokens(pinned))
+
+    def test_emergency_compaction_preserves_latest_tool_batch(self):
+        calls = [
+            ToolCall(id="first", name="run_cmd", arguments={"cmd": ["x" * 5000]}, arguments_raw="{}"),
+            ToolCall(id="second", name="read_file", arguments={"path": "file.txt"}, arguments_raw="{}"),
+        ]
+        messages = [
+            Message(role="system", content="system"), Message(role="user", content="task"),
+            Message(role="assistant", tool_calls=calls),
+            Message(role="tool", name="run_cmd", tool_call_id="first", content="missing artifact"),
+            Message(role="tool", name="read_file", tool_call_id="second", content="file contents"),
+        ]
+        compacted, _, _ = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=300,
+                                            tool_validators=_TEST_TOOL_VALIDATORS)
+        assert [message.role for message in compacted[-3:]] == ["assistant", "tool", "tool"]
+        assert [call.id for call in compacted[-3].tool_calls] == ["first", "second"]
+        assert [message.tool_call_id for message in compacted[-2:]] == ["first", "second"]
+        assert "missing artifact" in compacted[-2].content
+        assert "file contents" in compacted[-1].content
+        assert "omitted" in compacted[-3].content
+        assert _TEST_TOOL_VALIDATORS["run_cmd"].is_valid(compacted[-3].tool_calls[0].arguments)
+        assert compacted[-3].tool_calls[1].arguments == {"path": "file.txt"}
+
+        from operator_core.provider._openai_wire import OpenAIWireFormat
+        from operator_core.provider.anthropic import AnthropicProvider
+
+        wire = [OpenAIWireFormat()._serialize_message(message) for message in compacted]
+        assert [call["id"] for call in wire[-3]["tool_calls"]] == ["first", "second"]
+        assert _TEST_TOOL_VALIDATORS["run_cmd"].is_valid(
+            json.loads(wire[-3]["tool_calls"][0]["function"]["arguments"])
+        )
+        assert [message["tool_call_id"] for message in wire[-2:]] == ["first", "second"]
+        _, wire = AnthropicProvider(api_key="test")._convert_messages(compacted)
+        assert [call["id"] for call in wire[-2]["content"] if call["type"] == "tool_use"] == ["first", "second"]
+        use = next(block for block in wire[-2]["content"] if block.get("id") == "first")
+        assert _TEST_TOOL_VALIDATORS["run_cmd"].is_valid(use["input"])
+        assert [result["tool_use_id"] for result in wire[-1]["content"]] == ["first", "second"]
+
+    @pytest.mark.parametrize("validate", [False, True])
+    def test_emergency_compaction_fails_when_arguments_cannot_be_safely_shortened(self, validate):
+        original = "x" * 5000
+        call = ToolCall(id="c", name="run_cmd", arguments={"cmd": [original]},
+                        arguments_raw=json.dumps({"cmd": [original]}))
+        messages = [Message(role="system", content="system"), Message(role="user", content="task"),
+                    Message(role="assistant", tool_calls=[call]),
+                    Message(role="tool", name="run_cmd", tool_call_id="c", content="important result")]
+        validators = {"run_cmd": Draft202012Validator({
+            "type": "object", "properties": {"cmd": {"const": [original]}}, "required": ["cmd"]
+        })} if validate else None
+        with pytest.raises(ContextOverflowError):
+            compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=300,
+                             tool_validators=validators)
+
+    def test_emergency_compaction_bounds_tool_output_and_keeps_both_ends(self):
+        call = ToolCall(id="c", name="run_cmd", arguments={"cmd": ["x" * 5000]}, arguments_raw="{}")
+        messages = [
+            Message(role="system", content="system"), Message(role="user", content="task"),
+            Message(role="assistant", tool_calls=[call]),
+            Message(role="tool", name="run_cmd", tool_call_id="c",
+                    content="START " + "🙂" * 3000 + " DIAGNOSTIC_END"),
+        ]
+        compacted, _, reasons = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=190,
+                                                  tool_validators=_TEST_TOOL_VALIDATORS)
+        feedback = compacted[-1].content
+        assert "START" in feedback and "DIAGNOSTIC_END" in feedback and "omitted" in feedback
+        assert "\ufffd" not in feedback
+        assert "retained_latest_tool_results" in reasons
+
+    def test_aggressive_compaction_preserves_recent_tool_output_tail(self):
+        call = ToolCall(id="c", name="run_cmd", arguments={"cmd": ["pytest"]},
+                        arguments_raw='{"cmd":["pytest"]}')
+        messages = [
+            Message(role="system", content="system"), Message(role="user", content="task"),
+            Message(role="assistant", tool_calls=[call]),
+            Message(role="tool", name="run_cmd", tool_call_id="c",
+                    content="starting tests\n" + "x" * 5000 + "\nFINAL DIAGNOSTIC"),
+        ]
+        compacted, _, _ = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=300)
+        assert compacted[-1].role == "tool" and compacted[-1].tool_call_id == "c"
+        assert "FINAL DIAGNOSTIC" in compacted[-1].content
+        assert "omitted" in compacted[-1].content
+
+    def test_emergency_compaction_fails_if_latest_tool_exchange_cannot_fit(self):
+        call = ToolCall(id="c", name="run_cmd", arguments={"cmd": ["x" * 5000]}, arguments_raw="{}")
+        messages = [
+            Message(role="system", content="system"), Message(role="user", content="task"),
+            Message(role="assistant", tool_calls=[call]),
+            Message(role="tool", name="run_cmd", tool_call_id="c", content="important result"),
+        ]
+        index = WorkspaceIndex()
+        pinned = messages[:2] + [Message(role="user", content=RunningSummary.render(index, "task", 0))]
+        with pytest.raises(ContextOverflowError):
+            compact_messages(messages, index, "task", budget_tokens=estimate_messages_tokens(pinned))
+
+    @staticmethod
+    def _failed_finish_messages():
+        feedback = "NOT DONE: the operator's checks failed. Fix the problem and call finish again.\n$ check\n[exit 1]\nmissing artifact"
+        finish = ToolCall(id="finish-1", name="finish", arguments={"message": "x" * 6000}, arguments_raw="{}")
+        return [
+            Message(role="system", content="system"),
+            Message(role="user", content="task"),
+            Message(role="assistant", tool_calls=[finish]),
+            Message(role="tool", name="finish", tool_call_id="finish-1", content=feedback),
+        ], feedback
+
+    def test_emergency_compaction_retains_failed_finish_feedback(self):
+        messages, feedback = self._failed_finish_messages()
+        index = WorkspaceIndex()
+        compacted, _, reasons = compact_messages(messages, index, "task", budget_tokens=200)
+
+        assert any(feedback in (message.content or "") for message in compacted)
+        assert compacted[-2].tool_calls[0].id == compacted[-1].tool_call_id == "finish-1"
+        assert compacted[-1].role == "tool"
+        assert "retained_failed_check" in reasons
+
+        from operator_core.provider._openai_wire import OpenAIWireFormat
+        from operator_core.provider.anthropic import AnthropicProvider
+
+        wire = [OpenAIWireFormat()._serialize_message(message) for message in compacted]
+        assert wire[-2]["tool_calls"][0]["id"] == wire[-1]["tool_call_id"] == "finish-1"
+        _, wire = AnthropicProvider(api_key="test")._convert_messages(compacted)
+        assert wire[-2]["content"][0]["id"] == wire[-1]["content"][0]["tool_use_id"] == "finish-1"
+
+    def test_reduced_summary_still_retains_failed_check_feedback(self):
+        messages, feedback = self._failed_finish_messages()
+        index = WorkspaceIndex()
+        for step in range(100):
+            index.record_write(f"file_{step:03}.txt", None, step)
+
+        compacted, _, reasons = compact_messages(messages, index, "task", budget_tokens=200)
+
+        assert compacted[-1].role == "tool"
+        assert compacted[-1].content == feedback
+        assert "reduced_summary" in reasons
+
+    def test_oversized_failed_check_is_shortened_without_breaking_utf8_or_pairing(self):
+        messages, _ = self._failed_finish_messages()
+        messages[-1].content = "NOT DONE: checks failed.\n" + "\U0001f642" * 3000 + "END"
+
+        compacted, _, reasons = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=200)
+
+        feedback = compacted[-1]
+        assert feedback.role == "tool" and feedback.tool_call_id == compacted[-2].tool_calls[0].id
+        assert feedback.content.startswith("NOT DONE:") and feedback.content.endswith("END")
+        assert "feedback omitted" in feedback.content and "\ufffd" not in feedback.content
+        assert "shortened_failed_check" in reasons
+        assert estimate_messages_tokens(compacted) <= 200
+
+    def test_compaction_fails_if_failed_finish_feedback_cannot_fit(self):
+        messages, _ = self._failed_finish_messages()
+        index = WorkspaceIndex()
+        pinned = messages[:2] + [Message(role="user", content=RunningSummary.render(index, "task", 0))]
+        budget = estimate_messages_tokens(pinned)
+
+        with pytest.raises(ContextOverflowError):
+            compact_messages(messages, index, "task", budget_tokens=budget)
+
+    def test_fixed_context_triggers_compaction(self):
+        msgs = _make_messages(exchanges=5, tool_content_size=100)
+        result, level, _ = compact_messages(
+            msgs, WorkspaceIndex(), "task", budget_tokens=1000, fixed_context_tokens=700
+        )
+        assert level != CompactionLevel.NONE
+        assert any("RUNNING SUMMARY" in (msg.content or "") for msg in result)
+
     def test_noop_below_threshold(self):
         # Small messages, large budget → no compaction
         msgs = _make_messages(exchanges=1)

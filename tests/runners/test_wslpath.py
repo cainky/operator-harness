@@ -85,6 +85,15 @@ class TestWindowsAbsToWSL:
 class TestWSLToWindowsAbs:
     """Test WSL to Windows path translation."""
 
+    def test_translates_linux_filesystem_path(self, wsl_available):
+        from pathlib import PureWindowsPath
+
+        from operator_core.runners.wslpath import wsl_to_windows_abs
+
+        result = wsl_to_windows_abs("/tmp")
+        assert PureWindowsPath(result).is_absolute()
+        assert result.lower().startswith("\\\\wsl")
+
     def test_translates_mnt_path(self, wsl_available):
         """Test translating a /mnt/c path back to Windows."""
         from operator_core.runners.wslpath import wsl_to_windows_abs

@@ -21,6 +21,7 @@ MAX_LIST_ENTRIES = 500
 MAX_LIST_SCAN_ENTRIES = 10_000
 
 # Error codes
+INVALID_ARGS = "INVALID_ARGS"
 NOT_FOUND = "NOT_FOUND"
 FILE_NOT_FOUND = "FILE_NOT_FOUND"
 PATH_ESCAPE = "PATH_ESCAPE"
@@ -51,6 +52,7 @@ class ReadResult(ToolResult):
     content: str | None = None
     content_hash: str | None = None
     total_bytes: int = 0
+    total_lines: int = 0
     lines_in_excerpt: int = 0
     start_line: int = 0
     end_line: int = 0
@@ -146,6 +148,14 @@ def read_file(
     Returns:
         ReadResult with file content and metadata
     """
+    for name, value, minimum in (("start_line", start_line, 1), ("max_lines", max_lines, 0), ("max_bytes", max_bytes, 0)):
+        if type(value) is not int or value < minimum:
+            return ReadResult(
+                success=False,
+                error_code=INVALID_ARGS,
+                error_message=f"{name} must be an integer greater than or equal to {minimum}",
+            )
+
     # Sensitive path check (before path jail — cheap string match)
     if sensitive_checker and sensitive_checker.is_sensitive(path):
         return ReadResult(
@@ -218,12 +228,12 @@ def read_file(
             # Try latin-1 as fallback
             text = data.decode("latin-1")
 
-        # Split lines preserving line endings for counting
-        lines = text.splitlines()
+        # Match patch line numbering: only LF and CRLF are line separators.
+        lines = _split_lines(text)
         total_lines = len(lines)
 
         # Apply line range
-        start_idx = max(0, start_line - 1)
+        start_idx = start_line - 1
         end_idx = min(total_lines, start_idx + max_lines)
         selected_lines = lines[start_idx:end_idx]
 
@@ -236,6 +246,7 @@ def read_file(
             content=content,
             content_hash=content_hash,
             total_bytes=total_bytes,
+            total_lines=total_lines,
             lines_in_excerpt=len(selected_lines),
             start_line=start_idx + 1,
             end_line=end_idx,
@@ -279,6 +290,13 @@ def write_file(
     Returns:
         WriteResult with bytes written and hash
     """
+    if type(max_bytes) is not int or max_bytes < 0:
+        return WriteResult(
+            success=False,
+            error_code=INVALID_ARGS,
+            error_message="max_bytes must be an integer greater than or equal to 0",
+        )
+
     # Sensitive path check
     if sensitive_checker and sensitive_checker.is_sensitive(path):
         return WriteResult(
@@ -360,18 +378,14 @@ def list_dir(
         )
     max_entries = min(max_entries, MAX_LIST_ENTRIES)
 
-    # Handle "." as workspace root
-    if path == ".":
-        validated_path = workspace_root.resolve()
-    else:
-        try:
-            validated_path = validate_path(path, workspace_root)
-        except PathJailError as e:
-            return ListDirResult(
-                success=False,
-                error_code=PATH_ESCAPE,
-                error_message=str(e),
-            )
+    try:
+        validated_path = validate_path(path, workspace_root, sensitive_checker)
+    except PathJailError as e:
+        return ListDirResult(
+            success=False,
+            error_code=SENSITIVE_PATH_DENIED if isinstance(e, SensitivePathError) else PATH_ESCAPE,
+            error_message=str(e),
+        )
 
     # Check exists
     if not validated_path.exists():
@@ -404,8 +418,9 @@ def list_dir(
                 try:
                     entry_stat = entry.stat(follow_symlinks=False) if hasattr(entry, "stat") else entry.lstat()
                     is_dir = stat_module.S_ISDIR(entry_stat.st_mode)
-                    if sensitive_checker and sensitive_checker.is_sensitive(
-                        f"{parent_rel}/{entry.name}" if parent_rel else entry.name
+                    if sensitive_checker and (
+                        sensitive_checker.is_sensitive(f"{parent_rel}/{entry.name}" if parent_rel else entry.name)
+                        or sensitive_checker.is_sensitive_resolved(validated_path / entry.name)
                     ):
                         continue
                     all_entries.append(
@@ -525,9 +540,20 @@ def _parse_unified_diff(patch: str) -> list[dict]:
     hunks = []
     lines = _split_lines(patch)
     i = 0
+    file_headers = 0
+    line_offset = 0
 
     while i < len(lines):
         line = lines[i]
+
+        if line.startswith("--- "):
+            if i + 1 >= len(lines) or not lines[i + 1].startswith("+++ "):
+                raise ValueError("incomplete file header")
+            file_headers += 1
+            if file_headers > 1 or hunks:
+                raise ValueError("patch must contain only one file")
+            i += 2
+            continue
 
         # Look for hunk header: @@ -old_start,old_count +new_start,new_count @@
         if line.startswith("@@"):
@@ -535,13 +561,25 @@ def _parse_unified_diff(patch: str) -> list[dict]:
             # Format: @@ -start,count +start,count @@ optional context
             match = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
             if not match:
-                i += 1
-                continue
+                raise ValueError("invalid hunk header")
 
             old_start = int(match.group(1))
             old_count = int(match.group(2)) if match.group(2) else 1
             new_start = int(match.group(3))
             new_count = int(match.group(4)) if match.group(4) else 1
+
+            if (old_count and old_start == 0) or (new_count and new_start == 0):
+                raise ValueError("nonempty hunk ranges must start at line 1 or later")
+            start = old_start if old_count == 0 else old_start - 1
+            new_position = new_start if new_count == 0 else new_start - 1
+            if new_position != start + line_offset:
+                raise ValueError("hunk line positions are inconsistent")
+            if hunks:
+                previous = hunks[-1]
+                previous_start = (previous["old_start"] if previous["old_count"] == 0
+                                  else previous["old_start"] - 1)
+                if start < previous_start + previous["old_count"] or start == previous_start:
+                    raise ValueError("hunks overlap or are out of order")
 
             hunk = {
                 "old_start": old_start,
@@ -549,6 +587,8 @@ def _parse_unified_diff(patch: str) -> list[dict]:
                 "new_start": new_start,
                 "new_count": new_count,
                 "lines": [],
+                "old_no_newline": False,
+                "new_no_newline": False,
             }
 
             i += 1
@@ -556,10 +596,22 @@ def _parse_unified_diff(patch: str) -> list[dict]:
             # holds, so a removed line like "-- x" (diff text "--- x") or an added "++ x"
             # is content, not a file header.
             remaining_old, remaining_new = old_count, new_count
-            while i < len(lines) and (remaining_old > 0 or remaining_new > 0):
+            while i < len(lines) and (
+                remaining_old > 0 or remaining_new > 0 or lines[i].startswith("\\")
+            ):
                 line_i = lines[i]
                 if line_i.startswith("\\"):
-                    # "\ No newline at end of file" - skip
+                    if line_i != "\\ No newline at end of file" or not hunk["lines"]:
+                        raise ValueError("invalid no-newline marker")
+                    previous_action = hunk["lines"][-1][0]
+                    if previous_action in (" ", "-"):
+                        if hunk["old_no_newline"]:
+                            raise ValueError("duplicate no-newline marker")
+                        hunk["old_no_newline"] = True
+                    if previous_action in (" ", "+"):
+                        if hunk["new_no_newline"]:
+                            raise ValueError("duplicate no-newline marker")
+                        hunk["new_no_newline"] = True
                     i += 1
                     continue
                 if len(line_i) == 0:
@@ -568,16 +620,27 @@ def _parse_unified_diff(patch: str) -> list[dict]:
                 elif line_i[0] in " +-":
                     action, content = line_i[0], line_i[1:]
                 else:
-                    break  # unknown line format: end of hunk
+                    raise ValueError("invalid or incomplete hunk")
                 if action in (" ", "-"):
+                    if hunk["old_no_newline"]:
+                        raise ValueError("old lines follow a no-newline marker")
                     remaining_old -= 1
                 if action in (" ", "+"):
+                    if hunk["new_no_newline"]:
+                        raise ValueError("new lines follow a no-newline marker")
                     remaining_new -= 1
+                if remaining_old < 0 or remaining_new < 0:
+                    raise ValueError("hunk exceeds its declared line counts")
                 hunk["lines"].append((action, content))
                 i += 1
 
+            if remaining_old or remaining_new:
+                raise ValueError("incomplete hunk")
             hunks.append(hunk)
+            line_offset += new_count - old_count
         else:
+            if hunks:
+                raise ValueError("unexpected content after hunk")
             i += 1
 
     return hunks
@@ -590,7 +653,11 @@ def apply_patch(
     expected_hash: str | None = None,
     sensitive_checker: SensitivePathChecker | None = None,
 ) -> ApplyPatchResult:
-    """Apply a unified diff patch to a file.
+    """Apply a single-file unified diff with exact context matching.
+
+    Existing line endings are preserved; inserted lines use nearby endings, or
+    LF when the file has no line-ending convention. Explicit no-newline markers
+    control the final newline.
 
     Args:
         path: Relative path to patch
@@ -687,11 +754,19 @@ def apply_patch(
             old_hash=old_hash,
         )
 
-    # Split into lines (preserving empty lines but not line endings)
+    # Keep each original line ending so unrelated mixed endings are not rewritten.
     original_lines = _split_lines(text)
+    original_endings = re.findall(r"\r\n|\n", text)
+    if original_lines and not text.endswith("\n"):
+        original_endings.append("")
+    line_sep = "\r\n" if original_line_endings == "CRLF" else "\n"
 
     # Parse the patch
-    hunks = _parse_unified_diff(patch)
+    try:
+        hunks = _parse_unified_diff(patch)
+    except ValueError as exc:
+        return ApplyPatchResult(success=False, error_code=PATCH_FAILED,
+                                error_message=f"Invalid patch: {exc}", old_hash=old_hash)
 
     if not hunks:
         return ApplyPatchResult(
@@ -708,6 +783,19 @@ def apply_patch(
     lines_added = 0
     lines_removed = 0
     patched_lines = original_lines.copy()
+    patched_endings = original_endings.copy()
+
+    for index, hunk in enumerate(hunks):
+        start = hunk["old_start"] if hunk["old_count"] == 0 else hunk["old_start"] - 1
+        if (hunk["old_no_newline"] or hunk["new_no_newline"]) and (
+            start + hunk["old_count"] != len(original_lines) or index != len(hunks) - 1
+        ):
+            return ApplyPatchResult(success=False, error_code=PATCH_FAILED,
+                                    error_message="No-newline marker must refer to end of file",
+                                    old_hash=old_hash)
+        if hunk["old_no_newline"] and text.endswith("\n"):
+            return ApplyPatchResult(success=False, error_code=PATCH_FAILED,
+                                    error_message="Old file has a trailing newline", old_hash=old_hash)
 
     for hunk in hunks_sorted:
         old_start = hunk["old_start"]
@@ -768,23 +856,60 @@ def apply_patch(
                 old_hash=old_hash,
             )
 
-        # Apply the hunk by replacing old lines with new lines
-        patched_lines[start_idx:end_idx] = new_lines
+        # Preserve context line endings and use nearby endings for inserted lines.
+        new_endings = []
+        cursor = start_idx
+        removed_endings: list[str] = []
+        added_since_removal = 0
+        for action, _ in hunk["lines"]:
+            if action == " ":
+                new_endings.append(patched_endings[cursor])
+                cursor += 1
+                removed_endings.clear()
+                added_since_removal = 0
+            elif action == "-":
+                removed_endings.append(patched_endings[cursor])
+                cursor += 1
+            else:
+                nearby = (removed_endings[min(added_since_removal, len(removed_endings) - 1)]
+                          if removed_endings else
+                          patched_endings[cursor] if cursor < len(patched_endings) else
+                          patched_endings[cursor - 1] if cursor > 0 else line_sep)
+                new_endings.append(nearby or line_sep)
+                added_since_removal += 1
 
-    # Determine line ending to use
-    if original_line_endings == "CRLF":
-        line_sep = "\r\n"
-    else:
-        # Default to LF for "LF", "mixed", or "none"
-        line_sep = "\n"
+        patched_lines[start_idx:end_idx] = new_lines
+        patched_endings[start_idx:end_idx] = new_endings
 
     # Reconstruct content with original line endings
     # Check if original file ended with a newline
-    original_ends_with_newline = text.endswith("\n") or text.endswith("\r\n")
+    original_ends_with_newline = text.endswith("\n")
+    last_hunk = hunks[-1]
+    if last_hunk["new_no_newline"]:
+        original_ends_with_newline = False
+    elif last_hunk["old_no_newline"]:
+        original_ends_with_newline = True
+    elif not original_lines and patched_lines:
+        original_ends_with_newline = True
+    elif not original_ends_with_newline and last_hunk["old_count"]:
+        start = last_hunk["old_start"] - 1
+        if start + last_hunk["old_count"] == len(original_lines):
+            last_old = next((action for action, _ in reversed(last_hunk["lines"])
+                             if action in (" ", "-")), None)
+            last_new = next((action for action, _ in reversed(last_hunk["lines"])
+                             if action in (" ", "+")), None)
+            if last_old == "-" and last_new in (" ", None):
+                original_ends_with_newline = True
 
-    patched_content = line_sep.join(patched_lines)
-    if original_ends_with_newline and patched_lines:
-        patched_content += line_sep
+    if patched_endings:
+        for index in range(len(patched_endings) - 1):
+            if not patched_endings[index]:
+                patched_endings[index] = line_sep
+        if not original_ends_with_newline:
+            patched_endings[-1] = ""
+        elif not patched_endings[-1]:
+            patched_endings[-1] = line_sep
+    patched_content = "".join(line + ending for line, ending in zip(patched_lines, patched_endings))
 
     # Encode to bytes
     patched_data = patched_content.encode("utf-8")

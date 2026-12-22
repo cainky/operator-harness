@@ -33,6 +33,7 @@ class StopReason(str, Enum):
     PROTOCOL_VIOLATION = "protocol_violation"
     ERROR = "error"
     USER_ABORT = "user_abort"
+    CHECK_FAILED = "check_failed"
 
 
 class BaseEvent(BaseModel):
@@ -60,6 +61,7 @@ class RunStartEvent(BaseEvent):
     schema_version: str
     core_api_version: int | None = None
     workspace_root: str
+    source_workspace: str | None = None
     mode: str
     model: str
     tool_schema_hash: str | None = None
@@ -78,6 +80,7 @@ class RunEndEvent(BaseEvent):
     final_message: str | None = None
     budget_reason: str | None = None
     total_spend_usd: float | None = None  # only present when a spend budget was set
+    checks: str | None = None  # passed, failed, not_run or interrupted; absent when not configured
 
 
 class ModelRequestEvent(BaseEvent):

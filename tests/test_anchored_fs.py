@@ -12,6 +12,23 @@ from operator_core.tools import filesystem
 from operator_core.tools._anchored_fs import AnchoredPath, anchored_path
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_atomic_write_preserves_existing_mode_and_uses_normal_creation_mode(tmp_path):
+    from operator_core.tools.filesystem import write_file
+
+    reference = tmp_path / "reference"
+    reference.write_text("reference")
+    expected_mode = reference.stat().st_mode & 0o777
+    assert write_file("new", "content", tmp_path).success
+    assert (tmp_path / "new").stat().st_mode & 0o777 == expected_mode
+
+    existing = tmp_path / "existing"
+    existing.write_text("before")
+    existing.chmod(0o751)
+    assert write_file("existing", "after", tmp_path).success
+    assert existing.stat().st_mode & 0o777 == 0o751
+    assert existing.read_text() == "after"
+
 def _replace_with_outside_link(workspace, outside):
     source = workspace / "sub"
     source.rename(workspace / "sub_before_race")
@@ -177,6 +194,48 @@ def test_handle_relative_operations_survive_swap_after_open(
     assert (outside / "file.txt").read_text() == "outside secret"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows-specific anchored delete race")
+def test_delete_file_does_not_remove_directory_swapped_in_after_validation(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "report.txt"
+    target.write_text("file")
+    original_anchor = filesystem.anchored_path
+
+    def swap_before_open(root, path, **kwargs):
+        path.unlink()
+        path.mkdir()
+        return original_anchor(root, path, **kwargs)
+
+    monkeypatch.setattr(filesystem, "anchored_path", swap_before_open)
+
+    result = filesystem.delete_file("report.txt", workspace)
+
+    assert not result.success
+    assert target.is_dir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-specific anchored write race")
+def test_write_file_does_not_replace_directory_swapped_in_after_validation(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "report.txt"
+    target.write_text("file")
+    original_anchor = filesystem.anchored_path
+
+    def swap_before_open(root, path, **kwargs):
+        path.unlink()
+        path.mkdir()
+        return original_anchor(root, path, **kwargs)
+
+    monkeypatch.setattr(filesystem, "anchored_path", swap_before_open)
+
+    result = filesystem.write_file("report.txt", "replacement", workspace)
+
+    assert not result.success
+    assert target.is_dir()
+
+
 def test_directory_entries_are_streamed(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -187,3 +246,49 @@ def test_directory_entries_are_streamed(tmp_path):
         entries = safe.entries()
         assert iter(entries) is entries
         assert next(entries).name in {"one.txt", "two.txt"}
+
+
+def test_anchored_path_rejects_parent_components_without_validate_path(tmp_path):
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("outside secret")
+
+    with pytest.raises(OSError, match="traversal component"):
+        anchored_path(workspace, workspace / ".." / "outside" / "secret.txt")
+
+    assert secret.read_text() == "outside secret"
+
+
+def test_anchored_path_bounds_direct_caller_component_count(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace.joinpath(*(["part"] * 51), "file.txt")
+
+    with pytest.raises(OSError, match="exceeds 50 components"):
+        anchored_path(workspace, target)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX anchoring flags are not used on Windows")
+def test_anchored_path_fails_closed_without_no_follow_flag(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+
+    with pytest.raises(OSError, match="no-follow traversal is unavailable"):
+        anchored_path(workspace, workspace / "file.txt")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows FILE_RENAME_INFORMATION path handling")
+def test_windows_atomic_rename_preserves_astral_unicode_filename(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "report-\U0001f600.txt"
+
+    with anchored_path(workspace, target) as safe:
+        safe.write(b"unicode filename")
+
+    with anchored_path(workspace, target) as safe:
+        assert safe.read(100) == b"unicode filename"

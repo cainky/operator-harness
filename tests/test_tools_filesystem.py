@@ -2,6 +2,7 @@
 
 import pytest
 
+from operator_core.sensitive import SensitivePathChecker
 from operator_core.tools.filesystem import (
     FILE_NOT_FOUND,
     HASH_MISMATCH,
@@ -59,6 +60,25 @@ class TestHelpers:
 class TestReadFile:
     """Tests for read_file function."""
 
+    @pytest.mark.parametrize("kwargs", [
+        {"start_line": 0}, {"start_line": -1}, {"start_line": True},
+        {"start_line": "1"}, {"max_lines": -1}, {"max_lines": True},
+        {"max_lines": 1.0}, {"max_bytes": -1}, {"max_bytes": False},
+    ])
+    def test_invalid_read_ranges_are_rejected(self, tmp_path, kwargs):
+        (tmp_path / "lines.txt").write_text("first\nsecond\n")
+        result = read_file("lines.txt", tmp_path, **kwargs)
+        assert not result.success
+        assert result.error_code == "INVALID_ARGS"
+
+    def test_zero_line_limit_returns_empty_excerpt(self, tmp_path):
+        (tmp_path / "lines.txt").write_text("first\nsecond\n")
+        result = read_file("lines.txt", tmp_path, max_lines=0)
+        assert result.success
+        assert result.content == ""
+        assert result.lines_in_excerpt == 0
+        assert result.truncated
+
     def test_read_simple_file(self, tmp_path):
         """Should read a simple text file."""
         (tmp_path / "test.txt").write_text("hello world")
@@ -79,6 +99,15 @@ class TestReadFile:
         assert result.start_line == 3
         assert result.end_line == 5
         assert result.lines_in_excerpt == 3
+
+    def test_read_preserves_non_newline_separators(self, tmp_path):
+        first_line = "a\u2028b\vc\rd"
+        (tmp_path / "separators.txt").write_bytes((first_line + "\nnext\n").encode())
+        first = read_file("separators.txt", tmp_path, start_line=1, max_lines=1)
+        second = read_file("separators.txt", tmp_path, start_line=2, max_lines=1)
+        assert first.content == first_line and first.truncated
+        assert second.content == "next"
+        assert (first.lines_in_excerpt, second.start_line, second.end_line) == (1, 2, 2)
 
     def test_read_truncated(self, tmp_path):
         """Should indicate when content is truncated."""
@@ -173,6 +202,22 @@ class TestReadFile:
 class TestWriteFile:
     """Tests for write_file function."""
 
+    @pytest.mark.parametrize("limit", [-1, True, 1.5, "5"])
+    def test_invalid_byte_limit_does_not_modify_file(self, tmp_path, limit):
+        target = tmp_path / "existing.txt"
+        target.write_text("original")
+
+        result = write_file("existing.txt", "new", tmp_path, max_bytes=limit)
+
+        assert not result.success
+        assert result.error_code == "INVALID_ARGS"
+        assert target.read_text() == "original"
+
+    def test_zero_byte_limit_allows_empty_content(self, tmp_path):
+        result = write_file("empty.txt", "", tmp_path, max_bytes=0)
+        assert result.success
+        assert (tmp_path / "empty.txt").read_bytes() == b""
+
     def test_write_new_file(self, tmp_path):
         """Should create a new file."""
         result = write_file("new.txt", "hello", tmp_path)
@@ -210,6 +255,30 @@ class TestWriteFile:
 
 class TestListDir:
     """Tests for list_dir function."""
+
+    def test_denied_directory_cannot_be_listed(self, tmp_path):
+        (tmp_path / "vault").mkdir()
+        (tmp_path / "vault" / "visible-name.txt").write_text("private")
+        checker = SensitivePathChecker(tmp_path, extra_patterns=["/vault"])
+
+        result = list_dir("vault", tmp_path, sensitive_checker=checker)
+
+        assert not result.success
+        assert result.error_code == "SENSITIVE_PATH_DENIED"
+        assert not result.entries
+
+    def test_listing_filters_using_resolved_directory_name(self, tmp_path, monkeypatch):
+        real = tmp_path / "long-directory"
+        real.mkdir()
+        (real / "private.txt").write_text("private")
+        (real / "public.txt").write_text("public")
+        checker = SensitivePathChecker(tmp_path, extra_patterns=["/long-directory/private.txt"])
+        monkeypatch.setattr("operator_core.tools.filesystem.validate_path", lambda *args: real)
+
+        result = list_dir("alias", tmp_path, sensitive_checker=checker)
+
+        assert result.success
+        assert [entry.name for entry in result.entries] == ["public.txt"]
 
     def test_list_empty_dir(self, tmp_path):
         """Should list empty directory."""
@@ -336,6 +405,108 @@ class TestDeleteFile:
 
 class TestApplyPatch:
     """Tests for apply_patch function."""
+
+    @pytest.mark.parametrize("patch", [
+        "@@ -1,2 +1,2 @@\n-a\n+x\n",
+        "@@ -0,0 +1,1 @@\n a\n",
+        "@@ -0,1 +1,1 @@\n-a\n+x\n",
+        "@@ -1,0 +2,1 @@\n+x\n@@ -1,0 +2,1 @@\n+y\n",
+        "@@ -1,1 +1,1 @@\n-a\n+x\n@@ invalid @@\n",
+        "@@ -1,1 +9,1 @@\n-a\n+x\n",
+        "--- a/one\n+++ b/one\n@@ -1,1 +1,1 @@\n-a\n+x\n"
+        "--- a/two\n+++ b/two\n@@ -2,1 +2,1 @@\n-b\n+y\n",
+    ])
+    def test_malformed_patch_never_changes_file(self, tmp_path, patch):
+        target = tmp_path / "test.txt"
+        original = b"a\nb\n"
+        target.write_bytes(original)
+
+        result = apply_patch("test.txt", patch, tmp_path)
+
+        assert not result.success
+        assert result.error_code == PATCH_FAILED
+        assert target.read_bytes() == original
+
+    @pytest.mark.parametrize("original,patch,expected", [
+        (b"a\n", "@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n", b"b"),
+        (b"a", "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n", b"b\n"),
+        (b"a", "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n"
+                "\\ No newline at end of file\n", b"b"),
+    ])
+    def test_no_newline_markers_control_final_newline(self, tmp_path, original, patch, expected):
+        target = tmp_path / "test.txt"
+        target.write_bytes(original)
+        result = apply_patch("test.txt", patch, tmp_path)
+        assert result.success, result.error_message
+        assert target.read_bytes() == expected
+
+    def test_no_newline_marker_cannot_refer_to_middle_of_file(self, tmp_path):
+        target = tmp_path / "test.txt"
+        original = b"a\nb\n"
+        target.write_bytes(original)
+        patch = "@@ -1 +1 @@\n-a\n+x\n\\ No newline at end of file\n"
+        result = apply_patch("test.txt", patch, tmp_path)
+        assert result.error_code == PATCH_FAILED
+        assert target.read_bytes() == original
+
+    def test_multiple_hunks_with_line_count_change(self, tmp_path):
+        target = tmp_path / "test.txt"
+        target.write_bytes(b"a\nb\nc\nd\n")
+        patch = "@@ -1,1 +1,2 @@\n-a\n+x\n+y\n@@ -4,1 +5,1 @@\n-d\n+z\n"
+        result = apply_patch("test.txt", patch, tmp_path)
+        assert result.success, result.error_message
+        assert target.read_bytes() == b"x\ny\nb\nc\nz\n"
+
+    def test_patch_preserves_unrelated_mixed_line_endings(self, tmp_path):
+        target = tmp_path / "test.txt"
+        target.write_bytes(b"a\r\nb\nc\r\n")
+        result = apply_patch("test.txt", "@@ -2 +2 @@\n-b\n+B\n", tmp_path)
+        assert result.success, result.error_message
+        assert target.read_bytes() == b"a\r\nB\nc\r\n"
+
+    def test_patch_uses_corresponding_endings_for_replacement_lines(self, tmp_path):
+        target = tmp_path / "test.txt"
+        target.write_bytes(b"a\r\nb\nc\r\n")
+        patch = "@@ -1,3 +1,3 @@\n-a\n-b\n-c\n+x\n+y\n+z\n"
+        result = apply_patch("test.txt", patch, tmp_path)
+        assert result.success, result.error_message
+        assert target.read_bytes() == b"x\r\ny\nz\r\n"
+
+    def test_insertion_into_empty_file_ends_with_newline(self, tmp_path):
+        target = tmp_path / "test.txt"
+        target.write_bytes(b"")
+        result = apply_patch("test.txt", "@@ -0,0 +1,1 @@\n+added\n", tmp_path)
+        assert result.success, result.error_message
+        assert target.read_bytes() == b"added\n"
+
+    def test_removing_unterminated_final_line_preserves_previous_newline(self, tmp_path):
+        target = tmp_path / "test.txt"
+        target.write_bytes(b"a\nb")
+        result = apply_patch("test.txt", "@@ -2,1 +1,0 @@\n-b\n", tmp_path)
+        assert result.success, result.error_message
+        assert target.read_bytes() == b"a\n"
+
+    @pytest.mark.parametrize("before,after", [
+        (b"a", b"b\n"), (b"a\n", b"b"), (b"", b"added\n"),
+        (b"a\r\nb\nc\r\n", b"a\r\nB\nc\r\n"), (b"a\nb", b"a\n"),
+    ])
+    def test_git_generated_patch_reproduces_exact_bytes(self, tmp_path, before, after):
+        import shutil
+        import subprocess
+
+        if shutil.which("git") is None:
+            pytest.skip("Git is unavailable")
+        old, new, target = (tmp_path / name for name in ("old", "new", "target"))
+        old.write_bytes(before)
+        new.write_bytes(after)
+        target.write_bytes(before)
+        diff = subprocess.run(["git", "diff", "--no-index", "--", str(old), str(new)],
+                              capture_output=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        assert diff.returncode == 1, diff.stderr
+        result = apply_patch("target", diff.stdout.decode("utf-8"), tmp_path)
+        assert result.success, result.error_message
+        assert target.read_bytes() == after
 
     def test_apply_simple_patch(self, tmp_path):
         """Should apply a basic patch that adds and removes lines."""

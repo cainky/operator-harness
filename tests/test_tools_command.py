@@ -80,6 +80,57 @@ class TestOutputBuffer:
 class TestRunCmd:
     """Tests for run_cmd function."""
 
+    def test_setup_timeout_does_not_start_process(self, tmp_path, monkeypatch):
+        from operator_core.tools import command
+
+        validate = command.validate_path
+
+        def slow_validate(*args):
+            time.sleep(0.05)
+            return validate(*args)
+
+        started = []
+        monkeypatch.setattr(command, "validate_path", slow_validate)
+        monkeypatch.setattr(command.subprocess, "Popen", lambda *a, **kw: started.append(True))
+        result = run_cmd(["ignored"], tmp_path, timeout_s=0.01)
+        assert result.error_code == TIMEOUT
+        assert started == []
+
+    def test_pre_cancelled_command_does_not_start_process(self, tmp_path, monkeypatch):
+        import threading
+
+        from operator_core.tools import command
+
+        cancelled = threading.Event()
+        cancelled.set()
+        started = []
+        monkeypatch.setattr(command.subprocess, "Popen", lambda *a, **kw: started.append(True))
+        result = run_cmd(["ignored"], tmp_path, cancellation_event=cancelled)
+        assert result.error_code == "CANCELLED"
+        assert started == []
+
+    def test_process_setup_time_reduces_wait_timeout(self, tmp_path, monkeypatch):
+        from operator_core.tools import command
+
+        process_tree = command.ProcessTree
+        wait = command._wait_for_process
+        timeouts = []
+
+        def slow_supervision(proc):
+            result = process_tree(proc)
+            time.sleep(0.05)
+            return result
+
+        def record_wait(proc, timeout, cancellation_event):
+            timeouts.append(timeout)
+            return wait(proc, timeout, cancellation_event)
+
+        monkeypatch.setattr(command, "ProcessTree", slow_supervision)
+        monkeypatch.setattr(command, "_wait_for_process", record_wait)
+        result = run_cmd([sys.executable, "-c", "pass"], tmp_path, timeout_s=1)
+        assert result.success
+        assert 0 < timeouts[0] < 0.98
+
     def test_simple_command_success(self, tmp_path):
         """Should execute simple command successfully."""
         if sys.platform == "win32":
@@ -192,6 +243,42 @@ class TestRunCmd:
                 assert result.stdout.strip() == "" or "secret_value" not in result.stdout
         finally:
             del os.environ["MY_SECRET_VAR"]
+
+    def test_command_does_not_inherit_editor_launch_variables(self, tmp_path, monkeypatch):
+        """Inherited editors can execute arbitrary code from an allowlisted git command."""
+        monkeypatch.setenv("EDITOR", "operator-editor-probe-secret")
+        monkeypatch.setenv("VISUAL", "operator-visual-probe-secret")
+        result = run_cmd(
+            [
+                sys.executable,
+                "-c",
+                "import os; print(os.getenv('EDITOR', '')); print(os.getenv('VISUAL', ''))",
+            ],
+            tmp_path,
+        )
+
+        assert result.success
+        assert "operator-editor-probe-secret" not in result.stdout
+        assert "operator-visual-probe-secret" not in result.stdout
+
+    def test_command_disables_legacy_npm_onload_hook_even_with_overrides(self, tmp_path, monkeypatch):
+        """Legacy npm loads onload-script from config before running any subcommand."""
+        monkeypatch.setenv("NPM_CONFIG_ONLOAD_SCRIPT", "inherited-hook.cjs")
+        result = run_cmd(
+            [
+                sys.executable,
+                "-c",
+                "import os; print(os.environ.get('NPM_CONFIG_ONLOAD_SCRIPT'))",
+            ],
+            tmp_path,
+            env_override={
+                "npm_config_onload_script": "lowercase-hook.cjs",
+                "NPM_CONFIG_ONLOAD_SCRIPT": "uppercase-hook.cjs",
+            },
+        )
+
+        assert result.success
+        assert result.stdout.strip() == "false"
 
     def test_command_env_override(self, tmp_path):
         """Should allow explicit env override."""

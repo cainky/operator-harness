@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -87,20 +89,13 @@ def check_workspace(workspace: Path | None = None) -> CheckResult:
     Returns:
         CheckResult with workspace status
     """
-    test_dir = workspace or Path(tempfile.gettempdir()) / "operator_test"
+    test_dir = workspace if workspace is not None else Path(tempfile.gettempdir())
     try:
         test_dir.mkdir(parents=True, exist_ok=True)
-        test_file = test_dir / "test.txt"
-        test_file.write_text("test")
-        content = test_file.read_text()
-        test_file.unlink()
-
-        # Clean up test directory if we created it
-        if workspace is None:
-            try:
-                test_dir.rmdir()
-            except OSError:
-                pass  # Directory not empty or other issue
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=test_dir) as probe:
+            probe.write("test")
+            probe.seek(0)
+            content = probe.read()
 
         if content == "test":
             return CheckResult("Workspace", CheckStatus.OK, f"Writable ({test_dir})")
@@ -134,8 +129,7 @@ def check_run_cmd() -> CheckResult:
         cmd = ["echo", "test"]
 
     try:
-        runner = NativeRunner()
-        result = runner.run_cmd(cmd, Path(tempfile.gettempdir()), timeout_s=5)
+        result = _run_native_probe(cmd, Path(tempfile.gettempdir()), timeout_s=5)
         if result.success and "test" in result.stdout:
             return CheckResult("Subprocess", CheckStatus.OK, "Commands execute correctly")
         return CheckResult(
@@ -148,36 +142,91 @@ def check_run_cmd() -> CheckResult:
         return CheckResult("Subprocess", CheckStatus.FAIL, str(e))
 
 
-def check_kill_tree() -> CheckResult:
-    """Check process tree termination works correctly.
-
-    Returns:
-        CheckResult with kill-tree status
-    """
-    # Test command that spawns a child process and verify we can kill it
-    if sys.platform == "win32":
-        # Windows: use ping which runs briefly
-        cmd = ["ping", "-n", "1", "127.0.0.1"]
-    else:
-        # Unix: use sleep
-        cmd = ["sleep", "0.1"]
-
+def _run_native_probe(cmd: list[str], workspace: Path, timeout_s: float):
+    runner = NativeRunner()
     try:
-        runner = NativeRunner()
-        result = runner.run_cmd(cmd, Path(tempfile.gettempdir()), timeout_s=5)
-        if result.success:
-            return CheckResult("Kill-tree", CheckStatus.OK, "Process termination works")
-        # Even if command "fails", if we got output/exit code, subprocess handling works
-        if result.exit_code is not None:
-            return CheckResult("Kill-tree", CheckStatus.OK, "Process termination works")
-        return CheckResult(
-            "Kill-tree",
-            CheckStatus.WARN,
-            "Process termination uncertain",
-            result.error_message,
-        )
-    except Exception as e:
-        return CheckResult("Kill-tree", CheckStatus.FAIL, str(e))
+        return runner.run_cmd(cmd, workspace, timeout_s=timeout_s)
+    finally:
+        if runner.close() is not True:
+            raise RuntimeError("Runner cleanup was not confirmed")
+
+
+def _process_alive(pid: int) -> bool:
+    """Check process state without treating inspection errors as termination."""
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        kernel.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:
+                return False
+            raise ctypes.WinError(error)
+        try:
+            status = kernel.WaitForSingleObject(handle, 0)
+            if status == 0:
+                return False
+            if status == 0x102:
+                return True
+            raise OSError("Could not inspect probe process")
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    if sys.platform.startswith("linux") and Path("/proc/self/stat").exists():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except FileNotFoundError:
+            return False
+        if stat[stat.rfind(")") + 2:].startswith("Z "):
+            return False
+    return True
+
+
+def check_kill_tree() -> CheckResult:
+    """Observe whether a background child survives its completed command."""
+    child = (
+        "import os,pathlib,time; "
+        "p=pathlib.Path('child.pid.tmp'); p.write_text(str(os.getpid())); "
+        "p.replace('child.pid'); time.sleep(15)"
+    )
+    parent = (
+        "import pathlib,subprocess,sys,time\n"
+        f"subprocess.Popen([sys.executable,'-c',{child!r}], stdin=subprocess.DEVNULL, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))\n"
+        "p=pathlib.Path('child.pid'); deadline=time.monotonic()+3\n"
+        "while not p.exists() and time.monotonic()<deadline:\n"
+        "    time.sleep(0.01)\n"
+        "sys.exit(0 if p.exists() else 1)\n"
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="operator-doctor-") as directory:
+            workspace = Path(directory)
+            started = time.monotonic()
+            result = _run_native_probe([sys.executable, "-c", parent], workspace, timeout_s=5)
+            if not result.success or time.monotonic() - started >= 10:
+                return CheckResult("Kill-tree", CheckStatus.FAIL, "Process-tree probe failed")
+            pid = int((workspace / "child.pid").read_text(encoding="ascii"))
+            if pid <= 0 or pid == os.getpid():
+                raise ValueError("Invalid probe process ID")
+            deadline = time.monotonic() + 1
+            while _process_alive(pid):
+                if time.monotonic() >= deadline:
+                    return CheckResult("Kill-tree", CheckStatus.FAIL, "Background child survived cleanup")
+                time.sleep(0.02)
+        return CheckResult("Kill-tree", CheckStatus.OK, "Background child terminated",
+                           "Tests one native child after its parent exits.")
+    except Exception as exc:
+        return CheckResult("Kill-tree", CheckStatus.FAIL, f"Process-tree probe failed ({type(exc).__name__})")
 
 
 def check_environment() -> CheckResult:
@@ -262,7 +311,8 @@ def check_wsl_runner() -> CheckResult:
             "Install with: wsl sudo apt install python3",
         )
 
-    return CheckResult("WSL Runner", CheckStatus.OK, f"Ready ({distro})")
+    return CheckResult("WSL Runner", CheckStatus.OK, f"Prerequisites found ({distro})",
+                       "Runner execution was not tested.")
 
 
 def check_docker() -> CheckResult:
@@ -274,11 +324,18 @@ def check_docker() -> CheckResult:
     from operator_core.runners.docker.detect import docker_available, docker_version
 
     if not docker_available():
+        if shutil.which("docker"):
+            return CheckResult(
+                "Docker",
+                CheckStatus.SKIP,
+                "CLI found; Docker not reachable (optional)",
+                "Start Docker Desktop or Docker Engine, or check the CLI and connection settings",
+            )
         return CheckResult(
             "Docker",
             CheckStatus.SKIP,
-            "Not available (optional)",
-            "Install Docker Desktop or Docker Engine",
+            "CLI not found (optional)",
+            "Install Docker Desktop or Docker Engine and ensure docker is on PATH",
         )
 
     version = docker_version()
@@ -318,25 +375,25 @@ def check_docker_runner() -> CheckResult:
 
     # Report security defaults from DockerRunner
     details_parts = [
-        f"image={image} ({'cached' if image_cached else 'not cached'})",
+        f"image={image} ({'cached' if image_cached else 'not confirmed'})",
         "network=none",
         "cap-drop=ALL",
         "no-new-privileges",
         "read-only root",
     ]
-    details = ", ".join(details_parts)
+    details = "Runner execution was not tested. Defaults: " + ", ".join(details_parts)
 
     if image_cached:
         return CheckResult(
             "Docker Runner", CheckStatus.OK,
-            "Ready (secure defaults active)",
+            "Daemon and image available",
             details,
         )
     return CheckResult(
         "Docker Runner",
         CheckStatus.WARN,
-        "Default image not cached",
-        f"Will be pulled on first use: docker pull {image}. {details}",
+        "Default image not confirmed",
+        f"Check or pull: docker pull {image}. {details}",
     )
 
 

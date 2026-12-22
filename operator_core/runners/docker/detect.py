@@ -16,7 +16,10 @@ def docker_available() -> bool:
     try:
         result = _subproc.run(
             ["docker", "info"],
-            capture_output=True,
+            # Reachability is determined only from the exit status; the daemon's
+            # host inventory and plugin details are unnecessary to retain.
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=10,
         )
         return result.returncode == 0

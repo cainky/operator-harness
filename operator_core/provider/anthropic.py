@@ -5,10 +5,7 @@ Uses the Anthropic Messages API (not OpenAI-compatible).
 
 from __future__ import annotations
 
-import asyncio
-import json
 import os
-import time
 from typing import Any
 
 import httpx
@@ -19,9 +16,12 @@ from . import (
     Message,
     ToolCall,
     ToolSchema,
-    Usage,
+    _make_tool_call,
+    _parse_usage,
+    _validate_response_text,
 )
-from ._http import post_bounded_json
+from ._http import trust_env_for
+from ._retry import ProviderRetry
 
 
 class AnthropicError(Exception):
@@ -50,10 +50,20 @@ class AnthropicTimeoutError(AnthropicError):
     pass
 
 
-class AnthropicProvider:
+class AnthropicProvider(ProviderRetry):
     """Anthropic provider using the Messages API."""
 
     name = "anthropic"
+    _resource = "messages"
+    _http_error = AnthropicError
+    _rate_limit_error = AnthropicRateLimitError
+    _server_error = AnthropicServerError
+    _timeout_error = AnthropicTimeoutError
+    _invalid_json_error = AnthropicError
+    max_retries_invalid_json = 0
+
+    def _invalid_json_message(self, exc: Exception) -> str:
+        return "Invalid JSON response"
 
     API_VERSION = "2023-06-01"
 
@@ -82,6 +92,7 @@ class AnthropicProvider:
 
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
+                trust_env=trust_env_for(self.base_url),
                 timeout=httpx.Timeout(self.timeout),
                 headers={
                     "x-api-key": self.api_key,
@@ -99,13 +110,17 @@ class AnthropicProvider:
 
     def _convert_messages(self, messages: list[Message]) -> tuple[str | None, list[dict[str, Any]]]:
         """Convert messages to Anthropic format, extracting system message."""
-        system_content = None
+        system_parts = []
         converted = []
+        tool_results = None
 
         for msg in messages:
+            if msg.role != "tool":
+                tool_results = None
             if msg.role == "system":
                 # Anthropic wants system as separate parameter
-                system_content = msg.content
+                if msg.content:
+                    system_parts.append(msg.content)
                 continue
 
             if msg.role == "assistant" and msg.tool_calls:
@@ -123,14 +138,13 @@ class AnthropicProvider:
                 converted.append({"role": "assistant", "content": content})
 
             elif msg.role == "tool":
-                # Convert tool result to Anthropic format
-                converted.append({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": msg.tool_call_id,
-                        "content": msg.content or "",
-                    }],
+                if tool_results is None:
+                    tool_results = []
+                    converted.append({"role": "user", "content": tool_results})
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id,
+                    "content": msg.content or "",
                 })
 
             else:
@@ -140,7 +154,7 @@ class AnthropicProvider:
                     "content": msg.content or "",
                 })
 
-        return system_content, converted
+        return "\n\n".join(system_parts) or None, converted
 
     def _convert_tools(self, tools: list[ToolSchema]) -> list[dict[str, Any]]:
         """Convert tools to Anthropic format."""
@@ -198,105 +212,62 @@ class AnthropicProvider:
         # Execute with retry logic
         return await self._execute_with_retry(client, payload)
 
-    async def _execute_with_retry(
-        self, client: httpx.AsyncClient, payload: dict[str, Any]
-    ) -> CompletionResult:
-        """Execute request with retry logic."""
-        rate_limit_retries = 0
-        server_error_retries = 0
-        timeout_retries = 0
-
-        while True:
-            start_time = time.perf_counter()
-
-            try:
-                status_code, body = await post_bounded_json(client, "/v1/messages", payload)
-                latency_ms = int((time.perf_counter() - start_time) * 1000)
-
-                # Check for rate limit
-                if status_code == 429:
-                    if rate_limit_retries < self.max_retries_rate_limit:
-                        rate_limit_retries += 1
-                        await self._backoff(rate_limit_retries)
-                        continue
-                    raise AnthropicRateLimitError(
-                        f"Rate limit exceeded after {rate_limit_retries} retries",
-                        status_code=status_code,
-                    )
-
-                # Check for server errors
-                if 500 <= status_code < 600:
-                    if server_error_retries < self.max_retries_server_error:
-                        server_error_retries += 1
-                        await self._backoff(server_error_retries)
-                        continue
-                    raise AnthropicServerError(
-                        f"Server error {status_code} after {server_error_retries} retries",
-                        status_code=status_code,
-                    )
-
-                # Check for other errors
-                if status_code != 200:
-                    raise AnthropicError(
-                        f"HTTP {status_code}: {body.decode('utf-8', errors='replace')}",
-                        status_code=status_code,
-                    )
-
-                data = json.loads(body)
-                return self._parse_response(data, latency_ms)
-
-            except httpx.TimeoutException as e:
-                if timeout_retries < self.max_retries_timeout:
-                    timeout_retries += 1
-                    continue
-                raise AnthropicTimeoutError(f"Request timed out after {timeout_retries} retries") from e
-
-    async def _backoff(self, retry_count: int) -> None:
-        """Exponential backoff."""
-        delay = min(2**retry_count + 0.1, 30)
-        await asyncio.sleep(delay)
-
     def _parse_response(self, data: dict[str, Any], latency_ms: int) -> CompletionResult:
         """Parse Anthropic response into CompletionResult."""
+        if not isinstance(data, dict):
+            raise AnthropicError("Invalid provider response: expected an object")
         content_blocks = data.get("content", [])
-        stop_reason = data.get("stop_reason", "end_turn")
+        if not isinstance(content_blocks, list):
+            raise AnthropicError("Invalid provider response: content must be a list")
+        try:
+            stop_reason = _validate_response_text(data.get("stop_reason")) or "missing"
+        except ValueError as exc:
+            raise AnthropicError(f"Invalid provider finish reason: {exc}") from exc
 
         # Extract text content and tool calls
-        text_content = None
+        text_blocks: list[str] = []
         tool_calls: list[ToolCall] = []
 
         for block in content_blocks:
+            if not isinstance(block, dict):
+                raise AnthropicError("Invalid provider response: content block must be an object")
             if block.get("type") == "text":
-                text_content = block.get("text")
+                try:
+                    text = _validate_response_text(block.get("text"))
+                except ValueError as exc:
+                    raise AnthropicError(f"Invalid provider response: {exc}") from exc
+                if text is not None:
+                    text_blocks.append(text)
             elif block.get("type") == "tool_use":
-                tool_calls.append(ToolCall(
-                    id=block.get("id", ""),
-                    name=block.get("name", ""),
-                    arguments=block.get("input", {}),
-                    arguments_raw=json.dumps(block.get("input", {})),
-                    arguments_error=None,
+                tool_calls.append(_make_tool_call(
+                    block.get("id", ""), block.get("name", ""), block.get("input", {}),
+                    encoded_string=False,
                 ))
 
         # Map finish reason
         if stop_reason == "tool_use":
             finish_reason = FinishReason.TOOL_CALLS
-        elif stop_reason == "max_tokens":
+        elif stop_reason in ("max_tokens", "model_context_window_exceeded"):
             finish_reason = FinishReason.LENGTH
-        else:
+        elif stop_reason in ("end_turn", "stop_sequence"):
             finish_reason = FinishReason.STOP
+        else:
+            # Refusals and paused or unknown turns cannot be dispatched as
+            # completed responses. Continuation of server-tool turns is not supported.
+            finish_reason = FinishReason.ERROR
+
+        if tool_calls and finish_reason == FinishReason.STOP:
+            finish_reason = FinishReason.ERROR
 
         # Parse usage
         usage = None
         if "usage" in data:
-            usage_data = data["usage"]
-            usage = Usage(
-                prompt_tokens=usage_data.get("input_tokens", 0),
-                completion_tokens=usage_data.get("output_tokens", 0),
-                total_tokens=usage_data.get("input_tokens", 0) + usage_data.get("output_tokens", 0),
+            usage = _parse_usage(
+                data["usage"], prompt_key="input_tokens", completion_key="output_tokens"
             )
 
         return CompletionResult(
-            content=text_content,
+            content="".join(text_blocks) if text_blocks else None,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             finish_reason_raw=stop_reason,

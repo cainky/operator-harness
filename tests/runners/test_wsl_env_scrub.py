@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -39,10 +40,24 @@ def test_wslenv_forwarded_secret_does_not_leak(ws, monkeypatch):
 def test_wsl_command_still_runs_and_times_out(ws):
     from operator_core.runners.wsl import WSLRunner
 
-    runner = WSLRunner(default_distro())
+    distro = default_distro()
+    runner = WSLRunner(distro)
     ok = runner.run_cmd(["echo", "hello"], ws, timeout_s=60)
     assert ok.stdout.strip() == "hello"
     start = time.monotonic()
-    slow = runner.run_cmd(["sleep", "30"], ws, timeout_s=3)
-    assert slow.error_code == "TIMEOUT"
-    assert time.monotonic() - start < 15
+    pid_file = ws / "timeout.pid"
+    try:
+        slow = runner.run_cmd(
+            ["python3", "-c", "import os,pathlib,time; pathlib.Path('timeout.pid').write_text(str(os.getpid())); time.sleep(30)"],
+            ws,
+            timeout_s=3,
+        )
+        assert slow.error_code == "TIMEOUT"
+        assert time.monotonic() - start < 15
+    finally:
+        if pid_file.exists():
+            subprocess.run(
+                ["wsl.exe", "-d", distro, "--", "kill", "-9", pid_file.read_text()],
+                capture_output=True,
+                timeout=5,
+            )

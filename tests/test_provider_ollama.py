@@ -1,6 +1,7 @@
 """Tests for Ollama LLM provider."""
 
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -25,10 +26,32 @@ from operator_core.provider.ollama import (
 
 
 # Helper to create a mocked client with base_url
+class _MockResponseStream(httpx.AsyncByteStream):
+    def __init__(self, content: bytes):
+        self.content = content
+
+    async def __aiter__(self):
+        if self.content:
+            yield self.content
+
+    async def aclose(self):
+        pass
+
+
 def create_mock_client(handler, base_url: str = "http://localhost:11434") -> httpx.AsyncClient:
-    """Create a mock httpx client with proper base_url."""
+    """Create a mock client whose responses behave like unbuffered network streams."""
+    def streaming_handler(request: httpx.Request) -> httpx.Response:
+        response = handler(request)
+        return httpx.Response(
+            status_code=response.status_code,
+            headers=response.headers,
+            stream=_MockResponseStream(response.content),
+            extensions=response.extensions,
+            request=request,
+        )
+
     return httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
+        transport=httpx.MockTransport(streaming_handler),
         base_url=base_url,
     )
 
@@ -260,6 +283,12 @@ class TestToolCallParsing:
 class TestLegacyFunctionCallParsing:
     """Tests for parsing legacy function_call format."""
 
+    def test_deep_legacy_arguments_are_reported_as_invalid(self):
+        call = {"name": "read_file", "arguments": "[" * 20000 + "0" + "]" * 20000}
+        result = parse_legacy_function_call(call)
+        assert result[0].arguments is None
+        assert result[0].arguments_error
+
     def test_parse_legacy_function_call(self):
         """Should convert function_call to tool_calls."""
         function_call = {
@@ -305,10 +334,10 @@ class TestFinishReasonNormalization:
         assert normalize_finish_reason("content_filter") == FinishReason.ERROR
 
     def test_normalize_unknown(self):
-        """Should default to stop for unknown reasons."""
-        assert normalize_finish_reason("unknown") == FinishReason.STOP
-        assert normalize_finish_reason("") == FinishReason.STOP
-        assert normalize_finish_reason(None) == FinishReason.STOP
+        """Unknown and missing reasons do not establish completion."""
+        assert normalize_finish_reason("unknown") == FinishReason.ERROR
+        assert normalize_finish_reason("") == FinishReason.ERROR
+        assert normalize_finish_reason(None) == FinishReason.ERROR
 
 
 class TestOllamaProviderBasic:
@@ -481,228 +510,67 @@ class TestOllamaProviderHTTP:
         await provider.close()
 
 
-class TestRetryOnRateLimit:
-    """Tests for rate limit retry behavior."""
+@pytest.mark.parametrize("failure,retries", [
+    (429, 2), (500, 1), (503, 1), ("timeout", 1), ("invalid_json", 1),
+])
+async def test_retry_then_success_over_http(failure, retries):
+    calls = 0
 
-    async def test_retry_on_rate_limit(self):
-        """Should retry on 429 rate limit."""
-        call_count = 0
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal call_count
-            call_count += 1
-            if call_count < 3:
-                return httpx.Response(429, text="Rate limited")
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {"message": {"content": "Success"}, "finish_reason": "stop"}
-                    ]
-                },
-            )
-
-        provider = OllamaProvider(max_retries_rate_limit=3)
-        provider._client = create_mock_client(handler)
-
-        result = await provider.chat_completion(
-            messages=[Message(role="user", content="Hi")]
-        )
-
-        assert call_count == 3
-        assert result.content == "Success"
-
-        await provider.close()
-
-    async def test_rate_limit_exhausted(self):
-        """Should raise after max retries."""
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(429, text="Rate limited")
-
-        provider = OllamaProvider(max_retries_rate_limit=2)
-        provider._client = create_mock_client(handler)
-
-        with pytest.raises(OllamaRateLimitError) as exc_info:
-            await provider.chat_completion(messages=[Message(role="user", content="Hi")])
-
-        assert exc_info.value.status_code == 429
-
-        await provider.close()
-
-
-class TestRetryOnServerError:
-    """Tests for server error retry behavior."""
-
-    async def test_retry_on_500(self):
-        """Should retry on 500 server error."""
-        call_count = 0
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal call_count
-            call_count += 1
-            if call_count < 2:
-                return httpx.Response(500, text="Server error")
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {"message": {"content": "OK"}, "finish_reason": "stop"}
-                    ]
-                },
-            )
-
-        provider = OllamaProvider(max_retries_server_error=2)
-        provider._client = create_mock_client(handler)
-
-        result = await provider.chat_completion(
-            messages=[Message(role="user", content="Hi")]
-        )
-
-        assert call_count == 2
-        assert result.content == "OK"
-
-        await provider.close()
-
-    async def test_retry_on_503(self):
-        """Should retry on 503 service unavailable."""
-        call_count = 0
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal call_count
-            call_count += 1
-            if call_count < 2:
-                return httpx.Response(503, text="Service unavailable")
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {"message": {"content": "OK"}, "finish_reason": "stop"}
-                    ]
-                },
-            )
-
-        provider = OllamaProvider(max_retries_server_error=2)
-        provider._client = create_mock_client(handler)
-
-        result = await provider.chat_completion(
-            messages=[Message(role="user", content="Hi")]
-        )
-
-        assert call_count == 2
-
-        await provider.close()
-
-    async def test_server_error_exhausted(self):
-        """Should raise after max server error retries."""
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(502, text="Bad gateway")
-
-        provider = OllamaProvider(max_retries_server_error=1)
-        provider._client = create_mock_client(handler)
-
-        with pytest.raises(OllamaServerError) as exc_info:
-            await provider.chat_completion(messages=[Message(role="user", content="Hi")])
-
-        assert exc_info.value.status_code == 502
-
-        await provider.close()
-
-
-class TestTimeoutHandling:
-    """Tests for timeout handling."""
-
-    async def test_retry_on_timeout(self):
-        """Should retry on timeout."""
-        call_count = 0
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal call_count
-            call_count += 1
-            if call_count < 2:
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= retries:
+            if failure == "timeout":
                 raise httpx.TimeoutException("Timeout")
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {"message": {"content": "OK"}, "finish_reason": "stop"}
-                    ]
-                },
-            )
-
-        provider = OllamaProvider(max_retries_timeout=1)
-        provider._client = create_mock_client(handler)
-
-        result = await provider.chat_completion(
-            messages=[Message(role="user", content="Hi")]
-        )
-
-        assert call_count == 2
-        assert result.content == "OK"
-
-        await provider.close()
-
-    async def test_timeout_exhausted(self):
-        """Should raise after max timeout retries."""
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            raise httpx.TimeoutException("Timeout")
-
-        provider = OllamaProvider(max_retries_timeout=0)
-        provider._client = create_mock_client(handler)
-
-        with pytest.raises(OllamaTimeoutError):
-            await provider.chat_completion(messages=[Message(role="user", content="Hi")])
-
-        await provider.close()
-
-
-class TestInvalidJSONHandling:
-    """Tests for invalid JSON response handling."""
-
-    async def test_retry_on_invalid_json(self):
-        """Should retry on invalid JSON response."""
-        call_count = 0
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal call_count
-            call_count += 1
-            if call_count < 2:
+            if failure == "invalid_json":
                 return httpx.Response(200, content=b"not json")
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {"message": {"content": "OK"}, "finish_reason": "stop"}
-                    ]
-                },
-            )
+            return httpx.Response(failure, text="retry")
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+        })
 
-        provider = OllamaProvider(max_retries_invalid_json=1)
-        provider._client = create_mock_client(handler)
-
-        result = await provider.chat_completion(
-            messages=[Message(role="user", content="Hi")]
-        )
-
-        assert call_count == 2
+    provider = OllamaProvider()
+    provider._client = create_mock_client(handler)
+    provider._backoff = AsyncMock()
+    try:
+        result = await provider.chat_completion(messages=[Message(role="user", content="Hi")])
         assert result.content == "OK"
-
+        assert calls == retries + 1
+        assert provider._backoff.await_count == (retries if isinstance(failure, int) else 0)
+    finally:
         await provider.close()
 
-    async def test_invalid_json_exhausted(self):
-        """Should raise after max invalid JSON retries."""
 
-        def handler(request: httpx.Request) -> httpx.Response:
+@pytest.mark.parametrize("failure,retries,error,status", [
+    (429, 2, OllamaRateLimitError, 429),
+    (502, 1, OllamaServerError, 502),
+    ("timeout", 0, OllamaTimeoutError, None),
+    ("invalid_json", 0, OllamaInvalidJSONError, None),
+])
+async def test_retry_exhaustion_over_http(failure, retries, error, status):
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if failure == "timeout":
+            raise httpx.TimeoutException("Timeout")
+        if failure == "invalid_json":
             return httpx.Response(200, content=b"not json")
+        return httpx.Response(failure, text="failure")
 
-        provider = OllamaProvider(max_retries_invalid_json=0)
-        provider._client = create_mock_client(handler)
-
-        with pytest.raises(OllamaInvalidJSONError):
+    provider = OllamaProvider(
+        max_retries_rate_limit=retries, max_retries_server_error=retries,
+        max_retries_timeout=retries, max_retries_invalid_json=retries,
+    )
+    provider._client = create_mock_client(handler)
+    provider._backoff = AsyncMock()
+    try:
+        with pytest.raises(error) as exc_info:
             await provider.chat_completion(messages=[Message(role="user", content="Hi")])
-
+        assert exc_info.value.status_code == status
+        assert calls == retries + 1
+    finally:
         await provider.close()
 
 

@@ -18,6 +18,8 @@ Trust rules baked into this module:
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
 import ipaddress
 import math
@@ -25,6 +27,7 @@ import re
 import socket
 import threading
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -54,16 +57,40 @@ DECISION_HARD_DENY = "hard_deny"
 DECISION_BUDGET_EXCEEDED = "budget_exceeded"
 
 MICRO = 1_000_000  # USDC has 6 decimals; all money arithmetic is in integer micro-USD
+DNS_LOOKUP_TIMEOUT_S = 10.0
+_DNS_LOOKUP_WORKERS = 4
+_DNS_LOOKUP_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_DNS_LOOKUP_WORKERS, thread_name_prefix="operator-dns"
+)
+_DNS_LOOKUP_SLOTS = threading.BoundedSemaphore(_DNS_LOOKUP_WORKERS)
 
 
 def to_micro(usd: float) -> int:
     """USD -> integer micro-USD (rounded), so 0.01 + 0.02 == 0.03 exactly."""
-    return round(usd * MICRO)
+    # Multiplying a finite but very large float by MICRO can overflow to infinity
+    # before round() sees it. Decimal-from-string keeps the conversion finite and
+    # lets budget checks reject huge quotes instead of crashing the engine.
+    return round(Decimal(str(usd)) * MICRO)
 
 
 def from_micro(micro: int) -> float:
     """Integer micro-USD -> USD, as the canonical float written to run.jsonl."""
     return micro / MICRO
+
+
+def is_finite_usd(value: object) -> bool:
+    """Whether a number is a non-negative USD value representable as a float.
+
+    ``math.isfinite`` converts integers to float and raises ``OverflowError`` for
+    sufficiently large values. Signer and model inputs are untrusted, so treat
+    those as invalid instead of letting validation abort accounting.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
 def sanitize_url(url: str) -> str | None:
@@ -169,10 +196,60 @@ def target_refusal(url: str, resolve: bool, resolver=socket.getaddrinfo) -> str 
         answers = resolver(host, None)
     except OSError:
         return "target hostname does not resolve"
+    if not answers:
+        return "target hostname does not resolve"
     for answer in answers:
         if _is_private_ip(answer[4][0]):
             return "target resolves to a private address"
     return None
+
+
+async def target_refusal_bounded(
+    url: str,
+    *,
+    resolve: bool,
+    resolver=socket.getaddrinfo,
+    timeout_s: float = DNS_LOOKUP_TIMEOUT_S,
+) -> str | None:
+    """Resolve targets under a deadline without consuming the shared async pool.
+
+    Resolver calls cannot be stopped once the OS lookup is in progress. Keep them
+    in a dedicated pool and admit at most one lookup per worker, so timed-out DNS
+    cannot queue unbounded work or starve unrelated ``asyncio.to_thread`` tasks.
+    """
+    if not resolve:
+        return target_refusal(url, resolve=False, resolver=resolver)
+    if not _DNS_LOOKUP_SLOTS.acquire(blocking=False):
+        return "target hostname resolution capacity is exhausted"
+
+    release_lock = threading.Lock()
+    released = False
+
+    def release_slot() -> None:
+        nonlocal released
+        with release_lock:
+            if not released:
+                released = True
+                _DNS_LOOKUP_SLOTS.release()
+
+    def lookup() -> str | None:
+        try:
+            return target_refusal(url, resolve=True, resolver=resolver)
+        finally:
+            release_slot()
+
+    try:
+        worker = _DNS_LOOKUP_EXECUTOR.submit(lookup)
+    except RuntimeError:
+        release_slot()
+        return "target hostname resolution is unavailable"
+    worker.add_done_callback(lambda done: release_slot() if done.cancelled() else None)
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(worker), timeout=timeout_s)
+    except TimeoutError:
+        return "target hostname resolution timed out"
+    except Exception:
+        return "target hostname resolution failed"
 
 
 @dataclass(frozen=True)
@@ -209,7 +286,13 @@ class PaymentResult(ToolResult):
 
 @runtime_checkable
 class SignerBackend(Protocol):
-    """Everything the engine needs from a wallet. Keys never cross this boundary."""
+    """Everything the engine needs from a wallet. Keys never cross this boundary.
+
+    A resource-owning backend may also define a synchronous ``close()`` method.
+    Backends that need explicit cleanup confirmation set
+    ``close_requires_confirmation = True`` and return exactly ``True`` on success.
+    An unconfirmed close may be retried and must be safe to call again.
+    """
 
     def quote(self, url: str) -> Quote:
         """Pre-flight: price and verdict for a (sanitized) URL. Spends nothing."""
@@ -233,6 +316,13 @@ class SignerBackend(Protocol):
     The engine then resolves DNS and refuses private targets before calling quote()."""
 
 
+def signer_cleanup_confirmed(signer: object, result: object) -> bool:
+    """Accept conventional None closes only when explicit confirmation is not required."""
+    return result is True or (
+        result is None and getattr(signer, "close_requires_confirmation", False) is not True
+    )
+
+
 @dataclass
 class MockLedgerSigner:
     """In-memory signer for development and tests. Holds no keys and moves no money.
@@ -254,7 +344,7 @@ class MockLedgerSigner:
     makes_network_requests: bool = False
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.cap_usd) or self.cap_usd < 0:
+        if not is_finite_usd(self.cap_usd):
             raise ValueError("cap_usd must be a finite, non-negative number")
         self._spent_micro = 0
         self._seq = 0
@@ -283,19 +373,35 @@ class MockLedgerSigner:
 
     def authorize_and_pay(self, quote: Quote) -> PayOutcome:
         with self._lock:
+            # The engine validates quotes before reaching the signer, but the
+            # backend owns an independent cap. Reject malformed direct calls
+            # here as well so negative prices cannot decrement the ledger and
+            # replenish that cap.
+            if (
+                not isinstance(quote, Quote)
+                or quote.verdict not in (VERDICT_OK, VERDICT_CAUTION, VERDICT_DO_NOT_PAY)
+                or not is_finite_usd(quote.quoted_usd)
+                or not isinstance(quote.pay_to, str) or not quote.pay_to
+                or not isinstance(quote.network, str) or not quote.network
+                or not isinstance(quote.url, str)
+            ):
+                return PayOutcome(STATUS_FAILED, error="signer refused: malformed quote")
             if quote.verdict == VERDICT_DO_NOT_PAY or quote.pay_to in self.blocked_pay_to:
                 return PayOutcome(STATUS_FAILED, error="signer refused: do_not_pay")
             # The quote is pinned: sign only if the seller's challenge still matches it.
             host = self._host(quote.url)
-            demanded = to_micro(self.pay_time_prices.get(host, quote.quoted_usd))
-            if demanded > to_micro(quote.quoted_usd):
+            demanded_usd = self.pay_time_prices.get(host, quote.quoted_usd)
+            if not is_finite_usd(demanded_usd):
+                return PayOutcome(STATUS_FAILED, error="challenge changed: invalid price")
+            quoted_micro = to_micro(quote.quoted_usd)
+            if to_micro(demanded_usd) > quoted_micro:
                 return PayOutcome(STATUS_FAILED, error="challenge changed: price above quote")
             if self.pay_time_pay_to.get(host, quote.pay_to) != quote.pay_to:
                 return PayOutcome(STATUS_FAILED, error="challenge changed: pay_to differs")
-            if self._spent_micro + to_micro(quote.quoted_usd) > to_micro(self.cap_usd):
+            if self._spent_micro + quoted_micro > to_micro(self.cap_usd):
                 return PayOutcome(STATUS_FAILED, error="signer cap exceeded")
             self._seq += 1
-            self._spent_micro += to_micro(quote.quoted_usd)
+            self._spent_micro += quoted_micro
             digest = hashlib.sha256(f"{quote.url}|{self._seq}".encode()).hexdigest()[:16]
             return PayOutcome(
                 STATUS_MOCK, settled_usd=quote.quoted_usd, tx_hash=f"mock_tx_{digest}"

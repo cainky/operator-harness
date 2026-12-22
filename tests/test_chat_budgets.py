@@ -13,6 +13,109 @@ from operator_core.chat.errors import BudgetExceededError
 from operator_core.chat.session import SessionState
 
 
+@pytest.mark.parametrize("budget_type,field", [
+    (RequestBudget, "max_prompt_bytes"), (RequestBudget, "max_response_tokens"),
+    (SessionBudget, "max_total_tokens"), (SessionBudget, "max_turns"),
+    (ProviderBudget, "max_total_tokens"), (ProviderBudget, "warn_at_tokens"),
+])
+@pytest.mark.parametrize("value", [-1, True, 1.5, float("nan"), float("inf")])
+def test_budget_limits_reject_invalid_values(budget_type, field, value):
+    with pytest.raises(ValueError, match=field):
+        budget_type(**{field: value})
+
+
+def test_zero_limits_are_supported_except_response_tokens():
+    RequestBudget(max_prompt_bytes=0)
+    SessionBudget(max_total_tokens=0, max_turns=0)
+    ProviderBudget(max_total_tokens=0, warn_at_tokens=0)
+    with pytest.raises(ValueError, match="max_response_tokens"):
+        RequestBudget(max_response_tokens=0)
+
+
+def test_falsy_budget_instances_are_not_replaced_or_skipped():
+    class FalsyRequest(RequestBudget):
+        def __bool__(self):
+            return False
+
+    class FalsySession(SessionBudget):
+        def __bool__(self):
+            return False
+
+    class FalsyProvider(ProviderBudget):
+        def __bool__(self):
+            return False
+
+    request = FalsyRequest(max_prompt_bytes=0)
+    session = FalsySession(max_turns=0)
+    provider = FalsyProvider(max_total_tokens=0)
+    policy = BudgetPolicy(request_budget=request, session_budget=session,
+                          provider_budgets={"openai": provider})
+    assert policy.request is request
+    assert policy.session is session
+    with pytest.raises(BudgetExceededError):
+        policy.check_request(1)
+    with pytest.raises(BudgetExceededError):
+        policy.check_session(SessionState(session_id="test"))
+    with pytest.raises(BudgetExceededError):
+        policy.check_provider("openai", planned_tokens=1)
+
+
+def test_provider_budget_mapping_is_copied():
+    budgets = {"openai": ProviderBudget(max_total_tokens=0)}
+    policy = BudgetPolicy(provider_budgets=budgets)
+    budgets.clear()
+    with pytest.raises(BudgetExceededError):
+        policy.check_provider("openai", planned_tokens=1)
+
+
+def test_subclass_cannot_skip_budget_validation():
+    from operator_core.chat.errors import ChatError
+
+    class UncheckedProvider(ProviderBudget):
+        def _validate(self):
+            pass
+
+    with pytest.raises(ChatError, match="budget configuration is invalid"):
+        BudgetPolicy(provider_budgets={"openai": UncheckedProvider(max_total_tokens=float("nan"))})
+
+
+@pytest.mark.parametrize("source", ["one", "all"])
+def test_usage_views_cannot_modify_accounting(source):
+    policy = BudgetPolicy(provider_budgets={
+        "openai": ProviderBudget(max_total_tokens=100, warn_at_tokens=90),
+    })
+    policy.record_usage("openai", 40, 40)
+    view = policy.get_provider_usage("openai") if source == "one" else policy.get_all_usage()["openai"]
+    view.prompt_tokens = view.completion_tokens = 0
+    with pytest.raises(BudgetExceededError):
+        policy.check_provider("openai", planned_tokens=20)
+    assert policy.get_provider_usage("openai").total_tokens == 80
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5, float("nan"), float("inf")])
+def test_usage_and_reservation_counts_reject_invalid_values(value):
+    policy = BudgetPolicy()
+    with pytest.raises(ValueError):
+        policy.record_usage("openai", value, 0)
+    with pytest.raises(ValueError):
+        policy.check_provider("openai", planned_tokens=value)
+    with pytest.raises(ValueError):
+        policy.release_provider("openai", planned_tokens=value)
+
+
+def test_reservation_cannot_release_more_than_is_held():
+    policy = BudgetPolicy(provider_budgets={
+        "openai": ProviderBudget(max_total_tokens=100, warn_at_tokens=90),
+    })
+    policy.reserve_provider("openai", 80)
+    with pytest.raises(ValueError, match="reservation"):
+        policy.release_provider("openai", 81)
+    with pytest.raises(BudgetExceededError):
+        policy.reserve_provider("openai", 20)
+    policy.release_provider("openai", 80)
+    assert "openai" not in policy._reserved_tokens
+
+
 class TestRequestBudget:
     """Test per-request budget enforcement."""
 

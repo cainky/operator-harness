@@ -9,7 +9,7 @@ from operator_core.chat.context import (
     prune_messages,
 )
 from operator_core.chat.errors import ContextOverflowError
-from operator_core.provider import Message
+from operator_core.provider import Message, ToolCall
 
 
 class TestTokenEstimation:
@@ -43,6 +43,14 @@ class TestTokenEstimation:
         # Should include ~4 token overhead + content
         assert result > estimate_tokens("hi")
 
+    def test_tool_arguments_contribute_to_budget(self):
+        call = ToolCall(id="call", name="write_file", arguments={"content": "x" * 4000},
+                        arguments_raw="{}")
+        message = Message(role="assistant", tool_calls=[call])
+        assert estimate_message_tokens(message) >= estimate_tokens("x" * 4000)
+        with pytest.raises(ContextOverflowError):
+            prune_messages([message], max_tokens=100)
+
     def test_messages_tokens_sums_correctly(self):
         msgs = [
             Message(role="user", content="hello"),
@@ -55,6 +63,44 @@ class TestTokenEstimation:
 
 class TestPruneMessages:
     """Test deterministic context pruning."""
+
+    def test_message_limit_does_not_keep_an_answer_without_its_question(self):
+        messages = [
+            Message(role="user", content="question 1"),
+            Message(role="assistant", content="answer 1"),
+            Message(role="user", content="question 2"),
+            Message(role="assistant", content="answer 2"),
+            Message(role="user", content="question 3"),
+        ]
+
+        result = prune_messages(messages, max_messages=4)
+
+        assert [message.content for message in result] == ["question 2", "answer 2", "question 3"]
+
+    def test_token_limit_does_not_keep_an_answer_without_its_question(self):
+        messages = [
+            Message(role="user", content="x" * 1000),
+            Message(role="assistant", content="answer 1"),
+            Message(role="user", content="question 2"),
+        ]
+        budget = estimate_messages_tokens(messages[1:])
+
+        result = prune_messages(messages, max_tokens=budget)
+
+        assert [message.content for message in result] == ["question 2"]
+
+    def test_pruning_does_not_leave_a_tool_result_without_its_call(self):
+        call = ToolCall(id="call", name="read_file", arguments={}, arguments_raw="{}")
+        messages = [
+            Message(role="user", content="question 1"),
+            Message(role="assistant", tool_calls=[call]),
+            Message(role="tool", content="result", tool_call_id="call"),
+            Message(role="user", content="question 2"),
+        ]
+
+        result = prune_messages(messages, max_messages=2)
+
+        assert [message.content for message in result] == ["question 2"]
 
     def test_empty_list(self):
         assert prune_messages([]) == []

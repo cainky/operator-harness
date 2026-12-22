@@ -4,17 +4,43 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
+from operator_core._async_cleanup import await_cleanup
 from operator_core.chat.errors import ChatError, SessionCapacityError
 from operator_core.provider import Message
 
 logger = logging.getLogger(__name__)
 MAX_SESSION_ID_LENGTH = 256
+
+
+def _validate_optional_session_id(session_id: str | None, *, required: bool = False) -> None:
+    if session_id is None and not required:
+        return
+    if not isinstance(session_id, str) or not session_id or len(session_id) > MAX_SESSION_ID_LENGTH:
+        raise ChatError(
+            f"session_id must be a non-empty string of at most {MAX_SESSION_ID_LENGTH} characters",
+            code="INVALID_ARGS",
+        )
+    try:
+        session_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ChatError("session_id must be valid Unicode text", code="INVALID_ARGS") from exc
+
+
+async def _finish_despite_cancellation(awaitable):
+    """Finish bookkeeping cleanup before propagating repeated cancellation."""
+    result, error, cancelled = await await_cleanup(awaitable)
+    if error is not None:
+        raise error
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 @dataclass
@@ -60,14 +86,18 @@ class SessionStore:
     Different sessions run fully concurrently.
 
     Bounds:
-        max_sessions: hard cap on stored sessions (default 200).
+        max_sessions: non-negative integer cap on stored sessions (default 200).
         session_ttl_s: seconds of inactivity before a session is eligible
-            for eviction (default 86400 = 24h).
+            for eviction; finite and non-negative (default 86400 = 24h).
 
     Eviction is opportunistic (runs inside get_or_create under _store_lock):
         1. Remove all sessions past TTL.
         2. If still over max_sessions, evict LRU by last_active_at.
         3. Ties broken by session_id for determinism.
+
+    Reducing max_sessions evicts the oldest idle sessions immediately. If active
+    sessions prevent the reduction, the change is rejected without eviction.
+    Change configuration on the same event loop as session operations.
     """
 
     def __init__(
@@ -85,6 +115,36 @@ class SessionStore:
         self.session_ttl_s = session_ttl_s
         self.evictions_total = 0
 
+    @property
+    def max_sessions(self) -> int:
+        return self._max_sessions
+
+    @max_sessions.setter
+    def max_sessions(self, value: int) -> None:
+        if type(value) is not int or value < 0:
+            raise ValueError("max_sessions must be a non-negative integer")
+        excess = len(self._sessions) - value
+        if excess > 0:
+            idle = self._idle_sessions_by_lru()
+            if len(idle) < excess:
+                raise ValueError("max_sessions cannot be lower than the number of active sessions")
+            for sid in idle[:excess]:
+                self._remove_session(sid)
+            self.evictions_total += excess
+            logger.info("Session cleanup: evicted %d sessions", excess)
+        self._max_sessions = value
+
+    @property
+    def session_ttl_s(self) -> float:
+        return self._session_ttl_s
+
+    @session_ttl_s.setter
+    def session_ttl_s(self, value: float) -> None:
+        if (type(value) not in (int, float) or value < 0 or
+                (isinstance(value, float) and not math.isfinite(value))):
+            raise ValueError("session_ttl_s must be a finite non-negative number")
+        self._session_ttl_s = value
+
     async def get_or_create(
         self, session_id: str | None = None
     ) -> tuple[SessionState, asyncio.Lock]:
@@ -94,13 +154,7 @@ class SessionStore:
         should use ``locked_session()``, which also registers queued waiters so reset
         cannot detach their session while they wait for the lock.
         """
-        if session_id is not None and (
-            not isinstance(session_id, str) or len(session_id) > MAX_SESSION_ID_LENGTH
-        ):
-            raise ChatError(
-                f"session_id must be a string of at most {MAX_SESSION_ID_LENGTH} characters",
-                code="INVALID_ARGS",
-            )
+        _validate_optional_session_id(session_id)
 
         while True:
             async with self._store_lock:
@@ -112,10 +166,15 @@ class SessionStore:
     def _get_or_create_unlocked(
         self, session_id: str | None
     ) -> tuple[SessionState, asyncio.Lock]:
+        now = time.time()
+        if session_id and session_id in self._sessions:
+            session = self._sessions[session_id]
+            if self._busy(session_id) or not (now - session.last_active_at > self.session_ttl_s):
+                return session, self._locks[session_id]
+
+        self._cleanup_unlocked(now=now, making_room=True)
         if session_id and session_id in self._sessions:
             return self._sessions[session_id], self._locks[session_id]
-
-        self._cleanup_unlocked(making_room=True)
         if len(self._sessions) >= self.max_sessions:
             raise SessionCapacityError(self.max_sessions)
 
@@ -135,13 +194,7 @@ class SessionStore:
         waits for every current holder and queued waiter, preventing it from
         removing a lock that another request has already obtained.
         """
-        if session_id is not None and (
-            not isinstance(session_id, str) or len(session_id) > MAX_SESSION_ID_LENGTH
-        ):
-            raise ChatError(
-                f"session_id must be a string of at most {MAX_SESSION_ID_LENGTH} characters",
-                code="INVALID_ARGS",
-            )
+        _validate_optional_session_id(session_id)
 
         while True:
             async with self._store_lock:
@@ -160,41 +213,39 @@ class SessionStore:
             async with lock:
                 yield session
         finally:
-            async with self._store_lock:
-                active = self._active_leases[sid] - 1
-                if active == 0:
-                    del self._active_leases[sid]
-                    self._lease_idle_events.pop(sid).set()
-                else:
-                    self._active_leases[sid] = active
+            async def release_lease() -> None:
+                async with self._store_lock:
+                    active = self._active_leases[sid] - 1
+                    if active == 0:
+                        del self._active_leases[sid]
+                        self._lease_idle_events.pop(sid).set()
+                    else:
+                        self._active_leases[sid] = active
+
+            await _finish_despite_cancellation(release_lease())
 
     async def delete(self, session_id: str) -> bool:
         """Delete a session and its lock. Returns True if it existed."""
-        if (
-            not isinstance(session_id, str)
-            or not session_id
-            or len(session_id) > MAX_SESSION_ID_LENGTH
-        ):
-            raise ChatError(
-                f"session_id must be a non-empty string of at most {MAX_SESSION_ID_LENGTH} characters",
-                code="INVALID_ARGS",
-            )
+        _validate_optional_session_id(session_id, required=True)
 
         async with self._store_lock:
-            lock = self._locks.get(session_id)
-            if lock is None or session_id not in self._sessions:
+            original = self._sessions.get(session_id)
+            if original is None:
                 return False
-            if session_id in self._deleting:
-                deletion = self._deleting[session_id]
-                already_deleting = True
-            else:
-                deletion = asyncio.Event()
-                self._deleting[session_id] = deletion
-                already_deleting = False
 
-        if already_deleting:
+        while True:
+            async with self._store_lock:
+                if self._sessions.get(session_id) is not original:
+                    return False
+                lock = self._locks.get(session_id)
+                if lock is None:
+                    return False
+                deletion = self._deleting.get(session_id)
+                if deletion is None:
+                    deletion = asyncio.Event()
+                    self._deleting[session_id] = deletion
+                    break
             await deletion.wait()
-            return False
 
         try:
             while True:
@@ -216,10 +267,13 @@ class SessionStore:
                     self._locks.pop(session_id, None)
                     return True
         finally:
-            async with self._store_lock:
-                if self._deleting.get(session_id) is deletion:
-                    self._deleting.pop(session_id, None)
-                    deletion.set()
+            async def finish_delete() -> None:
+                async with self._store_lock:
+                    if self._deleting.get(session_id) is deletion:
+                        self._deleting.pop(session_id, None)
+                        deletion.set()
+
+            await _finish_despite_cancellation(finish_delete())
 
     async def cleanup(self, now: float | None = None) -> int:
         """Run eviction under store lock. Returns number of sessions evicted."""
@@ -238,7 +292,8 @@ class SessionStore:
             making_room: If True, reserve 1 slot for an incoming session
                 (used by get_or_create before adding a new session).
         """
-        now = now or time.time()
+        if now is None:
+            now = time.time()
         evicted = 0
 
         # Phase 1: TTL eviction
@@ -251,8 +306,7 @@ class SessionStore:
             if (now - s.last_active_at) > self.session_ttl_s and not self._busy(sid)
         ]
         for sid in expired:
-            del self._sessions[sid]
-            self._locks.pop(sid, None)
+            self._remove_session(sid)
             evicted += 1
 
         # Phase 2: LRU eviction if still over capacity
@@ -261,13 +315,8 @@ class SessionStore:
         overage = len(self._sessions) - target
         if overage > 0:
             # Sort by (last_active_at, session_id) for deterministic LRU
-            by_lru = sorted(
-                ((sid, st) for sid, st in self._sessions.items() if not self._busy(sid)),
-                key=lambda item: (item[1].last_active_at, item[0]),
-            )
-            for sid, _ in by_lru[:overage]:
-                del self._sessions[sid]
-                self._locks.pop(sid, None)
+            for sid in self._idle_sessions_by_lru()[:overage]:
+                self._remove_session(sid)
                 evicted += 1
 
         if evicted:
@@ -275,6 +324,16 @@ class SessionStore:
             logger.info("Session cleanup: evicted %d sessions", evicted)
 
         return evicted
+
+    def _remove_session(self, session_id: str) -> None:
+        del self._sessions[session_id]
+        self._locks.pop(session_id, None)
+
+    def _idle_sessions_by_lru(self) -> list[str]:
+        return sorted(
+            (sid for sid in self._sessions if not self._busy(sid)),
+            key=lambda sid: (self._sessions[sid].last_active_at, sid),
+        )
 
     def _busy(self, session_id: str) -> bool:
         lock = self._locks.get(session_id)

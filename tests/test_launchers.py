@@ -43,9 +43,9 @@ OK = CommandCategory.ALLOWLISTED
     (["npm", "exec", "-c", "whoami"], DANGER),
     (["npm", "exec", "--", "bash", "-c", "x"], DANGER),
     (["uv", "run", "git", "push", "--force"], DANGER),
-    # unknown programs through a launcher prompt like any unknown program
+        # Ephemeral package runners prompt before running unknown package tools.
     (["uv", "run", "mytool"], UNKNOWN),
-    (["npx", "-y", "rimraf", "/"], UNKNOWN),
+        (["npx", "-y", "rimraf", "/"], DANGER),
     # ordinary use is unchanged
     (["uv", "run", "pytest", "-q"], OK),
     (["uv", "run", "--with", "pytest-xdist", "pytest"], OK),
@@ -57,7 +57,7 @@ OK = CommandCategory.ALLOWLISTED
     (["uv", "run"], OK),
     (["npm", "test"], OK),
     (["npm", "run", "build"], OK),
-    (["npx", "tsc", "--noEmit"], UNKNOWN),
+        (["npx", "tsc", "--noEmit"], DANGER),
 ])
 def test_launched_command_is_classified(argv, expected):
     assert classify_command(argv).category == expected, (argv, classify_command(argv))

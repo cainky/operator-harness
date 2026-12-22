@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from operator_core.chat.errors import BudgetExceededError, ChatError
 from operator_core.chat.runtime import ChatRuntime
-from operator_core.chat.session import MAX_SESSION_ID_LENGTH
+from operator_core.chat.session import MAX_SESSION_ID_LENGTH, _validate_optional_session_id
 
 # Tool schemas for MCP tools/list response
 TOOL_SCHEMAS = [
@@ -33,6 +33,8 @@ TOOL_SCHEMAS = [
                 },
                 "session_id": {
                     "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SESSION_ID_LENGTH,
                     "description": (
                         "Session ID for conversation continuity. "
                         "Omit to start a new session."
@@ -62,6 +64,8 @@ TOOL_SCHEMAS = [
             "properties": {
                 "session_id": {
                     "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SESSION_ID_LENGTH,
                     "description": "The session ID to reset.",
                 },
             },
@@ -98,8 +102,13 @@ async def handle_ask_model(runtime: ChatRuntime, arguments: dict) -> dict:
             temperature=arguments.get("temperature", 0.0),
             max_tokens=arguments.get("max_tokens"),
         )
+        content = [{"type": "text", "text": result.text}]
+        if result.finish_reason == "length":
+            content.insert(0, {"type": "text", "text": (
+                "Response was truncated. Try asking for a shorter answer."
+            )})
         return {
-            "content": [{"type": "text", "text": result.text}],
+            "content": content,
             "metadata": result.to_dict(),
         }
     except BudgetExceededError as exc:
@@ -118,22 +127,12 @@ async def handle_ask_model(runtime: ChatRuntime, arguments: dict) -> dict:
 
 async def handle_chat_reset(runtime: ChatRuntime, arguments: dict) -> dict:
     """Handle chat_reset tool call."""
-    session_id = arguments.get("session_id", "")
-    if not isinstance(session_id, str) or not session_id:
-        return {
-            "isError": True,
-            "content": [{"type": "text", "text": "session_id must be a non-empty string"}],
-        }
-    if len(session_id) > MAX_SESSION_ID_LENGTH:
-        return {
-            "isError": True,
-            "content": [{
-                "type": "text",
-                "text": f"session_id exceeds {MAX_SESSION_ID_LENGTH} characters",
-            }],
-        }
-
-    deleted = await runtime.reset_session(session_id)
+    session_id = arguments.get("session_id")
+    try:
+        _validate_optional_session_id(session_id, required=True)
+        deleted = await runtime.reset_session(session_id)
+    except ChatError as exc:
+        return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
     if deleted:
         return {"content": [{"type": "text", "text": f"Session {session_id} reset."}]}
     return {

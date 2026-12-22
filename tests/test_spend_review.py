@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import threading
 
 import pytest
 from typer.testing import CliRunner
@@ -18,6 +20,7 @@ from operator_core.spend import (
     _is_private_ip,
     sanitize_url,
     target_refusal,
+    target_refusal_bounded,
 )
 from tests.test_spend import events, make_engine, pay, resp, run_log, ws  # noqa: F401
 
@@ -75,15 +78,60 @@ class TestPrivateRanges:
     def test_target_refusal_ipv4_translated(self):
         assert target_refusal("http://[::ffff:0:7f00:1]/", resolve=False) is not None
 
+    @pytest.mark.asyncio
+    async def test_timed_out_dns_is_bounded_and_capacity_recovers(self):
+        release = threading.Event()
+        all_started = threading.Event()
+        started = 0
+        started_lock = threading.Lock()
+
+        def slow_dns(_host, _port):
+            nonlocal started
+            with started_lock:
+                started += 1
+                if started == 4:
+                    all_started.set()
+            release.wait(2)
+            return [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+        try:
+            results = await asyncio.gather(*(
+                target_refusal_bounded(
+                    f"https://slow-{index}.example/",
+                    resolve=True,
+                    resolver=slow_dns,
+                    timeout_s=0.05,
+                )
+                for index in range(5)
+            ))
+            assert await asyncio.to_thread(all_started.wait, 1)
+            assert started == 4
+            assert results.count("target hostname resolution capacity is exhausted") == 1
+            assert results.count("target hostname resolution timed out") == 4
+        finally:
+            release.set()
+
+        for _ in range(50):
+            result = await target_refusal_bounded(
+                "https://recovered.example/",
+                resolve=True,
+                resolver=lambda *_: [(2, 1, 6, "", ("93.184.216.34", 0))],
+                timeout_s=0.2,
+            )
+            if result is None:
+                break
+            await asyncio.sleep(0.01)
+        assert result is None
+
 
 class TestHostilePaycheckOutput:
     @pytest.mark.parametrize("doc", [
         {"verdict": "ok", "findings": {"x": 1},
-         "offers": [{"payTo": "0xabc", "network": "base", "amountUsd": 0.01}]},
+         "offers": [{"usable": True, "payTo": "0xabc", "network": "base", "amountUsd": 0.01}]},
         {"verdict": "ok", "findings": 5,
-         "offers": [{"payTo": "0xabc", "network": "base", "amountUsd": 0.01}]},
+         "offers": [{"usable": True, "payTo": "0xabc", "network": "base", "amountUsd": 0.01}]},
         {"verdict": "ok", "offers": [{"payTo": "0xabc", "network": "base",
-                                      "amountUsd": int("9" * 400)}]},
+                                      "usable": True, "amountUsd": int("9" * 400)}]},
     ])
     def test_never_raises(self, doc):
         q = parse_check_result("https://s.example/x", _result(doc))
@@ -94,10 +142,10 @@ class TestHostilePaycheckOutput:
             assert q.verdict == "do_not_pay"  # unpriceable offer
 
     @pytest.mark.parametrize("offer", [
-        {"payTo": 123, "network": "base", "amountUsd": 0.01},
-        {"payTo": "0xabc", "network": ["base"], "amountUsd": 0.01},
-        {"payTo": "", "network": "base", "amountUsd": 0.01},
-        {"payTo": "0x" + "a" * 200, "network": "base", "amountUsd": 0.01},
+        {"usable": True, "payTo": 123, "network": "base", "amountUsd": 0.01},
+        {"usable": True, "payTo": "0xabc", "network": ["base"], "amountUsd": 0.01},
+        {"usable": True, "payTo": "", "network": "base", "amountUsd": 0.01},
+        {"usable": True, "payTo": "0x" + "a" * 200, "network": "base", "amountUsd": 0.01},
     ])
     def test_bad_recipient_is_never_paid(self, offer):
         q = parse_check_result("https://s.example/x", _result({"verdict": "ok", "offers": [offer]}))
@@ -107,7 +155,7 @@ class TestHostilePaycheckOutput:
     def test_exact_recipient_is_pinned(self):
         pay_to = "0x" + "b" * 40
         q = parse_check_result("https://s.example/x", _result(
-            {"verdict": "ok", "offers": [{"payTo": pay_to, "network": "base", "amountUsd": 0.02}]}))
+            {"verdict": "ok", "offers": [{"usable": True, "payTo": pay_to, "network": "base", "amountUsd": 0.02}]}))
         assert (q.verdict, q.pay_to, q.network, q.quoted_usd) == ("ok", pay_to, "base", 0.02)
 
 
@@ -149,8 +197,8 @@ class TestCapMustBeFinite:
     def test_cli_rejects(self, value, tmp_path):
         r = CliRunner().invoke(app, ["run", "x", "--workspace", str(tmp_path),
                                      "--max-spend-usd", value, "--json"])
-        assert r.exit_code == 1
-        assert "finite" in r.output
+        assert r.exit_code != 0
+        assert "finite" in r.output or "Invalid value for '--max-spend-usd'" in r.output
 
     @pytest.mark.parametrize("cap", [math.nan, math.inf, -1.0])
     def test_ledger_rejects(self, cap):

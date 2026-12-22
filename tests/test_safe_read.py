@@ -108,7 +108,9 @@ def _sandbox(tmp_path):
     from operator_core.mcp.sandbox import SandboxManager
 
     with mpatch("operator_core.mcp.sandbox.DockerRunner"):
-        return SandboxManager(workspace=tmp_path / "ws")
+        sandbox = SandboxManager(workspace=tmp_path / "ws")
+    sandbox._runner._container_id = None
+    return sandbox
 
 
 def test_sandbox_read_refuses_huge_file(tmp_path):

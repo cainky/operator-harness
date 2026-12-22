@@ -20,7 +20,16 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from operator_core._json_values import validate_json_values
+
 _FENCE = "```"
+
+
+def validate_text_tool_fallback(value: object) -> str:
+    """Reject unsupported modes instead of silently changing fallback behavior."""
+    if not isinstance(value, str) or value not in ("off", "on", "auto"):
+        raise ValueError("text_tool_fallback must be off, on, or auto")
+    return value
 
 
 def _fenced_json_blocks(text: str) -> list[str]:
@@ -126,6 +135,8 @@ def parse_tool_call_from_text(text: str) -> TextToolParseResult:
             ok=False,
             error=f"invalid_json:{e.msg}:{e.pos}"
         )
+    except (ValueError, RecursionError):
+        return TextToolParseResult(ok=False, error="invalid_json:unparseable_value")
 
     if not isinstance(obj, dict):
         return TextToolParseResult(
@@ -148,6 +159,13 @@ def parse_tool_call_from_text(text: str) -> TextToolParseResult:
             ok=False,
             error=f"arguments_not_object:{type(args).__name__}"
         )
+
+    try:
+        validate_json_values([name, args])
+        # The engine will serialize these arguments into tool-call history.
+        json.dumps(args, ensure_ascii=True)
+    except (ValueError, RecursionError):
+        return TextToolParseResult(ok=False, error="invalid_json:invalid_value")
 
     return TextToolParseResult(
         ok=True,

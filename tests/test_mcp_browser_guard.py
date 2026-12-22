@@ -100,6 +100,26 @@ def test_host_name_parsing():
     assert _host_name("LocalHost:1") == "localhost"
     assert _host_name("127.0.0.1") == "127.0.0.1"
     assert _host_name("") == ""
+    for malformed in (
+        "[localhost]attacker.example",
+        "[::1]junk",
+        "[::1]:",
+        "[::1]:999999",
+        "[127.0.0.1]:80",
+        "localhost:999999",
+        "localhost:999999999999999999999999999",
+        "::1",
+    ):
+        assert _host_name(malformed) == ""
+
+
+@pytest.mark.parametrize("host", ["[localhost]attacker.example", "[::1]junk"])
+def test_malformed_allowlisted_host_is_refused(host):
+    rt = _runtime()
+    c = _client(rt, allowed_hosts=LOOPBACK_HOSTS)
+    r = c.post("/mcp", json=CALL, headers={"Host": host})
+    assert r.status_code == 403
+    rt.ask.assert_not_called()
 
 
 # --- CLI ---------------------------------------------------------------------

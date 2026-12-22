@@ -15,22 +15,27 @@ import hashlib
 import logging
 import math
 import os
-import stat as stat_module
+import threading
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
+from operator_core._async_cleanup import await_cleanup, run_owned_sync
 from operator_core.path_jail import PathJailError, validate_path
 from operator_core.policy.engine import Mode, PolicyDecision, PolicyEngine
 from operator_core.redaction import Redactor
+from operator_core.runners.base import normalize_command_result, redact_command_result
 from operator_core.runners.docker.runner import DockerRunner
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
 from operator_core.tools._anchored_fs import anchored_path
 from operator_core.tools._safe_read import FileTooLargeError
+from operator_core.tools.command import CmdResult
 from operator_core.tools.filesystem import (
     MAX_LIST_ENTRIES,
     MAX_LIST_SCAN_ENTRIES,
     MAX_PATCH_FILE_BYTES,
+    list_dir,
+    read_file,
 )
 from operator_core.workspace_guard import dangerous_workspace_reason
 
@@ -119,10 +124,38 @@ class SandboxManager:
             pids_limit=pids_limit,
         )
         self._lock = asyncio.Lock()
+        self._cleanup_unknown = False
 
-    def close(self) -> None:
-        """Destroy the Docker container."""
-        self._runner.close()
+    def close(self) -> bool:
+        """Destroy the Docker container and report whether removal was confirmed."""
+        return self._runner.close() is True and not self._cleanup_unknown
+
+    async def _workspace_available(self) -> bool:
+        """Require the workspace bind mount to be detached before host-side access."""
+        if self._cleanup_unknown:
+            return False
+        if self._runner._container_id is None:
+            return True
+        removed, error, cancelled = await await_cleanup(
+            asyncio.to_thread(self._runner.cleanup_container)
+        )
+        if cancelled:
+            raise asyncio.CancelledError
+        if error is not None:
+            logger.warning("Container cleanup failed: %s", type(error).__name__)
+            return False
+        return removed is True and self._runner._container_id is None
+
+    def _record_command_result(self, value: object) -> CmdResult:
+        """Keep unknown cleanup failures quarantined while the manager is alive."""
+        result = normalize_command_result(value)
+        if getattr(self._runner, "_client_cleanup_failed", False) is True or (
+            result.error_code == "INVALID_RUNNER_RESULT"
+        ) or (
+            result.error_code == "KILL_FAILED" and self._runner._container_id is None
+        ):
+            self._cleanup_unknown = True
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +187,20 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
             return _mcp_error(f"cmd[{i}] must not contain a NUL byte")
         if len(item) > MAX_CMD_ITEM_LEN:
             return _mcp_error(f"cmd[{i}] exceeds max length ({MAX_CMD_ITEM_LEN})")
+        try:
+            item.encode("utf-8")
+        except UnicodeEncodeError:
+            return _mcp_error(f"cmd[{i}] must be valid Unicode text")
+
+    cwd = arguments.get("cwd", ".")
+    if not isinstance(cwd, str):
+        return _mcp_error("cwd must be a string")
+    if "\x00" in cwd:
+        return _mcp_error("cwd must not contain a NUL byte")
+    try:
+        cwd.encode("utf-8")
+    except UnicodeEncodeError:
+        return _mcp_error("cwd must be valid Unicode text")
 
     # MCP has no interactive confirmation channel. Reuse the command policy
     # in non-interactive normal mode so dangerous, unknown, and hard-denied
@@ -172,10 +219,7 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
             reason_codes=decision.reason_codes,
         )
 
-    cwd = arguments.get("cwd", ".")
     timeout = arguments.get("timeout", 60)
-    if not isinstance(cwd, str):
-        return _mcp_error("cwd must be a string")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 1:
         return _mcp_error("timeout must be a positive number of seconds")
     if isinstance(timeout, float) and not math.isfinite(timeout):
@@ -183,6 +227,12 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
     timeout = min(int(timeout), MAX_EXEC_TIMEOUT)
 
     async with sandbox._lock:
+        if sandbox._cleanup_unknown:
+            return _mcp_error(
+                "Container cleanup was not confirmed; workspace access is blocked.",
+                error_code="KILL_FAILED",
+            )
+        cancellation_event = threading.Event()
         worker = asyncio.create_task(
             asyncio.to_thread(
                 sandbox._runner.run_cmd,
@@ -190,14 +240,18 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
                 workspace_root=sandbox.workspace,
                 cwd=cwd,
                 timeout_s=timeout,
+                cancellation_event=cancellation_event,
             )
         )
         try:
             # Cancelling an asyncio.to_thread await does not stop its OS thread.
             # Keep the manager lock until the Docker call really exits, or a
             # second MCP request could reuse/replace its container concurrently.
-            result = await asyncio.shield(worker)
+            result = sandbox._record_command_result(await asyncio.shield(worker))
         except asyncio.CancelledError:
+            # Ask Docker exec to stop, then keep the lock until it has killed
+            # the client and removed its ephemeral container.
+            cancellation_event.set()
             while not worker.done():
                 try:
                     await asyncio.shield(worker)
@@ -205,22 +259,20 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
                     continue
                 except Exception:
                     break
-            if worker.done() and not worker.cancelled():
-                try:
-                    worker.result()
-                except BaseException:
-                    pass
+            try:
+                sandbox._record_command_result(worker.result())
+            except BaseException:
+                sandbox._cleanup_unknown = True
             raise
+        except Exception:
+            sandbox._cleanup_unknown = True
+            return _mcp_error(
+                "Container cleanup was not confirmed; workspace access is blocked.",
+                error_code="KILL_FAILED",
+            )
 
     # Apply redaction to command output if enabled
-    _redaction_infos = []
-    if sandbox._redactor:
-        if result.stdout:
-            result.stdout, info = sandbox._redactor.redact(result.stdout)
-            _redaction_infos.append(info)
-        if result.stderr:
-            result.stderr, info = sandbox._redactor.redact(result.stderr)
-            _redaction_infos.append(info)
+    redaction_info = redact_command_result(result, sandbox._redactor) if sandbox._redactor else None
 
     data = {
         "exit_code": result.exit_code,
@@ -230,19 +282,13 @@ async def handle_sandbox_exec(sandbox: SandboxManager, arguments: dict) -> dict:
     }
     if result.error_code:
         data["error_code"] = result.error_code
-    if sandbox._runner._tainted:
-        data["container_tainted"] = True
-    if sandbox._redactor:
-        counts: dict[str, int] = {}
-        warnings: list[str] = []
-        for ri in _redaction_infos:
-            for k, v in ri.counts.items():
-                counts[k] = counts.get(k, 0) + v
-            warnings.extend(ri.warnings)
-        data["redaction_applied"] = sum(counts.values()) > 0
-        data["redaction_counts"] = counts
-        if warnings:
-            data["redaction_warnings"] = list(dict.fromkeys(warnings))
+    if sandbox._runner._container_id is not None:
+        data["container_cleanup_failed"] = True
+    if redaction_info is not None:
+        data["redaction_applied"] = redaction_info.applied
+        data["redaction_counts"] = redaction_info.counts
+        if redaction_info.warnings:
+            data["redaction_warnings"] = redaction_info.warnings
 
     # Build human-readable text
     parts = []
@@ -282,64 +328,48 @@ async def handle_sandbox_read(sandbox: SandboxManager, arguments: dict) -> dict:
         return _mcp_error("offset must be an integer")
     if isinstance(limit, bool) or not isinstance(limit, int):
         return _mcp_error("limit must be an integer")
-    limit = min(limit, MAX_READ_LINES)
+    offset = max(offset, 0)
+    limit = max(0, min(limit, MAX_READ_LINES))
 
     async with sandbox._lock:
-        try:
-            validated = validate_path(path, sandbox.workspace, sandbox._sensitive)
-        except PathJailError as e:
-            return _mcp_error(f"Path blocked: {e}")
+        if not await sandbox._workspace_available():
+            return _mcp_error(
+                "Container cleanup was not confirmed; workspace access is blocked.",
+                error_code="KILL_FAILED",
+            )
+        result = await run_owned_sync(
+            read_file,
+            path, sandbox.workspace, start_line=offset + 1, max_lines=limit,
+            max_bytes=MAX_READ_BYTES, sensitive_checker=sandbox._sensitive,
+        )
 
-        if not validated.exists():
-            return _mcp_error(f"File not found: {path}")
+    if not result.success:
+        message = result.error_message or "File read failed"
+        if result.error_code in ("PATH_ESCAPE", SENSITIVE_PATH_DENIED):
+            message = f"Path blocked: {message}"
+        elif result.error_code == "IO_ERROR":
+            message = f"Read error: {message}"
+        if result.error_code == "TOO_LARGE":
+            return _mcp_error(message, total_bytes=result.total_bytes)
+        return _mcp_error(message)
 
-        if validated.is_dir():
-            return _mcp_error(f"Path is a directory: {path}")
-
-        try:
-            with anchored_path(sandbox.workspace, validated) as safe_path:
-                data = safe_path.read(MAX_READ_BYTES)
-        except FileTooLargeError as e:
-            return _mcp_error(str(e), total_bytes=e.size)
-        except OSError as e:
-            return _mcp_error(f"Read error: {e}")
-
-    total_bytes = len(data)
-
-    # Binary detection: NUL in first 8KB
-    if b"\x00" in data[:8192]:
+    if result.is_binary:
         return _mcp_text(
             "(binary file)",
             is_binary=True,
-            total_bytes=total_bytes,
-            content_hash=_compute_hash(data),
+            total_bytes=result.total_bytes,
+            content_hash=result.content_hash,
         )
 
-    # Decode
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        text = data.decode("latin-1")
-
-    lines = text.splitlines()
-    total_lines = len(lines)
-
-    # Apply offset/limit (negative values would slice from the end)
-    offset = max(offset, 0)
-    limit = max(limit, 0)
-    selected = lines[offset : offset + limit]
-    content = "\n".join(selected)
-    truncated = (offset + limit) < total_lines
-
     return _mcp_text(
-        content,
+        result.content or "",
         is_binary=False,
-        total_bytes=total_bytes,
-        total_lines=total_lines,
-        lines_returned=len(selected),
+        total_bytes=result.total_bytes,
+        total_lines=result.total_lines,
+        lines_returned=result.lines_in_excerpt,
         offset=offset,
-        truncated=truncated,
-        content_hash=_compute_hash(data),
+        truncated=result.truncated,
+        content_hash=result.content_hash,
     )
 
 
@@ -360,13 +390,16 @@ async def handle_sandbox_write(sandbox: SandboxManager, arguments: dict) -> dict
         )
 
     # Encode and check size
-    encoded = content.encode("utf-8")
+    try:
+        encoded = content.encode("utf-8")
+    except UnicodeEncodeError:
+        return _mcp_error("content must be valid Unicode text")
     if len(encoded) > MAX_WRITE_BYTES:
         return _mcp_error(
             f"Content too large: {len(encoded)} bytes (max {MAX_WRITE_BYTES})"
         )
 
-    async with sandbox._lock:
+    def write() -> dict:
         try:
             validated = validate_path(path, sandbox.workspace, sandbox._sensitive)
         except PathJailError as e:
@@ -378,11 +411,19 @@ async def handle_sandbox_write(sandbox: SandboxManager, arguments: dict) -> dict
         except OSError as e:
             return _mcp_error(f"Write error: {e}")
 
-    return _mcp_text(
-        f"Wrote {len(encoded)} bytes to {path}",
-        bytes_written=len(encoded),
-        new_hash=_compute_hash(encoded),
-    )
+        return _mcp_text(
+            f"Wrote {len(encoded)} bytes to {path}",
+            bytes_written=len(encoded),
+            new_hash=_compute_hash(encoded),
+        )
+
+    async with sandbox._lock:
+        if not await sandbox._workspace_available():
+            return _mcp_error(
+                "Container cleanup was not confirmed; workspace access is blocked.",
+                error_code="KILL_FAILED",
+            )
+        return await run_owned_sync(write)
 
 
 async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
@@ -397,57 +438,23 @@ async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
         or max_entries < 0
     ):
         return _mcp_error("max_entries must be a non-negative integer")
-    max_entries = min(max_entries, MAX_LIST_ENTRIES)
-
     async with sandbox._lock:
-        if path == ".":
-            validated = sandbox.workspace
-        else:
-            try:
-                validated = validate_path(path, sandbox.workspace, sandbox._sensitive)
-            except PathJailError as e:
-                return _mcp_error(f"Path blocked: {e}")
+        if not await sandbox._workspace_available():
+            return _mcp_error(
+                "Container cleanup was not confirmed; workspace access is blocked.",
+                error_code="KILL_FAILED",
+            )
+        result = await run_owned_sync(
+            list_dir, path, sandbox.workspace, max_entries, sandbox._sensitive
+        )
 
-        if not validated.exists():
-            return _mcp_error(f"Directory not found: {path}")
+    if not result.success:
+        message = result.error_message or "Directory listing failed"
+        if result.error_code in ("PATH_ESCAPE", SENSITIVE_PATH_DENIED):
+            message = f"Path blocked: {message}"
+        return _mcp_error(message)
 
-        if not validated.is_dir():
-            return _mcp_error(f"Not a directory: {path}")
-
-        try:
-            entries = []
-            parent_rel = "" if path == "." else path.replace("\\", "/")
-            scanned = 0
-            scan_limited = False
-            with anchored_path(sandbox.workspace, validated) as safe_path:
-                for entry in safe_path.entries():
-                    if scanned >= MAX_LIST_SCAN_ENTRIES:
-                        scan_limited = True
-                        break
-                    scanned += 1
-                    try:
-                        entry_stat = entry.stat(follow_symlinks=False) if hasattr(entry, "stat") else entry.lstat()
-                        if sandbox._sensitive and sandbox._sensitive.is_sensitive(
-                            f"{parent_rel}/{entry.name}" if parent_rel else entry.name
-                        ):
-                            continue
-                        is_dir = stat_module.S_ISDIR(entry_stat.st_mode)
-                        entries.append(
-                            {
-                                "name": entry.name,
-                                "is_dir": is_dir,
-                                "size": entry_stat.st_size if not is_dir else 0,
-                            }
-                        )
-                    except OSError:
-                        continue
-        except OSError as e:
-            return _mcp_error(f"List error: {e}")
-
-    entries.sort(key=lambda e: e["name"].lower())
-    total = len(entries)
-    truncated = scan_limited or total > max_entries
-    entries = entries[:max_entries]
+    entries = [entry.model_dump() for entry in result.entries]
 
     # Format as readable text + structured data
     lines = []
@@ -456,18 +463,20 @@ async def handle_sandbox_list(sandbox: SandboxManager, arguments: dict) -> dict:
         size = f" ({e['size']} bytes)" if not e["is_dir"] else ""
         lines.append(f"  {kind}  {e['name']}{size}")
 
-    text = "\n".join(lines) if lines else "(empty directory)"
-    if scan_limited:
+    text = "\n".join(lines) if lines else (
+        "(no entries shown)" if result.truncated else "(empty directory)"
+    )
+    if result.count_is_lower_bound:
         text += f"\n  ... scan limit reached after {MAX_LIST_SCAN_ENTRIES} entries; more may exist"
-    elif truncated:
-        text += f"\n  ... and {total - max_entries} more"
+    elif result.truncated:
+        text += f"\n  ... and {result.total_count - len(entries)} more"
 
     return _mcp_text(
         text,
         entries=entries,
-        total_count=total,
-        truncated=truncated,
-        count_is_lower_bound=scan_limited,
+        total_count=result.total_count,
+        truncated=result.truncated,
+        count_is_lower_bound=result.count_is_lower_bound,
     )
 
 
@@ -495,16 +504,15 @@ async def handle_sandbox_patch(sandbox: SandboxManager, arguments: dict) -> dict
         )
 
     # Cap sizes
-    if len(old_text.encode("utf-8")) > MAX_PATCH_TEXT_BYTES:
-        return _mcp_error(
-            f"old_text too large (max {MAX_PATCH_TEXT_BYTES} bytes)"
-        )
-    if len(new_text.encode("utf-8")) > MAX_PATCH_TEXT_BYTES:
-        return _mcp_error(
-            f"new_text too large (max {MAX_PATCH_TEXT_BYTES} bytes)"
-        )
+    for name, value in (("old_text", old_text), ("new_text", new_text)):
+        try:
+            size = len(value.encode("utf-8"))
+        except UnicodeEncodeError:
+            return _mcp_error(f"{name} must be valid Unicode text")
+        if size > MAX_PATCH_TEXT_BYTES:
+            return _mcp_error(f"{name} too large (max {MAX_PATCH_TEXT_BYTES} bytes)")
 
-    async with sandbox._lock:
+    def patch() -> dict:
         try:
             validated = validate_path(path, sandbox.workspace, sandbox._sensitive)
         except PathJailError as e:
@@ -560,11 +568,19 @@ async def handle_sandbox_patch(sandbox: SandboxManager, arguments: dict) -> dict
         except OSError as e:
             return _mcp_error(f"Write error: {e}")
 
-    return _mcp_text(
-        f"Patched {path}",
-        old_hash=old_hash,
-        new_hash=new_hash,
-    )
+        return _mcp_text(
+            f"Patched {path}",
+            old_hash=old_hash,
+            new_hash=new_hash,
+        )
+
+    async with sandbox._lock:
+        if not await sandbox._workspace_available():
+            return _mcp_error(
+                "Container cleanup was not confirmed; workspace access is blocked.",
+                error_code="KILL_FAILED",
+            )
+        return await run_owned_sync(patch)
 
 
 # ---------------------------------------------------------------------------

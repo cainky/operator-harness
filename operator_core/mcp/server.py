@@ -6,12 +6,16 @@ Exposes chat tools (if runtime provided) and/or sandbox tools (if sandbox provid
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import math
+import threading
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -20,6 +24,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from operator_core._async_cleanup import await_cleanup
+from operator_core._json_values import validate_json_values
 from operator_core.version import CORE_API_VERSION, PACKAGE_VERSION
 
 from .tools import TOOL_HANDLERS, TOOL_SCHEMAS
@@ -34,27 +40,104 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 # Stale bucket cleanup: evict after 10 minutes of inactivity
 _BUCKET_TTL_S = 600.0
+_MAX_CONCURRENT_REQUESTS = 64
+_REQUEST_BODY_TIMEOUT_S = 30.0
+_MAX_JSON_STRUCTURAL_CHARS = 20_000
+_MAX_JSON_NESTING = 128
 
 
-def _validate_json_values(data: object) -> None:
-    """Reject values Python accepts but the UTF-8 JSON response cannot represent.
+def _check_json_complexity(body: str) -> None:
+    """Bound JSON structure before ``json.loads`` allocates Python objects.
 
-    Validate before dispatch: a bad request ID must never cause a tool to run
-    successfully and then fail while serializing its response. Check arguments
-    too so malformed strings/numbers cannot reach providers or filesystem tools.
+    A 1 MiB JSON body can encode hundreds of thousands of scalar values. Their
+    Python object/list overhead can be much larger than the wire representation,
+    and concurrent tools may retain parsed arguments while awaiting I/O. Count
+    JSON punctuation outside strings and cap container nesting before decoding.
     """
-    pending = [data]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, str):
-            value.encode("utf-8")  # rejects unpaired surrogate escapes
-        elif isinstance(value, float) and not math.isfinite(value):
-            raise ValueError("Non-finite JSON number")
-        elif isinstance(value, dict):
-            pending.extend(value.keys())
-            pending.extend(value.values())
-        elif isinstance(value, list):
-            pending.extend(value)
+    structural = 0
+    depth = 0
+    in_string = escaped = False
+    for char in body:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{}[],:":
+            structural += 1
+            if structural > _MAX_JSON_STRUCTURAL_CHARS:
+                raise ValueError("JSON structure exceeds limit")
+            if char in "{[":
+                depth += 1
+                if depth > _MAX_JSON_NESTING:
+                    raise ValueError("JSON nesting exceeds limit")
+            elif char in "}]":
+                depth -= 1
+
+
+class _ConcurrencyLimitMiddleware:
+    """Reject excess HTTP requests before reading their bodies or dispatching tools."""
+
+    def __init__(self, app, limit: int, body_timeout_s: float) -> None:
+        self.app = app
+        self.limit = limit
+        self.body_timeout_s = body_timeout_s
+        self.active = 0
+        self._lock = threading.Lock()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        with self._lock:
+            if self.active >= self.limit:
+                admitted = False
+            else:
+                self.active += 1
+                admitted = True
+        if not admitted:
+            response = JSONResponse(
+                {"error": "Server is busy"},
+                status_code=503,
+                headers={"Retry-After": "1"},
+            )
+            await response(scope, receive, send)
+            return
+
+        body_deadline = time.monotonic() + self.body_timeout_s
+        body_complete = False
+
+        async def receive_with_body_deadline():
+            nonlocal body_complete
+            if body_complete:
+                return await receive()
+            remaining = body_deadline - time.monotonic()
+            if remaining <= 0:
+                message = None
+            else:
+                try:
+                    message = await asyncio.wait_for(receive(), timeout=remaining)
+                except TimeoutError:
+                    message = None
+            if message is None:
+                body_complete = True
+                scope["operator.request_body_timed_out"] = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            if message["type"] == "http.request" and not message.get("more_body", False):
+                body_complete = True
+            return message
+
+        try:
+            await self.app(scope, receive_with_body_deadline, send)
+        finally:
+            with self._lock:
+                self.active -= 1
 
 
 # ---------------------------------------------------------------------------
@@ -132,14 +215,52 @@ class _RateLimiterPool:
 
 
 def _host_name(host_header: str) -> str:
-    """Host header -> lowercase host name without port ("[::1]:8741" -> "::1")."""
+    """Return a syntactically valid Host authority's name, without its port.
+
+    Invalid authorities return an empty string so they cannot match an allowlist.
+    Bracketed literals must be IPv6 and any port must be decimal and in range.
+    """
     h = host_header.strip().lower()
     if h.startswith("["):
         end = h.find("]")
-        return h[1:end] if end != -1 else h
-    if h.count(":") == 1:
-        h = h.split(":", 1)[0]
+        if end == -1:
+            return ""
+        try:
+            address = ipaddress.IPv6Address(h[1:end])
+        except ipaddress.AddressValueError:
+            return ""
+        suffix = h[end + 1 :]
+        if suffix and not _valid_host_port(suffix):
+            return ""
+        return address.compressed
+    if ":" in h:
+        if h.count(":") != 1:
+            # IPv6 literals in an HTTP Host authority must be bracketed.
+            return ""
+        h, raw_port = h.rsplit(":", 1)
+        if not _valid_port(raw_port):
+            return ""
+    if not h or any(not (c.isascii() and (c.isalnum() or c in ".-")) for c in h):
+        return ""
+    if any(not label or len(label) > 63 for label in h.rstrip(".").split(".")):
+        return ""
     return h
+
+
+def _valid_host_port(suffix: str) -> bool:
+    if not suffix.startswith(":"):
+        return False
+    return _valid_port(suffix[1:])
+
+
+def _valid_port(raw_port: str) -> bool:
+    return (
+        bool(raw_port)
+        and len(raw_port) <= 5
+        and raw_port.isascii()
+        and raw_port.isdecimal()
+        and 0 <= int(raw_port) <= 65535
+    )
 
 
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -170,6 +291,8 @@ class MCPServer:
         rate_limit_rps: float = 10.0,
         rate_limit_burst: int = 20,
         max_request_bytes: int = 1_000_000,  # 1 MB
+        max_concurrent_requests: int = _MAX_CONCURRENT_REQUESTS,
+        request_body_timeout_s: float = _REQUEST_BODY_TIMEOUT_S,
         allowed_hosts: frozenset[str] | set[str] | None = None,
         allowed_origins: frozenset[str] | set[str] = frozenset(),
     ) -> None:
@@ -184,6 +307,17 @@ class MCPServer:
             raise ValueError("rate_limit_rps must be a finite non-negative number")
         if isinstance(rate_limit_burst, bool) or not isinstance(rate_limit_burst, int) or rate_limit_burst < 1:
             raise ValueError("rate_limit_burst must be a positive integer")
+        if isinstance(max_request_bytes, bool) or not isinstance(max_request_bytes, int) or max_request_bytes < 1:
+            raise ValueError("max_request_bytes must be a positive integer")
+        if isinstance(max_concurrent_requests, bool) or not isinstance(max_concurrent_requests, int) or max_concurrent_requests < 1:
+            raise ValueError("max_concurrent_requests must be a positive integer")
+        if (
+            isinstance(request_body_timeout_s, bool)
+            or not isinstance(request_body_timeout_s, (int, float))
+            or not math.isfinite(request_body_timeout_s)
+            or request_body_timeout_s <= 0
+        ):
+            raise ValueError("request_body_timeout_s must be a finite positive number")
 
         if bearer_token is not None and not bearer_token.strip():
             # An empty token would silently disable auth.
@@ -205,6 +339,8 @@ class MCPServer:
             max_buckets=16,
         )
         self._max_request_bytes = max_request_bytes
+        self._max_concurrent_requests = max_concurrent_requests
+        self._request_body_timeout_s = request_body_timeout_s
         # Browser defences. A web page can POST to a local server (a text/plain body
         # needs no CORS preflight) and, via DNS rebinding, under a foreign Host name.
         # None = no Host check (only safe when a bearer token is required).
@@ -237,7 +373,48 @@ class MCPServer:
             Route("/mcp", self._handle_mcp, methods=["POST"]),
             Route("/health", self._handle_health, methods=["GET"]),
         ]
-        return Starlette(routes=routes)
+
+        @asynccontextmanager
+        async def lifespan(_app):
+            try:
+                yield
+            finally:
+                cleanup_error = None
+                cancelled = False
+                if self.sandbox is not None:
+                    cleanup_result, exc, was_cancelled = await await_cleanup(
+                        asyncio.to_thread(self.sandbox.close)
+                    )
+                    cancelled |= was_cancelled
+                    if exc is not None:
+                        cleanup_error = RuntimeError(
+                            "MCP shutdown sandbox cleanup raised "
+                            f"{type(exc).__name__}"
+                        )
+                    elif exc is None and cleanup_result is not True:
+                        cleanup_error = RuntimeError(
+                            "MCP shutdown could not confirm sandbox container removal"
+                        )
+
+                if self.runtime is not None:
+                    _, exc, was_cancelled = await await_cleanup(self.runtime.close())
+                    cancelled |= was_cancelled
+                    if exc is not None:
+                        if cleanup_error is None:
+                            cleanup_error = RuntimeError(
+                                f"MCP shutdown runtime cleanup raised {type(exc).__name__}"
+                            )
+
+                if cancelled:
+                    raise asyncio.CancelledError
+                if cleanup_error is not None:
+                    raise cleanup_error
+
+        return _ConcurrencyLimitMiddleware(
+            Starlette(routes=routes, lifespan=lifespan),
+            self._max_concurrent_requests,
+            self._request_body_timeout_s,
+        )
 
     async def _handle_health(self, request: Request) -> JSONResponse:
         """Simple health check endpoint."""
@@ -326,8 +503,12 @@ class MCPServer:
                         {"error": "Request too large"}, status_code=413
                     )
                 chunks.append(chunk)
-            data = json.loads(b"".join(chunks))
-            _validate_json_values(data)
+            if request.scope.get("operator.request_body_timed_out"):
+                return JSONResponse({"error": "Request body timed out"}, status_code=408)
+            body = b"".join(chunks).decode("utf-8")
+            _check_json_complexity(body)
+            data = json.loads(body)
+            validate_json_values(data)
         except (ValueError, RecursionError) as exc:
             return self._jsonrpc_error(
                 None, -32700, f"Parse error: {type(exc).__name__}"
@@ -347,14 +528,15 @@ class MCPServer:
             return self._jsonrpc_error(None, -32600, "Invalid request: invalid id")
         if data.get("jsonrpc") != "2.0" or not isinstance(method, str) or "method" not in data:
             return self._jsonrpc_error(None, -32600, "Invalid request: expected JSON-RPC 2.0 method")
+        # A missing ID denotes a notification; an explicit null is a request.
+        is_notification = "id" not in data
         params = data.get("params", {})
         if not isinstance(params, dict):
+            if is_notification:
+                return Response(status_code=204)
             return self._jsonrpc_error(
                 req_id, -32602, "Invalid params: expected an object"
             )
-
-        # JSON-RPC notifications have no id — don't send a response
-        is_notification = "id" not in data
 
         # JSON-RPC method names and string IDs are caller-controlled. Quote control
         # characters and truncate them so requests cannot forge or inflate logs.
@@ -363,13 +545,13 @@ class MCPServer:
         logger.info("MCP request: method=%r id=%r", log_method, log_req_id)
 
         if method == "initialize":
-            return self._handle_initialize(req_id, params)
+            response = self._handle_initialize(req_id, params)
         elif method == "ping":
-            return self._jsonrpc_result(req_id, {})
+            response = self._jsonrpc_result(req_id, {})
         elif method == "tools/list":
-            return self._handle_tools_list(req_id)
+            response = self._handle_tools_list(req_id)
         elif method == "tools/call":
-            return await self._handle_tools_call(req_id, params)
+            response = await self._handle_tools_call(req_id, params)
         elif is_notification:
             # All notifications (including notifications/initialized): 204
             return Response(status_code=204)
@@ -377,6 +559,7 @@ class MCPServer:
             return self._jsonrpc_error(
                 req_id, -32601, f"Method not found: {method[:128]!r}"
             )
+        return Response(status_code=204) if is_notification else response
 
     def _handle_initialize(
         self, req_id: str | int | None, params: dict

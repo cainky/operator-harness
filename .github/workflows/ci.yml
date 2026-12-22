@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  NO_COLOR: "1"
+  UV_PYTHON: "3.11"
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -13,9 +17,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-    env:
-      NO_COLOR: "1"
-
     steps:
       - uses: actions/checkout@v4
 

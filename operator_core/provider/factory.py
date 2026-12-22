@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from . import _PROVIDER_ALIASES, LLMProvider
 from .anthropic import AnthropicProvider
 from .openai_compat import OpenAICompatProvider
@@ -60,7 +62,8 @@ def create_provider(
     elif provider_name == "openai":
         provider = OpenAICompatProvider(
             base_url=base_url or "https://api.openai.com",
-            api_key=api_key,
+            # An explicit openai/ model opts the env key in, custom base URL included.
+            api_key=api_key or os.environ.get("OPENAI_API_KEY"),
             timeout=timeout,
         )
         provider.name = provider_name or "openai_compat"

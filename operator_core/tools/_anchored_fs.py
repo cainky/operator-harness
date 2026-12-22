@@ -10,6 +10,8 @@ import stat
 from pathlib import Path
 from types import SimpleNamespace
 
+from operator_core.path_jail import MAX_PATH_DEPTH
+
 
 class AnchoredPath:
     def __init__(self, workspace: Path, target: Path, *, create_parents: bool = False):
@@ -21,6 +23,13 @@ class AnchoredPath:
             self.parts = target.relative_to(self.workspace).parts
         except ValueError as exc:
             raise OSError("Path is outside workspace") from exc
+        # Callers normally pass validate_path() output, but this class is the
+        # final filesystem boundary: a direct caller must not be able to make
+        # openat/NtCreateFile walk above the workspace with a parent component.
+        if any(part in {".", ".."} for part in self.parts):
+            raise OSError("Path contains a traversal component")
+        if len(self.parts) > MAX_PATH_DEPTH:
+            raise OSError(errno.ENAMETOOLONG, f"Path exceeds {MAX_PATH_DEPTH} components")
         self.name = self.parts[-1] if self.parts else "."
         self.parent_parts = self.parts[:-1]
         self.fds: list[int] = []
@@ -35,7 +44,8 @@ class AnchoredPath:
         if os.name == "nt":
             self._open_windows(create_parents)
             return
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        self._require_posix_anchoring()
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         fd = os.open(self.workspace.anchor or "/", flags)
         self.fds.append(fd)
         for part in self.workspace.parts[1:]:
@@ -51,6 +61,14 @@ class AnchoredPath:
                 child = os.open(part, flags, dir_fd=fd)
             self.fds.append(child)
             fd = child
+
+    @staticmethod
+    def _require_posix_anchoring() -> None:
+        # Silently substituting zero for O_NOFOLLOW would turn this into a
+        # pathname-based jail on a platform that lacks the required primitive.
+        required = ("O_DIRECTORY", "O_NOFOLLOW")
+        if os.open not in os.supports_dir_fd or any(not hasattr(os, name) for name in required):
+            raise OSError(errno.ENOTSUP, "Descriptor-relative no-follow traversal is unavailable")
 
     def _open_windows(self, create_parents: bool, include_target: bool = False) -> None:
         from ctypes import wintypes
@@ -71,8 +89,18 @@ class AnchoredPath:
             if workspace_name.startswith("\\\\")
             else "\\??\\" + workspace_name
         )
+        directory_access = 0x1 | 0x20 | 0x80 | 0x100000
+        components = list(self.workspace.parts[1:]) + list(self.parent_parts)
+        component_paths = []
+        component_path = Path(self.workspace.anchor)
+        for part in components:
+            component_path /= part
+            component_paths.append(component_path)
+        root_access = directory_access
+        if create_parents and (not component_paths or not component_paths[0].exists()):
+            root_access |= 0x4  # FILE_ADD_SUBDIRECTORY for the first missing component.
         root = self._nt_open(None, nt_workspace_name,
-                             0x1 | 0x20 | 0x80 | 0x100000, 0x1 | 0x2, 1,
+                             root_access, 0x1 | 0x2, 1,
                              0x1 | 0x00200000 | 0x20)
         self.handles.append(root)
         info = TagInfo()
@@ -89,8 +117,12 @@ class AnchoredPath:
         for index, part in enumerate(components):
             is_workspace_component = index < len(workspace_components)
             is_parent = not is_workspace_component and index - len(workspace_components) < len(self.parent_parts)
+            component_access = directory_access
+            next_component_missing = index + 1 >= len(component_paths) or not component_paths[index + 1].exists()
+            if create_parents and next_component_missing:
+                component_access |= 0x4  # FILE_ADD_SUBDIRECTORY for the next anchored create.
             try:
-                handle = self._nt_open(parent, part, 0x1 | 0x20 | 0x80 | 0x100000,
+                handle = self._nt_open(parent, part, component_access,
                                        0x1 | 0x2, 3 if create_parents and is_parent else 1,
                                        0x1 | 0x00200000 | 0x20)
             except OSError:
@@ -152,8 +184,11 @@ class AnchoredPath:
     def read(self, limit: int) -> bytes:
         if os.name == "nt":
             return self._read_windows(limit)
-        fd = os.open(self.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
-                     getattr(os, "O_NONBLOCK", 0), dir_fd=self.parent_fd)
+        self._require_posix_anchoring()
+        if not hasattr(os, "O_NONBLOCK"):
+            raise OSError(errno.ENOTSUP, "Nonblocking file opens are unavailable")
+        fd = os.open(self.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=self.parent_fd)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
@@ -177,6 +212,36 @@ class AnchoredPath:
             return data
         finally:
             os.close(fd)
+
+    def mkdir(self, mode: int = 0o700) -> None:
+        """Create this directory relative to its already-anchored parent."""
+        if os.name == "nt":
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_info = kernel32.GetFileInformationByHandleEx
+            get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+            get_info.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = self._nt_open(
+                self.handles[-1], self.name, 0x1 | 0x20 | 0x80 | 0x100000,
+                0x1 | 0x2, 2, 0x1 | 0x00200000 | 0x20,
+            )
+            try:
+                class TagInfo(ctypes.Structure):
+                    _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+                info = TagInfo()
+                if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if not info.attributes & 0x10 or info.attributes & 0x400:
+                    raise OSError(errno.EINVAL, "Created path is not a real directory", self.name)
+            finally:
+                kernel32.CloseHandle(handle)
+            return
+        self._require_posix_anchoring()
+        os.mkdir(self.name, mode, dir_fd=self.parent_fd)
 
     def _read_windows(self, limit: int) -> bytes:
         from ctypes import wintypes
@@ -248,16 +313,36 @@ class AnchoredPath:
         finally:
             kernel32.CloseHandle(handle)
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes, *, durable: bool = False) -> None:
         if os.name == "nt":
-            self._write_windows(data)
+            self._write_windows(data, durable=durable)
             return
         temp = f".tmp_{secrets.token_hex(12)}.partial"
+        try:
+            existing = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing and stat.S_ISREG(existing.st_mode):
+            mode = stat.S_IMODE(existing.st_mode) & 0o777
+        else:
+            # Ask the filesystem to apply the process umask without changing that
+            # process-wide setting; the probe never contains file data.
+            probe = temp + ".mode"
+            probe_fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666,
+                               dir_fd=self.parent_fd)
+            try:
+                mode = stat.S_IMODE(os.fstat(probe_fd).st_mode)
+            finally:
+                os.close(probe_fd)
+                os.unlink(probe, dir_fd=self.parent_fd)
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.parent_fd)
         try:
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view):]
+            os.fchmod(fd, mode)
+            if durable:
+                os.fsync(fd)
             os.close(fd)
             fd = -1
             os.replace(temp, self.name, src_dir_fd=self.parent_fd, dst_dir_fd=self.parent_fd)
@@ -270,7 +355,7 @@ class AnchoredPath:
                 pass
             raise
 
-    def _write_windows(self, data: bytes) -> None:
+    def _write_windows(self, data: bytes, *, durable: bool = False) -> None:
         from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -278,6 +363,9 @@ class AnchoredPath:
         write_file.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
                                ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
         write_file.restype = wintypes.BOOL
+        flush_file = kernel32.FlushFileBuffers
+        flush_file.argtypes = [wintypes.HANDLE]
+        flush_file.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
         temp = f".tmp_{secrets.token_hex(12)}.partial"
@@ -296,15 +384,21 @@ class AnchoredPath:
                     raise OSError("Short write")
                 offset += written.value
 
+            if durable and not flush_file(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            name_bytes = self.name.encode("utf-16-le")
+
             class RenameInfo(ctypes.Structure):
                 _fields_ = [("ReplaceIfExists", wintypes.BOOLEAN),
                             ("Padding", ctypes.c_byte * (ctypes.sizeof(ctypes.c_void_p) - 1)),
                             ("RootDirectory", wintypes.HANDLE), ("FileNameLength", wintypes.DWORD),
-                            ("FileName", wintypes.WCHAR * len(self.name))]
+                            ("FileName", wintypes.WCHAR * (len(name_bytes) // 2))]
 
             padding = (ctypes.c_byte * (ctypes.sizeof(ctypes.c_void_p) - 1))()
-            rename = RenameInfo(1, padding, self.handles[-1],
-                                len(self.name.encode("utf-16-le")), self.name)
+            rename = RenameInfo(1, padding, self.handles[-1], len(name_bytes))
+            ctypes.memmove(ctypes.addressof(rename) + RenameInfo.FileName.offset,
+                           name_bytes, len(name_bytes))
             self._nt_set_info(handle, ctypes.byref(rename), ctypes.sizeof(rename), 10)
         except Exception:
             try:
@@ -319,6 +413,80 @@ class AnchoredPath:
         finally:
             kernel32.CloseHandle(handle)
 
+    def append(self, data: bytes) -> None:
+        """Append to an existing regular, single-link file without following a leaf reparse point."""
+        if os.name == "nt":
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_info = kernel32.GetFileInformationByHandleEx
+            get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+            get_info.restype = wintypes.BOOL
+            write_file = kernel32.WriteFile
+            write_file.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                                   ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+            write_file.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            class TagInfo(ctypes.Structure):
+                _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+            class StandardInfo(ctypes.Structure):
+                _fields_ = [("allocation_size", ctypes.c_longlong),
+                            ("end_of_file", ctypes.c_longlong),
+                            ("number_of_links", wintypes.DWORD),
+                            ("delete_pending", wintypes.BOOLEAN),
+                            ("directory", wintypes.BOOLEAN)]
+
+            handle = self._nt_open(self.handles[-1], self.name, 0x4 | 0x80 | 0x100000,
+                                   0x1 | 0x2, 1,
+                                   0x40 | 0x00200000 | 0x20)
+            try:
+                tag = TagInfo()
+                if not get_info(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                standard = StandardInfo()
+                if not get_info(handle, 1, ctypes.byref(standard), ctypes.sizeof(standard)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if tag.attributes & (0x400 | 0x10) or standard.directory:
+                    raise OSError(errno.EINVAL, "Not a regular file", self.name)
+                if standard.number_of_links > 1:
+                    raise OSError(errno.EMLINK, "Hard-linked files are not allowed", self.name)
+                offset = 0
+                while offset < len(data):
+                    block = data[offset:offset + (1 << 20)]
+                    buffer = ctypes.create_string_buffer(block)
+                    written = wintypes.DWORD()
+                    if not write_file(handle, buffer, len(block), ctypes.byref(written), None):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    if not written.value:
+                        raise OSError("Short append")
+                    offset += written.value
+            finally:
+                kernel32.CloseHandle(handle)
+            return
+
+        self._require_posix_anchoring()
+        if not hasattr(os, "O_NONBLOCK"):
+            raise OSError(errno.ENOTSUP, "Nonblocking file opens are unavailable")
+        fd = os.open(self.name, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=self.parent_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError(errno.EINVAL, "Not a regular file", self.name)
+            if info.st_nlink > 1:
+                raise OSError(errno.EMLINK, "Hard-linked files are not allowed", self.name)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if not written:
+                    raise OSError("Short append")
+                view = view[written:]
+        finally:
+            os.close(fd)
+
     def unlink(self) -> None:
         if os.name == "nt":
             from ctypes import wintypes
@@ -326,9 +494,11 @@ class AnchoredPath:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.restype = wintypes.BOOL
+            # FILE_NON_DIRECTORY_FILE makes the opened leaf, not a prior pathname
+            # check, enforce delete_file's file-only contract across a swap race.
             handle = self._nt_open(self.handles[-1], self.name,
                                    0x10000 | 0x100000, 0x1 | 0x2,
-                                   1, 0x00200000 | 0x20)
+                                   1, 0x40 | 0x00200000 | 0x20)
             try:
                 class DispositionInfo(ctypes.Structure):
                     _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
@@ -365,8 +535,9 @@ class AnchoredPath:
             self._open_windows(False, include_target=True)
             return self._entries_windows(self.handles[-1])
         if self.parts:
-            fd = os.open(self.name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
-                         getattr(os, "O_NOFOLLOW", 0), dir_fd=self.parent_fd)
+            self._require_posix_anchoring()
+            fd = os.open(self.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                         dir_fd=self.parent_fd)
             self.fds.append(fd)
         return self._entries_posix(self.fds[-1])
 

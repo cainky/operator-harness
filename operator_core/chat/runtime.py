@@ -6,23 +6,31 @@ No tool execution, no policy engine — just chat + budgets + context.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 import math
 import time
 from collections.abc import Iterable
 
+from operator_core._async_cleanup import await_cleanup
+from operator_core._json_values import validate_json_values
 from operator_core.provider import (
     CompletionResult,
+    FinishReason,
     LLMProvider,
     Message,
+    _read_provider_field,
+    _validate_response_text,
     normalize_provider_key,
 )
+from operator_core.provider._http import MAX_PROVIDER_RESPONSE_BYTES
 from operator_core.provider.factory import create_provider
 
-from .budgets import BudgetPolicy
+from .budgets import BudgetPolicy, ProviderBudget
 from .context import estimate_messages_tokens, estimate_tokens, prune_messages
 from .errors import ChatError, ProviderError
-from .session import MAX_SESSION_ID_LENGTH, SessionStore
+from .session import SessionStore, _validate_optional_session_id
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +60,7 @@ class ChatRuntime:
         max_context_messages: int = 12,
         max_context_tokens: int | None = None,
         allowed_models: Iterable[str] = (),
+        provider_token_limit: int = ProviderBudget.max_total_tokens,
     ) -> None:
         self._default_provider = default_provider
         # Callers (MCP clients) may only pick the operator's model or ones the
@@ -62,11 +71,26 @@ class ChatRuntime:
         self._base_url = base_url
         self._api_key = api_key
         self._timeout = timeout
-        self._budget = budget_policy or BudgetPolicy()
+        if budget_policy is None:
+            if type(provider_token_limit) is not int or provider_token_limit < 0:
+                raise ValueError("provider_token_limit must be a non-negative integer")
+            provider_keys = {normalize_provider_key(spec) for spec in self._allowed_specs}
+            self._budget = BudgetPolicy(provider_budgets={
+                key: ProviderBudget(max_total_tokens=provider_token_limit,
+                                    warn_at_tokens=provider_token_limit * 3 // 4)
+                for key in provider_keys
+            })
+        else:
+            self._budget = budget_policy
         self._max_context_messages = max_context_messages
         self._max_context_tokens = max_context_tokens
         self._sessions = SessionStore()
         self._providers: dict[str, tuple[LLMProvider, str]] = {}
+        self._closing = False
+        self._active_requests = 0
+        self._requests_idle = asyncio.Event()
+        self._requests_idle.set()
+        self._close_lock = asyncio.Lock()
 
     def _get_provider(self, model_spec: str | None) -> tuple[LLMProvider, str, str]:
         """Get or create a provider for the given model spec.
@@ -104,6 +128,32 @@ class ChatRuntime:
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> AskResult:
+        """Run an accepted request before closing its provider during shutdown."""
+        if self._closing:
+            raise ChatError("Chat service is closed.", code="RUNTIME_CLOSED")
+        self._active_requests += 1
+        self._requests_idle.clear()
+        try:
+            return await self._ask(
+                prompt, provider=provider, model=model, session_id=session_id,
+                system=system, temperature=temperature, max_tokens=max_tokens,
+            )
+        finally:
+            self._active_requests -= 1
+            if self._active_requests == 0:
+                self._requests_idle.set()
+
+    async def _ask(
+        self,
+        prompt: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        system: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> AskResult:
         """Send a prompt and return the response.
 
         Handles session management, context pruning, budget enforcement.
@@ -119,17 +169,16 @@ class ChatRuntime:
             raise ChatError("provider must be a string", code="INVALID_ARGS")
         if model is not None and not isinstance(model, str):
             raise ChatError("model must be a string", code="INVALID_ARGS")
+        try:
+            validate_json_values([prompt, system, provider, model])
+        except UnicodeEncodeError as exc:
+            raise ChatError("prompt, system, provider, and model must be valid Unicode text",
+                            code="INVALID_ARGS") from exc
         if max_tokens is not None and (
             isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1
         ):
             raise ChatError("max_tokens must be a positive integer", code="INVALID_ARGS")
-        if session_id is not None and (
-            not isinstance(session_id, str) or len(session_id) > MAX_SESSION_ID_LENGTH
-        ):
-            raise ChatError(
-                f"session_id must be a string of at most {MAX_SESSION_ID_LENGTH} characters",
-                code="INVALID_ARGS",
-            )
+        _validate_optional_session_id(session_id)
         if (
             isinstance(temperature, bool)
             or not isinstance(temperature, (int, float))
@@ -177,63 +226,113 @@ class ChatRuntime:
             estimated_tokens = estimate_messages_tokens(pruned)
 
             self._budget.check_request(total_request_bytes)
-            self._budget.check_session(session)
-
-            # Pre-check provider cap including planned tokens for this call
-            ceiling = self._budget.request.max_response_tokens
+            # Reserve room for the estimated prompt within the session cap.
+            session_ceiling = self._budget.session_response_limit(session, estimated_tokens)
+            ceiling = min(self._budget.request.max_response_tokens, session_ceiling)
             effective_max_tokens = min(max_tokens, ceiling) if max_tokens else ceiling
             planned_tokens = estimated_tokens + effective_max_tokens
-            # Reserve (not just check) so concurrent asks on other sessions are
+            # Reserve so concurrent asks on other sessions are
             # counted against the provider cap while this call is in flight.
             budget_warning = self._budget.reserve_provider(provider_key, planned_tokens)
 
             try:
-                # --- Phase 3: Budgets passed — commit user message to session ---
-                session.add_user_message(prompt, system=system)
-
-                # --- Phase 4: Call provider (still under lock for ordering) ---
+                # Call the provider while holding the session lock for ordering.
+                provider_messages = copy.deepcopy(pruned)
                 start_time = time.perf_counter()
                 try:
                     result: CompletionResult = await llm_provider.chat_completion(
-                        messages=pruned,
+                        messages=provider_messages,
                         model=model_name,
                         temperature=temperature,
                         max_tokens=effective_max_tokens,
                     )
-                except Exception as exc:
-                    raise ProviderError(str(exc), provider=provider_key) from exc
+                except (Exception, asyncio.CancelledError) as exc:
+                    # The provider may have processed the request despite the lost
+                    # response. Charge the reservation when usage is unavailable.
+                    session.record_usage(estimated_tokens, effective_max_tokens)
+                    self._budget.record_usage(provider_key, estimated_tokens, effective_max_tokens)
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise ProviderError(
+                        f"Model provider request failed ({type(exc).__name__}).",
+                        provider=provider_key,
+                    ) from exc
 
                 latency_ms = int((time.perf_counter() - start_time) * 1000)
 
-                # --- Phase 5: Record usage (use estimates when provider omits) ---
-                response_text = result.content or ""
+                # Record usage (use estimates when provider omits it).
+                missing = object()
+                tool_calls = _read_provider_field(result, "tool_calls")
+                finish_reason = _read_provider_field(result, "finish_reason")
+                raw_content = _read_provider_field(result, "content", missing)
+                invalid_response = (
+                    not isinstance(result, CompletionResult)
+                    or raw_content is missing
+                    or not isinstance(tool_calls, list)
+                    or bool(tool_calls)
+                    or not isinstance(finish_reason, FinishReason)
+                    or finish_reason not in (FinishReason.STOP, FinishReason.LENGTH)
+                )
+                invalid_response_text = False
+                try:
+                    if isinstance(raw_content, str) and len(raw_content) > MAX_PROVIDER_RESPONSE_BYTES:
+                        raise ValueError("response text exceeds the size limit")
+                    response_text = _validate_response_text(raw_content) or ""
+                    if len(response_text.encode("utf-8")) > MAX_PROVIDER_RESPONSE_BYTES:
+                        raise ValueError("response text exceeds the size limit")
+                except ValueError:
+                    invalid_response_text = True
+                    response_text = ""
                 estimated_completion_tokens = estimate_tokens(response_text)
-                reported_prompt_tokens = getattr(result.usage, "prompt_tokens", None)
-                reported_completion_tokens = getattr(result.usage, "completion_tokens", None)
-                if (
+                usage = _read_provider_field(result, "usage")
+                reported_prompt_tokens = _read_provider_field(usage, "prompt_tokens")
+                reported_completion_tokens = _read_provider_field(usage, "completion_tokens")
+                max_reported_prompt_tokens = max(
+                    estimated_tokens,
+                    self._budget.request.max_prompt_bytes + 16_384,
+                )
+                max_reported_completion_tokens = max(
+                    estimated_completion_tokens,
+                    effective_max_tokens,
+                )
+                prompt_usage_valid = (
                     type(reported_prompt_tokens) is int
-                    and reported_prompt_tokens >= 0
-                    and type(reported_completion_tokens) is int
-                    and reported_completion_tokens >= 0
+                    and 0 <= reported_prompt_tokens <= max_reported_prompt_tokens
+                )
+                completion_usage_valid = (
+                    type(reported_completion_tokens) is int
+                    and 0 <= reported_completion_tokens <= max_reported_completion_tokens
+                )
+                if usage is not None and not (
+                    prompt_usage_valid and completion_usage_valid
                 ):
-                    # Provider usage is untrusted. Never let a buggy or hostile
-                    # endpoint under-report actual request/response size and evade
-                    # session or provider budgets.
-                    prompt_tokens = max(estimated_tokens, reported_prompt_tokens)
-                    completion_tokens = max(
-                        estimated_completion_tokens, reported_completion_tokens
+                    logger.warning(
+                        "provider %s returned invalid or implausible token usage; estimating invalid fields",
+                        provider_key,
                     )
-                else:
-                    if result.usage is not None:
-                        logger.warning(
-                            "provider %s returned invalid token usage; estimating",
-                            provider_key,
-                        )
-                    prompt_tokens = estimated_tokens
-                    completion_tokens = estimated_completion_tokens
+
+                # Validate fields independently: one impossible count must not
+                # discard a plausible count from the other field and permit
+                # under-accounting.
+                prompt_tokens = (
+                    max(estimated_tokens, reported_prompt_tokens)
+                    if prompt_usage_valid
+                    else estimated_tokens
+                )
+                completion_tokens = (
+                    max(estimated_completion_tokens, reported_completion_tokens)
+                    if completion_usage_valid
+                    else (effective_max_tokens if invalid_response_text or invalid_response
+                          else estimated_completion_tokens)
+                )
 
                 session.record_usage(prompt_tokens, completion_tokens)
                 self._budget.record_usage(provider_key, prompt_tokens, completion_tokens)
+                if invalid_response_text or invalid_response:
+                    raise ProviderError("The model could not complete the request.",
+                                        provider=provider_key)
+                # Commit the completed turn only after the provider succeeds.
+                session.add_user_message(prompt, system=system)
             finally:
                 self._budget.release_provider(provider_key, planned_tokens)
 
@@ -259,6 +358,7 @@ class ChatRuntime:
             completion_tokens=completion_tokens,
             latency_ms=latency_ms,
             budget_warning=budget_warning,
+            finish_reason=finish_reason.value,
         )
 
     async def reset_session(self, session_id: str) -> bool:
@@ -290,10 +390,39 @@ class ChatRuntime:
         }
 
     async def close(self) -> None:
-        """Close all providers."""
-        for provider, _ in self._providers.values():
-            await provider.close()
-        self._providers.clear()
+        """Stop accepting requests, drain active ones, and close all providers."""
+        self._closing = True
+        _, error, cancelled = await await_cleanup(self._close_providers())
+        if cancelled:
+            raise asyncio.CancelledError
+        if isinstance(error, asyncio.CancelledError):
+            raise RuntimeError("Chat cleanup was cancelled") from error
+        if error is not None:
+            raise error
+
+    async def _close_providers(self) -> None:
+        """Serialize shutdown and retain providers whose close fails for retry."""
+        async with self._close_lock:
+            await self._requests_idle.wait()
+            await self._close_idle_providers()
+
+    async def _close_idle_providers(self) -> None:
+        first_error: BaseException | None = None
+        cancelled = False
+        for spec, entry in list(self._providers.items()):
+            provider, _ = entry
+            _, error, was_cancelled = await await_cleanup(provider.close())
+            cancelled |= was_cancelled
+            if error is not None and first_error is None:
+                first_error = (RuntimeError("Provider cleanup was cancelled")
+                               if isinstance(error, asyncio.CancelledError) else error)
+            if error is None:
+                if self._providers.get(spec) is entry:
+                    del self._providers[spec]
+        if cancelled:
+            raise asyncio.CancelledError
+        if first_error is not None:
+            raise first_error
 
     def _complete_spec(
         self, spec: str | None, provider: str | None, model: str | None
@@ -334,6 +463,7 @@ class AskResult:
         "completion_tokens",
         "latency_ms",
         "budget_warning",
+        "finish_reason",
     )
 
     def __init__(
@@ -346,6 +476,7 @@ class AskResult:
         completion_tokens: int,
         latency_ms: int,
         budget_warning: str | None = None,
+        finish_reason: str = "stop",
     ) -> None:
         self.text = text
         self.session_id = session_id
@@ -355,6 +486,7 @@ class AskResult:
         self.completion_tokens = completion_tokens
         self.latency_ms = latency_ms
         self.budget_warning = budget_warning
+        self.finish_reason = finish_reason
 
     def to_dict(self) -> dict:
         """Serialize to dict for MCP response."""
@@ -369,6 +501,7 @@ class AskResult:
                 "total_tokens": self.prompt_tokens + self.completion_tokens,
             },
             "latency_ms": self.latency_ms,
+            "finish_reason": self.finish_reason,
         }
         if self.budget_warning:
             d["budget_warning"] = self.budget_warning

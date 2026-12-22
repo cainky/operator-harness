@@ -37,7 +37,7 @@ def _build_panel_content(
     content.append("Details: ", style="bold")
     content.append(f"{visible_lines(details)}\n")
     content.append("Reason: ", style="bold")
-    content.append(", ".join(reason_codes), style="yellow")
+    content.append(", ".join(visible(code) for code in reason_codes), style="yellow")
     return content
 
 
@@ -61,7 +61,7 @@ def prompt_for_approval(
         reason_codes: Why this requires approval
         default_allow: Default response if user just presses enter
         console: Rich console for output (created if not provided)
-        timeout: Timeout in seconds for the prompt (not implemented yet)
+        timeout: Unsupported; supplying a timeout raises ValueError.
 
     Returns:
         PromptResponse indicating user's decision
@@ -69,6 +69,11 @@ def prompt_for_approval(
     Non-interactive behavior:
         If stdin is not a TTY, returns DENY immediately without prompting.
     """
+    if type(default_allow) is not bool:
+        raise TypeError("default_allow must be a boolean")
+    if timeout is not None:
+        raise ValueError("approval prompt timeouts are not supported")
+
     if console is None:
         console = Console()
 
@@ -108,5 +113,5 @@ def prompt_for_approval(
         return PromptResponse.ALLOW if default_allow else PromptResponse.DENY
     else:
         # Unknown response treated as deny for safety
-        console.print(f"[dim]Unknown response '{response}', treating as deny[/dim]")
+        console.print(Text(f"Unknown response '{visible(response)}', treating as deny", style="dim"))
         return PromptResponse.DENY

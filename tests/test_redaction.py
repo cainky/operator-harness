@@ -274,75 +274,28 @@ class TestRedactorWarnings:
 
 
 # ---------------------------------------------------------------------------
-# Integration: engine redacts CmdResult
+# Command-result redaction
 # ---------------------------------------------------------------------------
 
 
-class TestEngineRedaction:
-    """Engine's _redact_cmd_result applies redaction to CmdResult."""
+class TestCommandResultRedaction:
+    def test_redacts_all_fields_and_combines_counts(self):
+        from operator_core.runners.base import redact_command_result
 
-    def test_cmd_result_stdout_redacted(self):
-        """Simulate what the engine does: create Redactor, apply to CmdResult."""
-        from operator_core.redaction import Redactor
-
-        redactor = Redactor()
-        result = CmdResult(
-            success=True,
-            exit_code=0,
-            stdout=f"output: {SAMPLE_AWS_KEY}",
-            stderr="",
-            duration_ms=100,
-        )
-
-        # Apply redaction (same logic as engine._redact_cmd_result)
-        if result.stdout:
-            result.stdout, info = redactor.redact(result.stdout)
-        assert "[REDACTED:AWS_ACCESS_KEY_ID]" in result.stdout
-        assert SAMPLE_AWS_KEY not in result.stdout
-
-    def test_cmd_result_stderr_redacted(self):
-        from operator_core.redaction import Redactor
-
-        redactor = Redactor()
         result = CmdResult(
             success=False,
             exit_code=1,
-            stdout="",
-            stderr=f"error: leaked {SAMPLE_SLACK_BOT}",
-            duration_ms=50,
-        )
-
-        if result.stderr:
-            result.stderr, info = redactor.redact(result.stderr)
-        assert "[REDACTED:SLACK_TOKEN]" in result.stderr
-        assert SAMPLE_SLACK_BOT not in result.stderr
-
-    def test_cmd_result_both_streams(self):
-        from operator_core.redaction import Redactor
-
-        redactor = Redactor()
-        result = CmdResult(
-            success=True,
-            exit_code=0,
             stdout=f"key={SAMPLE_AWS_KEY}",
             stderr=f"debug: {SAMPLE_SLACK_BOT}",
-            duration_ms=100,
+            error_message=f"runner: {SAMPLE_AWS_KEY}",
         )
-
-        counts: dict[str, int] = {}
-        if result.stdout:
-            result.stdout, si = redactor.redact(result.stdout)
-            for k, v in si.counts.items():
-                counts[k] = counts.get(k, 0) + v
-        if result.stderr:
-            result.stderr, si = redactor.redact(result.stderr)
-            for k, v in si.counts.items():
-                counts[k] = counts.get(k, 0) + v
-
-        assert counts["AWS_ACCESS_KEY_ID"] == 1
-        assert counts["SLACK_TOKEN"] == 1
+        info = redact_command_result(result, Redactor())
+        assert info.applied
+        assert info.counts["AWS_ACCESS_KEY_ID"] == 2
+        assert info.counts["SLACK_TOKEN"] == 1
         assert SAMPLE_AWS_KEY not in result.stdout
         assert SAMPLE_SLACK_BOT not in result.stderr
+        assert SAMPLE_AWS_KEY not in result.error_message
 
 
 # ---------------------------------------------------------------------------

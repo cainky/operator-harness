@@ -29,10 +29,59 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 CHAIN_VERSION = "operator-harness-chain-v1"
 ANCHOR_DIR_ENV = "OPERATOR_HARNESS_ANCHOR_DIR"
+MAX_RUN_LOG_BYTES = 64 * 1024 * 1024
+MAX_RUN_LOG_LINE_BYTES = 8 * 1024 * 1024
+MAX_RUN_LOG_LINES = 20_000
+MAX_RUN_LOG_TOTAL_JSON_STRUCTURAL_CHARS = 1_000_000
+MAX_ANCHOR_BYTES = 64 * 1024
+MAX_JSON_STRUCTURAL_CHARS = 20_000
+MAX_JSON_NESTING = 128
+
+
+class RunLogLimitError(ValueError):
+    """A run log exceeds a verification resource limit."""
+
+    def __init__(self, message: str, line_number: int):
+        super().__init__(message)
+        self.line_number = line_number
+
+
+class RunLogJsonComplexityError(ValueError):
+    """A bounded log or anchor contains too many JSON values or nesting levels."""
+
+
+def check_json_complexity(data: bytes) -> int:
+    """Reject object-amplifying JSON before ``json.loads`` builds Python objects."""
+    structural = 0
+    depth = 0
+    in_string = escaped = False
+    for byte in data:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+            continue
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x7D, 0x5B, 0x5D, 0x2C, 0x3A):
+            structural += 1
+            if structural > MAX_JSON_STRUCTURAL_CHARS:
+                raise RunLogJsonComplexityError("JSON structure exceeds verification limit")
+            if byte in (0x7B, 0x5B):
+                depth += 1
+                if depth > MAX_JSON_NESTING:
+                    raise RunLogJsonComplexityError("JSON nesting exceeds verification limit")
+            elif byte in (0x7D, 0x5D):
+                depth -= 1
+    return structural
 
 
 def genesis(run_id: str) -> bytes:
@@ -43,16 +92,56 @@ def extend(prev: bytes, line: str) -> bytes:
     return hashlib.sha256(prev + line.encode("utf-8")).digest()
 
 
+def iter_log_lines(log_path: Path) -> Iterator[tuple[int, bytes]]:
+    """Yield bounded physical JSONL lines from a no-follow anchored file read."""
+    from operator_core.tools._anchored_fs import anchored_path
+    from operator_core.tools._safe_read import FileTooLargeError
+
+    log_path = Path(os.path.abspath(log_path))
+    try:
+        with anchored_path(log_path.parent, log_path) as safe_log:
+            raw = safe_log.read(MAX_RUN_LOG_BYTES)
+    except FileTooLargeError as exc:
+        raise RunLogLimitError(
+            f"Run log exceeds {MAX_RUN_LOG_BYTES} bytes", 1
+        ) from exc
+
+    line_number = 0
+    offset = 0
+    while offset < len(raw):
+        lf = raw.find(b"\n", offset)
+        cr = raw.find(b"\r", offset)
+        endings = [index for index in (lf, cr) if index >= 0]
+        if endings:
+            end = min(endings)
+            next_offset = end + 1
+            if raw[end] == 13 and next_offset < len(raw) and raw[next_offset] == 10:
+                next_offset += 1
+        else:
+            end = len(raw)
+            next_offset = len(raw)
+        line = raw[offset:end]
+        if len(line) > MAX_RUN_LOG_LINE_BYTES:
+            raise RunLogLimitError(
+                f"Run log line exceeds {MAX_RUN_LOG_LINE_BYTES} bytes",
+                line_number + 1,
+            )
+        if line_number >= MAX_RUN_LOG_LINES:
+            raise RunLogLimitError(
+                f"Run log exceeds {MAX_RUN_LOG_LINES} lines", line_number + 1
+            )
+        line_number += 1
+        yield line_number, line
+        offset = next_offset
+
+
 def chain_of_file(log_path: Path, run_id: str) -> tuple[str, int]:
     """(head hex, number of chained lines) recomputed from a run.jsonl file."""
     head = genesis(run_id)
     count = 0
-    with open(log_path, encoding="utf-8", newline="") as f:
-        for raw in f:
-            line = raw.rstrip("\r\n")
-            if line:
-                head = extend(head, line)
-                count += 1
+    for _, line in iter_log_lines(log_path):
+        head = hashlib.sha256(head + line).digest()
+        count += 1
     return head.hex(), count
 
 
@@ -75,19 +164,41 @@ def _anchor_path(run_id: str) -> Path:
 
 
 def write_anchor(run_id: str, head: str, events: int, log_path: Path) -> Path:
+    from operator_core.tools._anchored_fs import anchored_path
+
     path = _anchor_path(run_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     doc = {"version": CHAIN_VERSION, "run_id": run_id, "chain_head": head,
            "events": events, "log_path": str(log_path)}
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    # The model may run as the same OS user with native/WSL runners. A private
+    # per-user anchor directory is therefore not a trust boundary: it can be
+    # replaced with a symlink/junction between commands. Anchor the complete
+    # path from the filesystem root and use descriptor/handle-relative atomic
+    # creation so a swapped parent cannot redirect this host-side write.
+    with anchored_path(Path(path.anchor), path, create_parents=True) as safe_anchor:
+        safe_anchor.write(json.dumps(doc, indent=2).encode("utf-8"), durable=True)
     return path
 
 
 def read_anchor(run_id: str) -> dict | None:
     try:
-        doc = json.loads(_anchor_path(run_id).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        from operator_core.tools._anchored_fs import anchored_path
+
+        path = _anchor_path(run_id)
+        with anchored_path(path.parent, path) as safe_anchor:
+            raw = safe_anchor.read(MAX_ANCHOR_BYTES)
+        check_json_complexity(raw)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return None
-    return doc if isinstance(doc, dict) and isinstance(doc.get("chain_head"), str) else None
+    if not isinstance(doc, dict):
+        return None
+    head = doc.get("chain_head")
+    if (
+        doc.get("version") != CHAIN_VERSION
+        or doc.get("run_id") != run_id
+        or not isinstance(head, str)
+        or len(head) != 64
+        or any(char not in "0123456789abcdefABCDEF" for char in head)
+    ):
+        return None
+    return doc

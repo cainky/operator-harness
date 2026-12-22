@@ -15,11 +15,12 @@ from starlette.testclient import TestClient
 from operator_core.chat.errors import ChatError
 from operator_core.chat.runtime import ChatRuntime
 from operator_core.mcp.server import MCPServer
+from operator_core.provider import CompletionResult, FinishReason
 
 
 def _fake_provider():
     prov = MagicMock()
-    result = MagicMock(content="hi", prompt_tokens=1, completion_tokens=1, usage=None)
+    result = CompletionResult(content="hi", usage=None, finish_reason=FinishReason.STOP, tool_calls=[])
     prov.chat_completion = AsyncMock(return_value=result)
     return prov
 

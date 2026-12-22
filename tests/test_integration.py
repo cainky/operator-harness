@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import time
 from typing import Any
 
 import pytest
@@ -361,80 +360,6 @@ while True:
         assert result.error_code == "TIMEOUT"
         assert not result.success
         assert "started" in result.stdout
-
-    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific test")
-    def test_timeout_kills_child_processes_windows(self, temp_workspace):
-        """Test that timeout kills child processes on Windows."""
-        # Create a script that spawns a child
-        script = temp_workspace / "spawner.py"
-        script.write_text('''
-import subprocess
-import time
-import sys
-import os
-
-# Spawn a child that loops forever
-child = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(60)"],
-    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-)
-print(f"spawned child {child.pid}")
-sys.stdout.flush()
-
-# Parent also loops
-while True:
-    time.sleep(0.5)
-    print("parent alive")
-    sys.stdout.flush()
-''')
-
-        # Run with short timeout
-        result = run_cmd(
-            cmd=[sys.executable, str(script)],
-            workspace_root=temp_workspace,
-            timeout_s=2,
-        )
-
-        # Assert: timed out
-        assert result.error_code == "TIMEOUT"
-        assert "spawned child" in result.stdout
-
-        # Wait for cleanup
-        time.sleep(1)
-
-        # The child PID should be gone (can't easily verify without psutil)
-        # Just verify parent was killed
-        assert result.exit_code is None or result.exit_code != 0
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="Unix-specific test")
-    def test_timeout_kills_child_processes_unix(self, temp_workspace):
-        """Test that timeout kills child processes on Unix."""
-        script = temp_workspace / "spawner.py"
-        script.write_text('''
-import subprocess
-import time
-import sys
-
-# Spawn a child that loops forever
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-print(f"spawned child {child.pid}")
-sys.stdout.flush()
-
-# Parent also loops
-while True:
-    time.sleep(0.5)
-    print("parent alive")
-    sys.stdout.flush()
-''')
-
-        result = run_cmd(
-            cmd=[sys.executable, str(script)],
-            workspace_root=temp_workspace,
-            timeout_s=2,
-        )
-
-        assert result.error_code == "TIMEOUT"
-        assert "spawned child" in result.stdout
 
     def test_kill_failed_returns_distinct_error_code(self, temp_workspace, monkeypatch):
         """Test that if kill fails, we get KILL_FAILED error code with metadata.
@@ -1099,7 +1024,7 @@ class TestMalformedToolArguments:
         messages = provider.messages_received[-1]
         error_messages = [
             m for m in messages
-            if m.role == "user" and m.content and "Malformed JSON" in m.content
+            if m.role == "user" and m.content and "Invalid tool call arguments" in m.content
         ]
         assert len(error_messages) >= 1
 

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from operator_core import verify as verify_module
 from operator_core.chain import chain_of_file
 from operator_core.verify import verify_run
 
@@ -160,6 +162,68 @@ class TestVerifyArtifactCorruption:
         assert not report.ok
         assert report.artifacts_corrupted == 1
         assert any("hash mismatch" in str(i).lower() for i in report.errors)
+
+    def test_hard_linked_artifact_is_not_verified_as_workspace_content(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        artifact_data = b"outside content"
+        events = _minimal_events()
+        events[2]["result_artifact"] = "linked.txt"
+        events[2]["sha256"] = _hash12(artifact_data)
+        _write_run(run_dir, events, artifacts={"linked.txt": artifact_data})
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(artifact_data)
+        artifact = run_dir / "artifacts" / "linked.txt"
+        artifact.unlink()
+        try:
+            os.link(outside, artifact)
+        except OSError as exc:
+            pytest.skip(f"Cannot create hard link: {exc}")
+
+        report = verify_run(run_dir)
+
+        assert not report.ok
+        assert report.artifacts_ok == 0
+        assert report.artifacts_corrupted == 1
+        assert any("Hard-linked" in issue.message for issue in report.errors)
+
+    def test_oversized_artifact_fails_without_unbounded_hashing(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "test_run"
+        data = b"12345"
+        events = _minimal_events()
+        events[2]["result_artifact"] = "large.bin"
+        events[2]["sha256"] = _hash12(data)
+        _write_run(run_dir, events, artifacts={"large.bin": data})
+        monkeypatch.setattr(verify_module, "MAX_ARTIFACT_BYTES", 4)
+
+        report = verify_run(run_dir)
+
+        assert not report.ok
+        assert report.artifacts_checked == 1
+        assert report.artifacts_ok == 0
+        assert any("verification byte limit" in issue.message for issue in report.errors)
+
+    def test_total_artifact_hash_budget_stops_later_reads(self, tmp_path, monkeypatch):
+        run_dir = tmp_path / "test_run"
+        first = b"1234"
+        second = b"5678"
+        events = _minimal_events()
+        events[2]["result_artifact"] = "first.bin"
+        events[2]["args_artifact"] = "second.bin"
+        events[2]["sha256"] = _hash12(first)
+        _write_run(
+            run_dir,
+            events,
+            artifacts={"first.bin": first, "second.bin": second},
+        )
+        monkeypatch.setattr(verify_module, "MAX_ARTIFACT_BYTES", 4)
+        monkeypatch.setattr(verify_module, "MAX_TOTAL_ARTIFACT_BYTES", 5)
+
+        report = verify_run(run_dir)
+
+        assert not report.ok
+        assert report.artifacts_checked == 2
+        assert report.artifacts_ok == 1
+        assert any("verification byte limit" in issue.message for issue in report.errors)
 
 
 class TestVerifyEventIdMonotonicity:

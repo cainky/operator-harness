@@ -5,12 +5,113 @@ import time
 
 import pytest
 
-from operator_core.chat.errors import SessionCapacityError
+from operator_core.chat.errors import ChatError, SessionCapacityError
 from operator_core.chat.session import SessionStore
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.5, float("nan"), float("inf"), None, "2"])
+def test_invalid_session_capacity_is_rejected_without_changing_configuration(value):
+    with pytest.raises(ValueError, match="max_sessions"):
+        SessionStore(max_sessions=value)
+    store = SessionStore(max_sessions=2)
+    with pytest.raises(ValueError, match="max_sessions"):
+        store.max_sessions = value
+    assert store.max_sessions == 2
+
+
+@pytest.mark.parametrize("value", [True, -1, float("nan"), float("inf"), None, "2"])
+def test_invalid_session_ttl_is_rejected_without_changing_configuration(value):
+    with pytest.raises(ValueError, match="session_ttl_s"):
+        SessionStore(session_ttl_s=value)
+    store = SessionStore(session_ttl_s=2)
+    with pytest.raises(ValueError, match="session_ttl_s"):
+        store.session_ttl_s = value
+    assert store.session_ttl_s == 2
+
+
+async def test_invalid_capacity_cannot_disable_session_bound():
+    store = SessionStore(max_sessions=1)
+    async with store.locked_session("existing"):
+        with pytest.raises(ValueError, match="max_sessions"):
+            store.max_sessions = float("nan")
+        with pytest.raises(SessionCapacityError):
+            await store.get_or_create("other")
+    assert store.list_sessions() == ["existing"]
+
+
+async def test_zero_session_capacity_rejects_new_sessions():
+    store = SessionStore(max_sessions=0, session_ttl_s=0)
+    with pytest.raises(SessionCapacityError):
+        await store.get_or_create("new")
+    assert store.count == 0
+
+
+async def test_reducing_capacity_evicts_oldest_idle_session():
+    store = SessionStore(max_sessions=3)
+    first, _ = await store.get_or_create("first")
+    second, _ = await store.get_or_create("second")
+    first.last_active_at = time.time() - 100
+    second.last_active_at = time.time() - 50
+    async with store.locked_session("active"):
+        store.max_sessions = 2
+        assert set(store.list_sessions()) == {"second", "active"}
+        assert store.count == store.max_sessions == 2
+        assert store.evictions_total == 1
+
+
+async def test_reducing_capacity_below_active_session_count_is_rejected():
+    store = SessionStore(max_sessions=3)
+    await store.get_or_create("idle")
+    async with store.locked_session("first"):
+        async with store.locked_session("second"):
+            with pytest.raises(ValueError, match="active sessions"):
+                store.max_sessions = 1
+            assert store.max_sessions == store.count == 3
+            assert set(store.list_sessions()) == {"idle", "first", "second"}
+            assert store.evictions_total == 0
+        store.max_sessions = 1
+        assert store.list_sessions() == ["first"]
 
 
 class TestTTLEviction:
     """Sessions past TTL should be evicted on cleanup."""
+
+    async def test_expired_idle_session_is_replaced_when_accessed_directly(self):
+        store = SessionStore(session_ttl_s=60)
+        old, old_lock = await store.get_or_create("expired")
+        old.last_active_at = time.time() - 120
+        replacement, replacement_lock = await store.get_or_create("expired")
+        assert replacement is not old
+        assert replacement_lock is not old_lock
+        assert store.evictions_total == 1
+
+    async def test_expired_busy_session_is_not_replaced_until_idle(self):
+        store = SessionStore(session_ttl_s=60)
+        async with store.locked_session("busy") as original:
+            original.last_active_at = time.time() - 120
+            same, _ = await store.get_or_create("busy")
+            assert same is original
+        replacement, _ = await store.get_or_create("busy")
+        assert replacement is not original
+
+    async def test_expired_lookup_does_not_evict_another_busy_session(self):
+        store = SessionStore(max_sessions=2, session_ttl_s=60)
+        old, _ = await store.get_or_create("expired")
+        async with store.locked_session("busy") as busy:
+            old.last_active_at = time.time() - 120
+            replacement, _ = await store.get_or_create("expired")
+            assert replacement is not old
+            assert store.get("busy") is busy
+            assert store.count == 2
+
+    @pytest.mark.parametrize("session_id", ["", "\ud800"])
+    async def test_invalid_session_id_cannot_create_or_delete_session(self, session_id):
+        store = SessionStore()
+        with pytest.raises(ChatError):
+            await store.get_or_create(session_id)
+        with pytest.raises(ChatError):
+            await store.delete(session_id)
+        assert store.count == 0
 
     async def test_expired_session_evicted(self):
         """Session older than TTL gets removed."""
@@ -24,6 +125,68 @@ class TestTTLEviction:
         assert evicted == 1
         assert store.get("old-session") is None
         assert store.count == 0
+
+    async def test_repeated_cancellation_during_lease_cleanup_does_not_leak(self):
+        store = SessionStore(max_sessions=1)
+        entered = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def holder():
+            async with store.locked_session("cancel-twice"):
+                entered.set()
+                await blocked.wait()
+
+        task = asyncio.create_task(holder())
+        await entered.wait()
+
+        # Hold the bookkeeping lock so lease release waits in the context
+        # manager's finally block, then cancel once to enter cleanup and again
+        # while that cleanup is waiting.
+        async with store._store_lock:
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert store._active_leases == {}
+        assert store._lease_idle_events == {}
+        async with store.locked_session("replacement"):
+            assert store._active_leases == {"replacement": 1}
+
+    async def test_repeated_cancellation_during_reset_cleanup_unblocks_session(self):
+        store = SessionStore()
+        entered = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def holder():
+            async with store.locked_session("reset-cancel-twice"):
+                entered.set()
+                await blocked.wait()
+
+        holder_task = asyncio.create_task(holder())
+        await entered.wait()
+        deletion = asyncio.create_task(store.delete("reset-cancel-twice"))
+        while "reset-cancel-twice" not in store._deleting:
+            await asyncio.sleep(0)
+
+        async with store._store_lock:
+            deletion.cancel()
+            await asyncio.sleep(0)
+            deletion.cancel()
+            await asyncio.sleep(0)
+
+        with pytest.raises(asyncio.CancelledError):
+            await deletion
+        assert "reset-cancel-twice" not in store._deleting
+
+        holder_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await holder_task
+        async with store.locked_session("reset-cancel-twice"):
+            assert store._active_leases == {"reset-cancel-twice": 1}
 
     async def test_active_session_survives_ttl(self):
         """Recently active session should not be evicted."""
@@ -63,6 +226,45 @@ class TestTTLEviction:
 
 class TestLRUEviction:
     """When over max_sessions after TTL pass, LRU eviction kicks in."""
+
+    async def test_second_reset_continues_when_first_reset_is_cancelled(self):
+        store = SessionStore()
+        async with store.locked_session("shared"):
+            first = asyncio.create_task(store.delete("shared"))
+            while "shared" not in store._deleting:
+                await asyncio.sleep(0)
+            second = asyncio.create_task(store.delete("shared"))
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await asyncio.sleep(0)
+            assert not second.done()
+        assert await second is True
+        assert store.get("shared") is None
+
+    async def test_waiting_reset_does_not_delete_recreated_session(self):
+        store = SessionStore()
+        allow_second = asyncio.Event()
+        async with store.locked_session("shared"):
+            first = asyncio.create_task(store.delete("shared"))
+            while "shared" not in store._deleting:
+                await asyncio.sleep(0)
+            deletion = store._deleting["shared"]
+            original_wait = deletion.wait
+
+            async def delayed_wait():
+                await original_wait()
+                await allow_second.wait()
+
+            deletion.wait = delayed_wait
+            second = asyncio.create_task(store.delete("shared"))
+            await asyncio.sleep(0)
+        assert await first is True
+        replacement, _ = await store.get_or_create("shared")
+        allow_second.set()
+        assert await second is False
+        assert store.get("shared") is replacement
 
     async def test_oldest_evicted_when_over_max(self):
         """Creating 3rd session with max=2 evicts the oldest."""
@@ -297,6 +499,13 @@ class TestCleanupTriggering:
 
 class TestExplicitCleanup:
     """Test the explicit cleanup() API."""
+
+    async def test_cleanup_respects_zero_timestamp(self):
+        store = SessionStore(session_ttl_s=60.0)
+        session, _ = await store.get_or_create("zero")
+        session.last_active_at = 0.0
+        assert await store.cleanup(now=0.0) == 0
+        assert store.get("zero") is session
 
     async def test_cleanup_returns_eviction_count(self):
         """cleanup() returns number of evicted sessions."""

@@ -14,7 +14,7 @@ class Mode(str, Enum):
 
     NORMAL = "normal"  # Proceed silently, prompt for dangerous
     SAFE = "safe"  # Prompt before any mutation
-    YOLO = "yolo"  # Skip all prompts (except hard-deny)
+    YOLO = "yolo"  # Allow ordinary operations; dangerous ones still prompt
 
 
 class PolicyDecision(str, Enum):
@@ -47,7 +47,7 @@ class PolicyEngine:
     Modes:
         NORMAL: Proceed silently, prompt for dangerous operations
         SAFE: Prompt before any mutation
-        YOLO: Skip all prompts (except hard-deny)
+        YOLO: Allow ordinary operations; dangerous ones still prompt
 
     Mode Matrix (for commands):
         Tool/Category          | YOLO  | Normal | Safe
@@ -67,7 +67,7 @@ class PolicyEngine:
         delete_file   | allow | prompt | prompt
     """
 
-    def __init__(self, mode: Mode, interactive: bool = True):
+    def __init__(self, mode: Mode | str, interactive: bool = True):
         """
         Initialize the policy engine.
 
@@ -77,6 +77,24 @@ class PolicyEngine:
         """
         self.mode = mode
         self.interactive = interactive
+
+    @property
+    def mode(self) -> Mode:
+        return self._mode
+
+    @mode.setter
+    def mode(self, value: Mode | str) -> None:
+        self._mode = Mode(value)
+
+    @property
+    def interactive(self) -> bool:
+        return self._interactive
+
+    @interactive.setter
+    def interactive(self, value: bool) -> None:
+        if type(value) is not bool:
+            raise TypeError("interactive must be a boolean")
+        self._interactive = value
 
     def _resolve_decision(
         self,

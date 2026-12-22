@@ -11,12 +11,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from operator_core import chain as _chain
+from operator_core.tools._anchored_fs import anchored_path
+from operator_core.tools._safe_read import FileTooLargeError
 from operator_core.version import SUPPORTED_API_VERSIONS as _SUPPORTED_API_VERSIONS
+
+MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_ARTIFACT_BYTES = 64 * 1024 * 1024
 
 
 @dataclass
@@ -48,7 +54,7 @@ class VerifyReport:
     has_run_start: bool = False
     has_run_end: bool = False
     core_api_version: int | None = None
-    # Hash chain (see operator_core.chain): "verified", "mismatch" or "unanchored".
+    # Hash chain: "verified", "mismatch", "unanchored" or resource-limited.
     chain_head: str | None = None
     chain_status: str = "unanchored"
 
@@ -97,6 +103,7 @@ class VerifyReport:
             "verified": "matches the anchor (log not modified since it was written)",
             "mismatch": "DOES NOT match the anchor (log was modified)",
             "unanchored": "no anchor to compare against (pass --expect-head)",
+            "unverified": "not checked (run log exceeded a verification resource limit)",
         }[self.chain_status]
         lines.append(f"  Chain head {self.chain_head}: {chain_text}")
 
@@ -138,16 +145,9 @@ _REQUIRED_FIELDS: dict[str, list[str]] = {
 }
 
 
-def _compute_file_hash(path: Path) -> str:
-    """Compute SHA-256 of a file, streaming."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()[:12]
+def _hash_artifact(data: bytes) -> tuple[str, int]:
+    """Hash bytes already read through the anchored file boundary."""
+    return hashlib.sha256(data).hexdigest()[:12], len(data)
 
 
 def _safe_artifact_path(artifacts_dir: Path, name: object) -> Path | None:
@@ -158,20 +158,9 @@ def _safe_artifact_path(artifacts_dir: Path, name: object) -> Path | None:
     try:
         if candidate.resolve().parent != artifacts_dir.resolve():
             return None
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return None
     return candidate
-
-
-def _logged_run_id(log_path: Path) -> str | None:
-    """run_id from the first event in the log, if it has a usable one."""
-    try:
-        with open(log_path, encoding="utf-8") as f:
-            first = json.loads(f.readline())
-    except (OSError, ValueError):
-        return None
-    run_id = first.get("run_id") if isinstance(first, dict) else None
-    return run_id if isinstance(run_id, str) and run_id else None
 
 
 def verify_run(
@@ -191,6 +180,7 @@ def verify_run(
     Raises:
         FileNotFoundError: If run.jsonl doesn't exist.
     """
+    run_dir = Path(os.path.abspath(run_dir))
     log_path = run_dir / "run.jsonl"
     if not log_path.exists():
         raise FileNotFoundError(f"Run log not found: {log_path}")
@@ -200,192 +190,277 @@ def verify_run(
     report = VerifyReport(run_id=run_dir.name)
     last_event_id: int | None = None
     span_ids_seen: set[str] = set()
+    chain_id = report.run_id
+    chain_digest: bytes | None = None
+    remaining_artifact_bytes = MAX_TOTAL_ARTIFACT_BYTES
 
-    with open(log_path, encoding="utf-8") as f:
-        for line_num, raw_line in enumerate(f, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-
-            # Parse JSON
-            try:
-                ev = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                report.issues.append(
-                    VerifyIssue("error", line_num, None, f"Invalid JSON: {exc}")
-                )
-                continue
-
-            report.total_events += 1
-
-            # Must be a dict
-            if not isinstance(ev, dict):
-                report.issues.append(
-                    VerifyIssue("error", line_num, None, "Event is not a JSON object")
-                )
-                continue
-
-            # Required base fields
-            event_id = ev.get("event_id")
-            event_type = ev.get("event")
-
-            if event_type is None:
-                report.issues.append(
-                    VerifyIssue("error", line_num, event_id, "Missing 'event' field")
-                )
-                continue
-
-            if "timestamp" not in ev:
-                sev = "error" if strict else "warning"
-                report.issues.append(
-                    VerifyIssue(sev, line_num, event_id, "Missing 'timestamp' field")
-                )
-
-            # event_id monotonicity
-            if event_id is not None:
-                if not isinstance(event_id, int):
+    def bounded_text_lines():
+        nonlocal chain_id, chain_digest
+        try:
+            for line_num, raw_bytes in _chain.iter_log_lines(log_path):
+                if chain_digest is None:
+                    # Seed from the first line read by this same pass. Separate
+                    # opens could mix versions during a concurrent file replacement.
+                    try:
+                        _chain.check_json_complexity(raw_bytes)
+                        first = json.loads(raw_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError, RecursionError):
+                        first = None
+                    logged_id = first.get("run_id") if isinstance(first, dict) else None
+                    if isinstance(logged_id, str) and logged_id:
+                        chain_id = logged_id
+                    chain_digest = _chain.genesis(chain_id)
+                chain_digest = hashlib.sha256(chain_digest + raw_bytes).digest()
+                try:
+                    yield line_num, raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
                     report.issues.append(
-                        VerifyIssue("error", line_num, event_id, "event_id is not an integer")
+                        VerifyIssue("error", line_num, None, "Invalid UTF-8")
                     )
-                elif last_event_id is not None and event_id <= last_event_id:
-                    report.issues.append(
-                        VerifyIssue(
-                            "error", line_num, event_id,
-                            f"event_id not monotonic: {event_id} <= {last_event_id}",
-                        )
-                    )
-                if isinstance(event_id, int):
-                    last_event_id = event_id
+        except _chain.RunLogLimitError as exc:
+            report.chain_status = "unverified"
+            report.issues.append(
+                VerifyIssue("error", exc.line_number, None, str(exc))
+            )
+        except OSError as exc:
+            report.chain_status = "unverified"
+            detail = exc.strerror or str(exc)
+            report.issues.append(
+                VerifyIssue("error", 1, None, f"Run log cannot be safely read: {detail}")
+            )
 
-            # Track special events
-            if event_type == "run_start":
-                report.has_run_start = True
-                # Check core API version compatibility
-                api_ver = ev.get("core_api_version")
-                if api_ver is not None:
-                    report.core_api_version = api_ver
-                    if isinstance(api_ver, int) and api_ver not in _SUPPORTED_API_VERSIONS:
-                        sev = "error" if strict else "warning"
-                        report.issues.append(
-                            VerifyIssue(
-                                sev, line_num, event_id,
-                                f"core_api_version={api_ver} not in "
-                                f"supported set {sorted(_SUPPORTED_API_VERSIONS)}",
-                            )
-                        )
-            elif event_type == "run_end":
-                report.has_run_end = True
+    for line_num, raw_line in bounded_text_lines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
 
-            # Schema validation: check required fields
-            required = _REQUIRED_FIELDS.get(event_type, []) if isinstance(event_type, str) else []
-            for req_field in required:
-                if req_field not in ev:
-                    report.issues.append(
-                        VerifyIssue(
-                            "error", line_num, event_id,
-                            f"{event_type}: missing required field '{req_field}'",
-                        )
-                    )
-
-            # Span validation
-            span_id = ev.get("span_id")
-            parent_span_id = ev.get("parent_span_id")
-            if not isinstance(span_id, (str, type(None))) or not isinstance(
-                parent_span_id, (str, type(None))
-            ):
-                report.issues.append(
-                    VerifyIssue("error", line_num, event_id, "span ids must be strings")
+        # Parse JSON
+        try:
+            _chain.check_json_complexity(stripped.encode("utf-8"))
+            ev = json.loads(stripped)
+        except _chain.RunLogJsonComplexityError as exc:
+            report.issues.append(
+                VerifyIssue("error", line_num, None, str(exc))
+            )
+            continue
+        except (ValueError, RecursionError) as exc:
+            report.issues.append(
+                VerifyIssue(
+                    "error", line_num, None,
+                    f"Invalid JSON: {type(exc).__name__}",
                 )
-                span_id = parent_span_id = None
-            if span_id is not None:
-                span_ids_seen.add(span_id)
-            if parent_span_id is not None and parent_span_id not in span_ids_seen:
-                sev = "error" if strict else "warning"
+            )
+            continue
+
+        report.total_events += 1
+
+        # Must be a dict
+        if not isinstance(ev, dict):
+            report.issues.append(
+                VerifyIssue("error", line_num, None, "Event is not a JSON object")
+            )
+            continue
+
+        # Required base fields
+        event_id = ev.get("event_id")
+        event_type = ev.get("event")
+
+        if event_type is None:
+            report.issues.append(
+                VerifyIssue("error", line_num, event_id, "Missing 'event' field")
+            )
+            continue
+
+        if "timestamp" not in ev:
+            sev = "error" if strict else "warning"
+            report.issues.append(
+                VerifyIssue(sev, line_num, event_id, "Missing 'timestamp' field")
+            )
+
+        # event_id monotonicity
+        if event_id is not None:
+            if not isinstance(event_id, int):
+                report.issues.append(
+                    VerifyIssue("error", line_num, event_id, "event_id is not an integer")
+                )
+            elif last_event_id is not None and event_id <= last_event_id:
                 report.issues.append(
                     VerifyIssue(
-                        sev, line_num, event_id,
-                        f"parent_span_id '{parent_span_id}' not seen earlier",
+                        "error", line_num, event_id,
+                        f"event_id not monotonic: {event_id} <= {last_event_id}",
                     )
                 )
+            if isinstance(event_id, int):
+                last_event_id = event_id
 
-            # Artifact validation
-            for artifact_field in ("result_artifact", "args_artifact",
-                                   "messages_artifact", "raw_response_artifact"):
-                artifact_name = ev.get(artifact_field)
-                if artifact_name is None:
-                    continue
-
-                report.artifacts_checked += 1
-                artifact_path = _safe_artifact_path(artifacts_dir, artifact_name)
-                if artifact_path is None:
-                    report.artifacts_corrupted += 1
-                    report.issues.append(
-                        VerifyIssue(
-                            "error", line_num, event_id,
-                            f"Artifact path is not a plain file name inside artifacts/: "
-                            f"{str(artifact_name)[:80]!r}",
-                        )
-                    )
-                    continue
-
-                if not artifact_path.is_file():
-                    report.artifacts_missing += 1
+        # Track special events
+        if event_type == "run_start":
+            report.has_run_start = True
+            # Check core API version compatibility
+            api_ver = ev.get("core_api_version")
+            if api_ver is not None:
+                report.core_api_version = api_ver
+                if isinstance(api_ver, int) and api_ver not in _SUPPORTED_API_VERSIONS:
                     sev = "error" if strict else "warning"
                     report.issues.append(
                         VerifyIssue(
                             sev, line_num, event_id,
-                            f"Artifact not found: {artifact_name}",
+                            f"core_api_version={api_ver} not in "
+                            f"supported set {sorted(_SUPPORTED_API_VERSIONS)}",
+                        )
+                    )
+        elif event_type == "run_end":
+            report.has_run_end = True
+
+        # Schema validation: check required fields
+        required = _REQUIRED_FIELDS.get(event_type, []) if isinstance(event_type, str) else []
+        for req_field in required:
+            if req_field not in ev:
+                report.issues.append(
+                    VerifyIssue(
+                        "error", line_num, event_id,
+                        f"{event_type}: missing required field '{req_field}'",
+                    )
+                )
+
+        # Span validation
+        span_id = ev.get("span_id")
+        parent_span_id = ev.get("parent_span_id")
+        if not isinstance(span_id, (str, type(None))) or not isinstance(
+            parent_span_id, (str, type(None))
+        ) or any(
+            isinstance(value, str) and len(value) > 256
+            for value in (span_id, parent_span_id)
+        ):
+            report.issues.append(
+                VerifyIssue(
+                    "error", line_num, event_id,
+                    "span ids must be strings of at most 256 characters",
+                )
+            )
+            span_id = parent_span_id = None
+        if span_id is not None:
+            span_ids_seen.add(span_id)
+        if parent_span_id is not None and parent_span_id not in span_ids_seen:
+            sev = "error" if strict else "warning"
+            report.issues.append(
+                VerifyIssue(
+                    sev, line_num, event_id,
+                    f"parent_span_id '{parent_span_id}' not seen earlier",
+                )
+            )
+
+        # Artifact validation
+        for artifact_field in ("result_artifact", "args_artifact",
+                               "messages_artifact", "raw_response_artifact"):
+            artifact_name = ev.get(artifact_field)
+            if artifact_name is None:
+                continue
+
+            report.artifacts_checked += 1
+            artifact_path = _safe_artifact_path(artifacts_dir, artifact_name)
+            if artifact_path is None:
+                report.artifacts_corrupted += 1
+                report.issues.append(
+                    VerifyIssue(
+                        "error", line_num, event_id,
+                        f"Artifact path is not a plain file name inside artifacts/: "
+                        f"{str(artifact_name)[:80]!r}",
+                    )
+                )
+                continue
+
+            if not artifact_path.is_file():
+                report.artifacts_missing += 1
+                sev = "error" if strict else "warning"
+                report.issues.append(
+                    VerifyIssue(
+                        sev, line_num, event_id,
+                        f"Artifact not found: {artifact_name}",
+                    )
+                )
+                continue
+
+            # If event has a sha256 field, verify it
+            logged_hash = ev.get("sha256")
+            if logged_hash is not None:
+                try:
+                    with anchored_path(run_dir, artifact_path) as safe_artifact:
+                        artifact_data = safe_artifact.read(
+                            min(MAX_ARTIFACT_BYTES, remaining_artifact_bytes)
+                        )
+                    actual_hash, bytes_read = _hash_artifact(artifact_data)
+                    remaining_artifact_bytes -= bytes_read
+                except FileTooLargeError:
+                    # Stop further artifact reads once any budget is exceeded.
+                    remaining_artifact_bytes = 0
+                    report.issues.append(
+                        VerifyIssue(
+                            "error", line_num, event_id,
+                            f"Artifact exceeds verification byte limit: {artifact_name}",
                         )
                     )
                     continue
-
-                # If event has a sha256 field, verify it
-                logged_hash = ev.get("sha256")
-                if logged_hash is not None:
-                    actual_hash = _compute_file_hash(artifact_path)
-                    if actual_hash != logged_hash:
-                        report.artifacts_corrupted += 1
-                        report.issues.append(
-                            VerifyIssue(
-                                "error", line_num, event_id,
-                                f"Artifact hash mismatch: {artifact_name} "
-                                f"(logged={logged_hash}, actual={actual_hash})",
-                            )
+                except FileNotFoundError:
+                    report.artifacts_missing += 1
+                    sev = "error" if strict else "warning"
+                    report.issues.append(
+                        VerifyIssue(sev, line_num, event_id, f"Artifact not found: {artifact_name}")
+                    )
+                    continue
+                except OSError as exc:
+                    report.artifacts_corrupted += 1
+                    detail = exc.strerror or str(exc)
+                    report.issues.append(
+                        VerifyIssue(
+                            "error", line_num, event_id,
+                            f"Artifact cannot be safely read: {artifact_name} ({detail})",
                         )
-                    else:
-                        report.artifacts_ok += 1
+                    )
+                    continue
+                if actual_hash != logged_hash:
+                    report.artifacts_corrupted += 1
+                    report.issues.append(
+                        VerifyIssue(
+                            "error", line_num, event_id,
+                            f"Artifact hash mismatch: {artifact_name} "
+                            f"(logged={logged_hash}, actual={actual_hash})",
+                        )
+                    )
                 else:
                     report.artifacts_ok += 1
+            else:
+                report.artifacts_ok += 1
 
-    # Hash chain: the recomputed head must equal the head the harness recorded. The
-    # chain is seeded with the run id recorded in the log, so a renamed or archived
-    # run directory still verifies.
-    chain_id = _logged_run_id(log_path) or report.run_id
-    report.chain_head, _ = _chain.chain_of_file(log_path, chain_id)
-    if expect_head is None:
-        try:
-            anchor = _chain.read_anchor(chain_id)
-        except ValueError:  # run id unusable as an anchor file name
-            anchor = None
-        expect_head = anchor["chain_head"] if anchor else None
-    if expect_head is not None:
-        if expect_head.strip().lower() == report.chain_head:
-            report.chain_status = "verified"
+    # Hash and validate the same byte stream. The chain is seeded with the run id from
+    # the first event so a renamed or archived run directory still verifies.
+    if chain_digest is None:
+        chain_digest = _chain.genesis(chain_id)
+    if report.chain_status != "unverified":
+        report.chain_head = chain_digest.hex()
+        if expect_head is None:
+            try:
+                anchor = _chain.read_anchor(chain_id)
+            except ValueError:  # run id unusable as an anchor file name
+                anchor = None
+            expect_head = anchor["chain_head"] if anchor else None
+        if expect_head is not None:
+            if expect_head.strip().lower() == report.chain_head:
+                report.chain_status = "verified"
+            else:
+                report.chain_status = "mismatch"
+                report.issues.append(VerifyIssue(
+                    "error", 0, None,
+                    f"Hash chain mismatch: log hashes to {report.chain_head}, "
+                    f"expected {expect_head.strip().lower()} (the log was modified)",
+                ))
         else:
-            report.chain_status = "mismatch"
+            # No anchor and no --expect-head: nothing proves the log is unmodified.
+            # Deleting the anchor must not turn a tampered log into a clean "OK".
             report.issues.append(VerifyIssue(
-                "error", 0, None,
-                f"Hash chain mismatch: log hashes to {report.chain_head}, "
-                f"expected {expect_head.strip().lower()} (the log was modified)",
+                "error" if strict else "warning", 0, None,
+                "Integrity NOT checked: no saved anchor for this run and no --expect-head",
             ))
-    else:
-        # No anchor and no --expect-head: nothing proves the log is unmodified. Deleting
-        # the anchor must not turn a tampered log into a clean "OK", so this is a
-        # warning (an error with --strict), never silence.
-        report.issues.append(VerifyIssue(
-            "error" if strict else "warning", 0, None,
-            "Integrity NOT checked: no saved anchor for this run and no --expect-head",
-        ))
 
     # Structural checks
     if not report.has_run_start:

@@ -3,6 +3,7 @@
 from io import StringIO
 from unittest.mock import patch
 
+import pytest
 from rich.console import Console
 
 from operator_core.policy.prompt import (
@@ -14,6 +15,15 @@ from operator_core.policy.prompt import (
 
 class TestPromptResponse:
     """Tests for PromptResponse enum."""
+
+    def test_unsupported_timeout_is_rejected_before_prompting(self):
+        with pytest.raises(ValueError, match="timeouts are not supported"):
+            prompt_for_approval("run", "command", [], timeout=1)
+
+    @pytest.mark.parametrize("default", [None, "false", 0, 1])
+    def test_default_must_be_boolean(self, default):
+        with pytest.raises(TypeError, match="default_allow"):
+            prompt_for_approval("run", "command", [], default_allow=default)
 
     def test_prompt_response_values(self):
         assert PromptResponse.ALLOW == "allow"
@@ -27,6 +37,12 @@ class TestPromptResponse:
 
 class TestBuildPanelContent:
     """Tests for panel content building."""
+
+    def test_reason_codes_escape_terminal_controls(self):
+        content = _build_panel_content("run", "details", ["reason\x1b[2J\rforged"])
+        assert "reason\\x1b[2J\\rforged" in content.plain
+        assert "\x1b" not in content.plain
+        assert "\r" not in content.plain
 
     def test_build_panel_content_includes_operation(self):
         content = _build_panel_content(
@@ -376,6 +392,16 @@ class TestUnknownInput:
         output_text = output.getvalue()
         assert "Unknown response" in output_text
         assert "deny" in output_text.lower()
+
+    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    def test_unknown_input_is_printed_as_escaped_text(self, mock_interactive):
+        output = StringIO()
+        console = Console(file=output, force_terminal=False, width=120)
+        with patch.object(console, "input", return_value="[red]x[/red]\x1b[2J"):
+            result = prompt_for_approval("test", "details", [], console=console)
+        assert result == PromptResponse.DENY
+        assert "[red]x[/red]\\x1b[2j" in output.getvalue()
+        assert "\x1b" not in output.getvalue()
 
 
 class TestWhitespaceHandling:

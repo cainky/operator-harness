@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from operator_core.provider import Message
+import json
+
+from operator_core.provider import Message, ToolSchema
 
 from .errors import ContextOverflowError
 
@@ -23,15 +25,29 @@ def estimate_tokens(text: str | None) -> int:
 
 
 def estimate_message_tokens(msg: Message) -> int:
-    """Estimate tokens for a single message (content + overhead)."""
-    # ~4 tokens overhead per message for role/formatting
-    overhead = 4
-    return overhead + estimate_tokens(msg.content)
+    """Estimate message content, tool calls, and formatting overhead."""
+    tokens = 4 + estimate_tokens(msg.content)
+    tokens += estimate_tokens(msg.tool_call_id) + estimate_tokens(msg.name)
+    for call in msg.tool_calls or []:
+        # Providers may serialize either the original arguments or the parsed object.
+        parsed = json.dumps(call.arguments, ensure_ascii=True) if call.arguments is not None else ""
+        tokens += 4 + estimate_tokens(call.id) + estimate_tokens(call.name)
+        tokens += max(estimate_tokens(call.arguments_raw), estimate_tokens(parsed))
+    return tokens
 
 
 def estimate_messages_tokens(messages: list[Message]) -> int:
     """Estimate total tokens for a message list."""
     return sum(estimate_message_tokens(m) for m in messages)
+
+
+def estimate_tool_schemas_tokens(tools: list[ToolSchema]) -> int:
+    """Estimate the schemas included alongside messages in a provider request."""
+    return sum(
+        estimate_tokens(json.dumps({"name": tool.name, "description": tool.description,
+                                    "parameters": tool.parameters}, ensure_ascii=True)) + 8
+        for tool in tools
+    )
 
 
 def prune_messages(
@@ -49,6 +65,7 @@ def prune_messages(
     3. If max_tokens is set, drop oldest conversation messages until
        under budget. If system alone exceeds max_tokens, raise
        ContextOverflowError rather than silently returning empty.
+    4. When pruning, discard any leading answer whose user turn was removed.
 
     Returns a new list; does not mutate the input.
     """
@@ -78,7 +95,8 @@ def prune_messages(
     # Step 1: keep only last max_messages conversation messages
     if max_messages < 1:
         raise ValueError("max_messages must be >= 1")
-    if len(conversation) > max_messages:
+    trimmed = len(conversation) > max_messages
+    if trimmed:
         conversation = conversation[-max_messages:]
 
     # Step 2: if token budget set, drop oldest messages until under budget
@@ -92,11 +110,17 @@ def prune_messages(
             estimate_messages_tokens(system_msgs + conversation) > max_tokens
         ):
             conversation.pop(0)
+            trimmed = True
         # The newest message is the user's prompt: never silently drop it.
         if conversation and estimate_messages_tokens(system_msgs + conversation) > max_tokens:
             raise ContextOverflowError(
                 estimate_messages_tokens(system_msgs + conversation), max_tokens
             )
+
+    if trimmed:
+        first_user = next((i for i, msg in enumerate(conversation) if msg.role == "user"), None)
+        if first_user is not None:
+            conversation = conversation[first_user:]
 
     return system_msgs + conversation
 

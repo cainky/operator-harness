@@ -1,0 +1,149 @@
+"""Exercise isolated CLI runs with real Docker and a local scripted provider."""
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from operator_core.cli import app
+from operator_core.provider import CompletionResult, FinishReason, ToolCall
+from operator_core.report import generate_report
+from operator_core.runners.docker.detect import docker_available
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scenario", ["pass", "fail", "quoted-fail", "retry"])
+def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenario):
+    if not docker_available():
+        pytest.skip("Docker daemon unavailable")
+
+    source = tmp_path / "project"
+    source.mkdir()
+    (source / "result.txt").write_text("before", encoding="utf-8")
+    (source / "verify_check.py").write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "path = Path('result.txt')\n"
+        "assert path.read_text() == 'after'\n"
+        "try:\n"
+        "    path.write_text('unexpected')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('check workspace was writable')\n"
+        "if '--fail' in sys.argv:\n"
+        "    raise SystemExit(23)\n",
+        encoding="utf-8",
+    )
+    patch_path = tmp_path / "result.patch"
+
+    class Provider:
+        def __init__(self):
+            self.calls = 0
+            self.closed = False
+            self.messages = []
+
+        async def chat_completion(self, **kwargs):
+            self.messages.append(list(kwargs["messages"]))
+            actions = [("run_cmd", {"cmd": ["python", "--version"]})]
+            if scenario == "retry":
+                actions.append(("finish", {"message": "premature"}))
+            actions.extend([("write_file", {"path": "result.txt", "content": "after"}),
+                            ("finish", {"message": "done"})])
+            name, arguments = actions[self.calls]
+            self.calls += 1
+            return CompletionResult(
+                content=None, finish_reason=FinishReason.TOOL_CALLS,
+                tool_calls=[ToolCall(id=f"call-{self.calls}", name=name, arguments=arguments,
+                                     arguments_raw=json.dumps(arguments))],
+            )
+
+        async def close(self):
+            self.closed = True
+
+    provider = Provider()
+    monkeypatch.setattr("operator_core.cli.create_provider", lambda **kwargs: (provider, "scripted"))
+    check = ("python -c 'exit(23)'" if scenario == "quoted-fail"
+             else "python verify_check.py" + (" --fail" if scenario == "fail" else ""))
+    result = CliRunner().invoke(app, [
+        "run", "update result", "--tier", "isolated", "--yes", "--json",
+        "--workspace", str(source), "--check", check,
+        "--check-rounds", "1" if scenario == "retry" else "0",
+        "--patch-out", str(patch_path),
+    ])
+
+    failed = scenario in {"fail", "quoted-fail"}
+    assert result.exit_code == (8 if failed else 0), result.output
+    assert provider.calls == (4 if scenario == "retry" else 3) and provider.closed
+    if scenario == "retry":
+        assert any(message.role == "tool" and "NOT DONE" in (message.content or "")
+                   for message in provider.messages[2])
+    assert (source / "result.txt").read_text(encoding="utf-8") == "before"
+    events_path = next((tmp_path / ".operator-runs").glob("*/run.jsonl"))
+    config = json.loads((events_path.parent / "config.json").read_text(encoding="utf-8"))
+    assert config["source_workspace"] == str(source.resolve())
+    assert config["workspace"] != config["source_workspace"]
+    assert not Path(config["workspace"]).exists()
+    report = generate_report(events_path.parent)
+    assert report.to_dict()["source_workspace"] == str(source.resolve())
+    assert f"Source workspace: {source.resolve()}" in report.format_text()
+    assert config["runner"] == "docker" and config["docker_network"] == "none"
+    assert config["docker_readonly_root"] is True and config["docker_allow_root"] is False
+    assert config["check_workspace_readonly"] is True
+    assert config["done_check_count"] == 1 and config["check_timeout_s"] == 300
+    assert config["max_check_rounds"] == (1 if scenario == "retry" else 0)
+    assert "verify_check.py" not in json.dumps(config)
+    events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    start = next(event for event in events if event["event"] == "run_start")
+    assert start["source_workspace"] == str(source.resolve())
+    assert start["workspace_root"] == config["workspace"]
+    assert any(event["event"] == "tool_result" and event["tool"] == "run_cmd"
+               and event["success"] for event in events)
+    end = next(event for event in events if event["event"] == "run_end")
+    assert end["checks"] == ("failed" if failed else "passed")
+    if failed:
+        assert "exit 23" in end["final_message"]
+        assert not patch_path.exists()
+    else:
+        assert patch_path.is_file()
+        applied = CliRunner().invoke(app, ["apply-isolated-patch", str(patch_path),
+                                          "--workspace", str(source)])
+        assert applied.exit_code == 0, applied.output
+        assert (source / "result.txt").read_text(encoding="utf-8") == "after"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_startup_failure_retries_real_docker_cleanup(tmp_path, monkeypatch):
+    import operator_core.runners.docker.runner as docker_runner
+    from operator_core.cli import _run_agent
+    from operator_core.policy import Mode
+    from operator_core.runners.docker import DockerRunner
+
+    if not docker_available():
+        pytest.skip("Docker daemon unavailable")
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    runner = DockerRunner(allow_root=True)
+    container_id = runner._ensure_container(workspace)
+    remove = docker_runner.rm_container
+    attempts = []
+
+    def fail_once(*args, **kwargs):
+        attempts.append(args[0])
+        return False if len(attempts) == 1 else remove(*args, **kwargs)
+
+    def fail_provider(**kwargs):
+        raise ValueError("provider startup failed")
+
+    monkeypatch.setattr(docker_runner, "rm_container", fail_once)
+    monkeypatch.setattr("operator_core.cli.create_provider", fail_provider)
+    try:
+        with pytest.raises(ValueError, match="provider startup failed"):
+            await _run_agent("task", workspace, "model", Mode.NORMAL, 10, 60, True,
+                             tmp_path / "runs", runner=runner, check_runner=runner)
+        assert attempts == [container_id, container_id]
+        assert runner._container_id is None
+    finally:
+        runner.close()

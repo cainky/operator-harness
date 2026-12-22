@@ -24,6 +24,7 @@ _EXIT_CODE_MAP = {
     "user_abort": 5,
     "protocol_violation": 6,
     "abort": 7,
+    "check_failed": 8,
 }
 
 
@@ -196,7 +197,7 @@ def _budget_recommendations(budget_reason: str | None, report: ExplainReport) ->
         )
     elif budget_reason == "max_tool_calls":
         recs.append(
-            f"Increase tool call budget (--max-tool-calls) "
+            f"Break the task into smaller runs to reduce tool calls "
             f"(used {report.total_tool_calls} calls)"
         )
     elif budget_reason == "max_consecutive_failures":
@@ -211,7 +212,7 @@ def _budget_recommendations(budget_reason: str | None, report: ExplainReport) ->
         # Unknown budget — generic advice
         recs.append("A budget limit was exceeded — check run config")
 
-    recs.append(f"Re-run from this workspace: operator-harness run --continue {report.run_id}")
+    recs.append("Start a new run with an updated task; review the previous run log first")
     return recs
 
 
@@ -234,6 +235,13 @@ def _recommendations(report: ExplainReport) -> list[str]:
         if report.last_error:
             recs.insert(1, f"Last error: {report.last_error.error_message[:100]}")
         return recs
+
+    if status == "check_failed":
+        return [
+            "The model said it was done but the operator checks still failed",
+            "Run the same check command yourself to see the failure",
+            "Try a stronger model (--model) or raise the round limit (--check-rounds)",
+        ]
 
     if status == "needs_input":
         recs = ["The agent needs user input to continue"]
@@ -268,7 +276,7 @@ def _recommendations(report: ExplainReport) -> list[str]:
             recs.append("A process could not be killed — use --runner docker for isolation")
         elif report.last_tool and report.last_tool.error_code:
             recs.append(f"Last tool error: {report.last_tool.error_code}")
-        recs.append(f"Re-run from this workspace: operator-harness run --continue {report.run_id}")
+        recs.append("Start a new run with an updated task; review the previous run log first")
         return recs
 
     return [f"Unknown stop reason: {status}"]
@@ -296,12 +304,17 @@ def explain_run(run_dir: Path) -> ExplainReport:
     if not log_path.exists():
         raise FileNotFoundError(f"Run log not found: {log_path}")
 
+    from operator_core import chain
+
     events = []
-    with open(log_path, encoding="utf-8") as f:
-        for line in f:
-            stripped = line.strip()
-            if stripped:
-                events.append(json.loads(stripped))
+    for _, raw_line in chain.iter_log_lines(log_path):
+        chain.check_json_complexity(raw_line)
+        stripped = raw_line.decode("utf-8").strip()
+        if stripped:
+            event = json.loads(stripped)
+            if not isinstance(event, dict):
+                raise ValueError("Run log event must be a JSON object")
+            events.append(event)
 
     if not events:
         raise ValueError(f"Run log is empty: {log_path}")
@@ -382,6 +395,8 @@ def explain_run(run_dir: Path) -> ExplainReport:
         reason = "Budget exceeded (specific budget not recorded)"
     elif stop_reason == "protocol_violation":
         reason = f"Too many protocol violations ({protocol_violation_count} detected)"
+    elif stop_reason == "check_failed":
+        reason = "Model called finish but the operator checks kept failing"
     elif stop_reason == "success":
         reason = "Run completed successfully"
     elif stop_reason == "needs_input":

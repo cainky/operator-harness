@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -137,6 +138,21 @@ class TestGenerateReportBasic:
         with pytest.raises(FileNotFoundError):
             generate_report(tmp_path / "nonexistent")
 
+    def test_source_workspace_comes_from_run_start(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        _write_run(run_dir, [_run_start(workspace_root="/tmp/disposable",
+                                       source_workspace="/projects/source"), _run_end()],
+                   config={"source_workspace": "/unrelated"})
+        report = generate_report(run_dir)
+        assert report.workspace == "/tmp/disposable"
+        assert report.to_dict()["source_workspace"] == "/projects/source"
+        assert "Source workspace: /projects/source" in report.format_text()
+
+    def test_nonstring_source_workspace_is_ignored(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        _write_run(run_dir, [_run_start(source_workspace=["invalid"]), _run_end()])
+        assert "source_workspace" not in generate_report(run_dir).to_dict()
+
 
 class TestGenerateReportFiles:
     """File operations are tracked."""
@@ -208,6 +224,36 @@ class TestGenerateReportFiles:
         report = generate_report(run_dir)
         assert len(report.files) == 2
 
+    def test_failed_and_unfinished_file_attempts_show_their_outcomes(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        _write_run(run_dir, [_run_start(),
+            _tool_call(2, "write_file", {"path": "blocked.txt"}),
+            _tool_result(3, 2, "write_file", success=False, error_code="POLICY_DENIED"),
+            _tool_call(4, "delete_file", {"path": "unknown.txt"}), _run_end(stop_reason="error")])
+        report = generate_report(run_dir)
+        assert [item.success for item in report.files] == [False, None]
+        assert [item["success"] for item in report.to_dict()["files"]] == [False, None]
+        assert "blocked.txt (write, failed)" in report.format_text()
+        assert "unknown.txt (delete, result unavailable)" in report.format_text()
+
+
+@pytest.mark.parametrize("outcome,label", [("passed", "PASSED"), ("failed", "FAILED"),
+                                           ("not_run", "NOT RUN"), ("interrupted", "INTERRUPTED")])
+def test_report_includes_recorded_check_outcome(tmp_path, outcome, label):
+    run_dir = tmp_path / "test_run"
+    _write_run(run_dir, [_run_start(), _run_end(checks=outcome)])
+    report = generate_report(run_dir)
+    assert report.to_dict()["checks"] == outcome
+    assert f"Checks:   {label}" in report.format_text()
+
+
+def test_report_does_not_infer_check_outcome_from_old_log(tmp_path):
+    run_dir = tmp_path / "test_run"
+    _write_run(run_dir, [_run_start(), _run_end()])
+    report = generate_report(run_dir)
+    assert "checks" not in report.to_dict()
+    assert "Checks:" not in report.format_text()
+
 
 class TestGenerateReportCommands:
     """Command execution is tracked."""
@@ -244,6 +290,20 @@ class TestGenerateReportCommands:
         assert not report.commands[0].success
         assert len(report.failures) == 1
         assert report.failures[0].kind == "TIMEOUT"
+
+    def test_results_are_matched_by_id_and_missing_result_is_not_success(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        _write_run(run_dir, [_run_start(),
+            _tool_call(2, "run_cmd", {"cmd": ["first"]}),
+            _tool_call(3, "run_cmd", {"cmd": ["second"]}),
+            _tool_result(4, 2, "run_cmd", success=False, exit_code=2, duration_ms=11),
+            _tool_result(5, 3, "run_cmd", success=True, exit_code=0, duration_ms=22),
+            _tool_call(6, "run_cmd", {"cmd": ["unfinished"]}), _run_end(stop_reason="error")])
+        report = generate_report(run_dir)
+        assert [(c.command, c.success, c.exit_code, c.duration_ms) for c in report.commands] == [
+            ("first", False, 2, 11), ("second", True, 0, 22), ("unfinished", None, None, 0)]
+        assert "unfinished (result unavailable)" in report.format_text()
+        assert report.to_dict()["commands"][-1]["success"] is None
 
 
 class TestGenerateReportFailures:
@@ -306,6 +366,15 @@ class TestGenerateReportFailures:
         report = generate_report(run_dir)
         assert len(report.errors) == 1
         assert "ProviderError" in report.errors[0]
+
+    def test_retryable_error_is_labeled_without_assuming_recovery(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        error = {"event": "error", "error_type": "done_check_failed", "error_message": "check failed",
+                 "recoverable": True}
+        _write_run(run_dir, [_run_start(), error, _run_end(stop_reason="error", checks="failed")])
+        report = generate_report(run_dir)
+        assert report.errors == ["done_check_failed (retryable): check failed"]
+        assert "retryable" in report.to_json()
         assert report.status == "error"
 
 
@@ -324,6 +393,27 @@ class TestGenerateReportBudget:
         assert report.max_steps == 50
         assert report.max_tool_calls == 100
         assert report.max_wall_time_s == 600
+
+    def test_budget_from_cli_timeout_config(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        _write_run(run_dir, [_run_start(), _run_end()], config={"timeout": 90})
+        assert generate_report(run_dir).max_wall_time_s == 90
+
+    def test_budget_config_hard_link_is_not_read_as_run_metadata(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        _write_run(run_dir, [_run_start(), _run_end()], config={"max_steps": 50})
+        outside = tmp_path / "outside.json"
+        outside.write_text('{"max_steps":999}', encoding="utf-8")
+        config_path = run_dir / "config.json"
+        config_path.unlink()
+        try:
+            os.link(outside, config_path)
+        except OSError as exc:
+            pytest.skip(f"Cannot create hard link: {exc}")
+
+        report = generate_report(run_dir)
+
+        assert report.max_steps is None
 
     def test_budget_exceeded(self, tmp_path):
         run_dir = tmp_path / "test_run"
@@ -376,9 +466,9 @@ class TestReportFormatText:
         _write_run(run_dir, events)
         report = generate_report(run_dir)
         text = report.format_text()
-        assert "FILES TOUCHED" in text
+        assert "FILE OPERATIONS" in text
         assert "main.py" in text
-        assert "COMMANDS RUN" in text
+        assert "COMMAND ATTEMPTS" in text
         assert "pytest" in text
 
     def test_text_deduplicates_files(self, tmp_path):

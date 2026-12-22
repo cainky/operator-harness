@@ -9,7 +9,11 @@ import logging
 import math
 import os
 import secrets
+import shlex
+import subprocess
 import sys
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -18,18 +22,56 @@ import typer
 from rich.console import Console
 from rich.text import Text
 
-from operator_core.engine import AgentEngine, BudgetConfig
+from operator_core._async_cleanup import await_cleanup, retry_cleanup
+from operator_core.chat.budgets import ProviderBudget
+from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
+from operator_core.engine.checks import DEFAULT_CHECK_TIMEOUT_S, validate_done_checks
 from operator_core.events import reset_event_counter
+from operator_core.isolated_workspace import IsolatedWorkspace, IsolationError, apply_isolated_patch
 from operator_core.paycheck_signer import PaycheckSigner
 from operator_core.policy import Mode, PolicyEngine
 from operator_core.policy.display import visible_lines
 from operator_core.provider.factory import create_provider
-from operator_core.run_log import RunLog
+from operator_core.provider.text_tool_fallback import validate_text_tool_fallback
+from operator_core.run_log import RunLog, validate_run_id
 from operator_core.runners import NativeRunner, Runner
-from operator_core.spend import MockLedgerSigner, SignerBackend
+from operator_core.runners.docker import DockerRunnerError
+from operator_core.spend import MockLedgerSigner, SignerBackend, signer_cleanup_confirmed
 from operator_core.workspace_guard import dangerous_workspace_reason
 
 log = logging.getLogger(__name__)
+
+
+def _split_check_command(command: str, *, runner_type: str | None = None) -> list[str]:
+    """Parse check argv using the selected runner's platform conventions."""
+    if "\x00" in command:
+        raise ValueError("command must not contain NUL bytes")
+    try:
+        command.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("command must be valid Unicode text") from exc
+    if sys.platform != "win32" or (runner_type or "native").lower() in {"docker", "wsl"}:
+        return shlex.split(command)
+    import ctypes
+    from ctypes import wintypes
+
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    split = shell.CommandLineToArgvW
+    split.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    split.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel.LocalFree.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    # A dummy program name avoids the Windows parser's special argv[0] rules.
+    args = split("operator " + command, ctypes.byref(count))
+    if not args:
+        raise ValueError("could not parse command")
+    try:
+        return [args[i] for i in range(1, count.value)]
+    finally:
+        kernel.LocalFree(args)
+
 
 class CIPresetError(Exception):
     """Conflict between --ci and other flags."""
@@ -38,6 +80,7 @@ class CIPresetError(Exception):
 # CI budget defaults (tight but reasonable for automated jobs)
 CI_MAX_STEPS = 20
 CI_TIMEOUT = 300  # 5 minutes
+MAX_CLI_TIMEOUT_S = 2_147_483_647  # Keep runner and event-loop deadlines within signed 32-bit seconds.
 
 
 @dataclass
@@ -53,7 +96,9 @@ class RunOptions:
     timeout: int = 600
 
 
-def apply_ci_preset(opts: RunOptions) -> RunOptions:
+def apply_ci_preset(
+    opts: RunOptions, *, max_steps_explicit: bool = False, timeout_explicit: bool = False,
+) -> RunOptions:
     """Apply CI preset defaults and validate invariants.
 
     Hard invariants (always forced):
@@ -88,6 +133,11 @@ def apply_ci_preset(opts: RunOptions) -> RunOptions:
     if opts.yes:
         raise CIPresetError("--ci and --yes are contradictory: CI is non-interactive and safe-by-default")
 
+    try:
+        Mode(opts.mode.lower())
+    except ValueError as exc:
+        raise CIPresetError(f"unknown --mode {opts.mode!r} (use normal, safe or yolo)") from exc
+
     if opts.mode.lower() == "yolo":
         raise CIPresetError("--ci and --mode yolo are contradictory: CI requires safe mode")
 
@@ -98,7 +148,7 @@ def apply_ci_preset(opts: RunOptions) -> RunOptions:
     # Runner: docker unless the user explicitly picked another one.
     if opts.runner_type is None:
         opts.runner_type = "docker"
-    elif opts.runner_type != "docker":
+    elif opts.runner_type.lower() != "docker":
         # User explicitly chose non-docker runner
         log.warning(
             "CI preset recommends --runner docker for full isolation; "
@@ -107,9 +157,9 @@ def apply_ci_preset(opts: RunOptions) -> RunOptions:
         )
 
     # Tight budget defaults (only if user didn't override from CLI defaults)
-    if opts.max_steps == 50:  # CLI default
+    if not max_steps_explicit and opts.max_steps == 50:  # CLI default
         opts.max_steps = CI_MAX_STEPS
-    if opts.timeout == 600:  # CLI default
+    if not timeout_explicit and opts.timeout == 600:  # CLI default
         opts.timeout = CI_TIMEOUT
 
     return opts
@@ -216,16 +266,38 @@ def _create_workspace(base: Path | None) -> Path:
 
 
 def _parse_mode(mode_str: str, yes_flag: bool) -> Mode:
-    """Parse mode string and yes flag into Mode enum."""
-    if yes_flag:
-        return Mode.YOLO
+    """Parse the mode without treating an invalid value as normal."""
+    parsed = Mode(mode_str.lower())
+    return Mode.YOLO if yes_flag else parsed
 
-    mode_map = {
-        "normal": Mode.NORMAL,
-        "safe": Mode.SAFE,
-        "yolo": Mode.YOLO,
-    }
-    return mode_map.get(mode_str.lower(), Mode.NORMAL)
+
+def _close_unstarted_resources(*runners: object | None, signer: object | None = None) -> None:
+    """Close startup resources, retrying only unconfirmed cleanup."""
+    seen: set[int] = set()
+    retry_closers: list[Callable[[], object]] = []
+    for resource, require_confirmation in [*((runner, True) for runner in runners), (signer, False)]:
+        if resource is None or id(resource) in seen:
+            continue
+        seen.add(id(resource))
+        try:
+            close = getattr(resource, "close", None)
+        except Exception as exc:
+            log.warning("Startup resource cleanup failed: %s", type(exc).__name__)
+            retry_closers.append(lambda resource=resource: getattr(resource, "close")())
+            continue
+        if not callable(close):
+            if require_confirmation:
+                log.warning("Startup resource cleanup could not be confirmed")
+            continue
+        try:
+            result = close()
+            if not (result is True if require_confirmation else signer_cleanup_confirmed(resource, result)):
+                log.warning("Startup resource cleanup could not be confirmed")
+                retry_closers.append(close)
+        except Exception as exc:
+            log.warning("Startup resource cleanup failed: %s", type(exc).__name__)
+            retry_closers.append(close)
+    retry_cleanup(retry_closers)
 
 
 async def _run_agent(
@@ -236,9 +308,9 @@ async def _run_agent(
     max_steps: int,
     timeout: int,
     json_output: bool,
-    continue_from: str | None,
     runs_dir: Path,
     runner: Runner | None = None,
+    check_runner: Runner | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     text_tool_fallback: str = "auto",
@@ -247,76 +319,95 @@ async def _run_agent(
     max_spend_usd: float | None = None,
     spend_backend: str = "mock",
     paycheck_server: Path | None = None,
+    done_checks: list[list[str]] | None = None,
+    max_check_rounds: int = 3,
+    tier: str | None = None,
+    finalize_success: Callable[[], None] | None = None,
+    max_context_tokens: int = BudgetConfig.max_context_tokens,
+    max_output_tokens: int = BudgetConfig.max_output_tokens,
+    prepare_check_workspace: Callable[[], Path] | None = None,
+    runner_type: str | None = None,
+    source_workspace: Path | None = None,
 ) -> int:
     """Run the agent engine."""
-    # Reset event counter for fresh run
-    reset_event_counter()
-
-    # Generate run ID
-    run_id = _generate_run_id()
-
-    # Create provider using factory (handles routing based on model prefix)
-    provider, model_name = create_provider(
-        model=model,
-        base_url=base_url,
-        api_key=api_key,
-    )
-
-    # Create policy engine
-    policy = PolicyEngine(mode=mode, interactive=not json_output)
-
-    # Create run log
-    config = {
-        "task": task,
-        "model": model,
-        "mode": mode.value,
-        "workspace": str(workspace),
-        "max_steps": max_steps,
-        "timeout": timeout,
-    }
-    if continue_from:
-        config["continued_from"] = continue_from
-    if max_spend_usd is not None:
-        config["max_spend_usd"] = max_spend_usd
-
-    run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config,
-                     echo=sys.stdout if json_output else None)
-
-    # Create budget config
-    budget = BudgetConfig(
-        max_steps=max_steps,
-        max_wall_time_s=timeout,
-        max_spend_usd=max_spend_usd,
-    )
-
-    # Spend wallet. Only a mock ledger exists today: no keys, no real payments.
+    provider = None
+    run_log = None
     signer: SignerBackend | None = None
-    if max_spend_usd is not None:
-        signer = (
-            PaycheckSigner(max_spend_usd, ["node", str(paycheck_server)])
-            if spend_backend == "paycheck" and paycheck_server is not None
-            else MockLedgerSigner(cap_usd=max_spend_usd)
-        )
+    engine_started = False
+    exit_code: ExitCode | None = None
+    provider_close_attempted = False
 
-    confirmation_callback = _make_confirmation_callback(json_output, console)
-
-    # Create engine
-    engine = AgentEngine(
-        provider=provider,
-        workspace=workspace,
-        run_log=run_log,
-        policy=policy,
-        budget=budget,
-        model=model_name,
-        confirmation_callback=confirmation_callback,
-        runner=runner,
-        text_tool_fallback=text_tool_fallback,
-        allow_sensitive=allow_sensitive,
-        redact_artifacts=redact_artifacts,
-        signer=signer,
-    )
+    async def close_provider() -> None:
+        nonlocal provider_close_attempted
+        if provider_close_attempted or provider is None:
+            return
+        _, error, cancelled = await await_cleanup(provider.close())
+        provider_close_attempted = True
+        if cancelled:
+            raise asyncio.CancelledError
+        if isinstance(error, asyncio.CancelledError):
+            raise RuntimeError("Provider cleanup was cancelled") from error
+        if error is not None:
+            raise error
 
     try:
+        reset_event_counter()
+        run_id = _generate_run_id()
+        provider, model_name = create_provider(model=model, base_url=base_url, api_key=api_key)
+        policy = PolicyEngine(mode=mode, interactive=not json_output)
+        budget = BudgetConfig(max_steps=max_steps, max_wall_time_s=timeout,
+                              max_spend_usd=max_spend_usd, max_context_tokens=max_context_tokens,
+                              max_output_tokens=max_output_tokens)
+        config = {
+            "task": task, "model": model, "mode": mode.value, "workspace": str(workspace),
+            "max_steps": max_steps, "max_tool_calls": budget.max_tool_calls, "timeout": timeout,
+            "max_context_tokens": max_context_tokens, "max_output_tokens": max_output_tokens,
+            "allow_sensitive": allow_sensitive, "redact_artifacts": redact_artifacts,
+            "text_tool_fallback": text_tool_fallback,
+        }
+        if runner_type is not None:
+            config["runner"] = runner_type
+        elif runner is None:
+            config["runner"] = "native"
+        if runner_type == "docker" and runner is not None:
+            config["docker_network"] = runner.network
+            config["docker_readonly_root"] = runner.readonly_root
+            config["docker_allow_root"] = runner.allow_root
+            if done_checks:
+                check_backend = check_runner if check_runner is not None else runner
+                config["check_workspace_readonly"] = check_backend.readonly_workspace
+        if max_spend_usd is not None:
+            config["max_spend_usd"] = max_spend_usd
+        if tier:
+            config["tier"] = tier
+        if source_workspace is not None:
+            config["source_workspace"] = str(source_workspace)
+        if done_checks:
+            # Do not persist check arguments, which may contain credentials.
+            config["done_check_count"] = len(done_checks)
+            config["max_check_rounds"] = max_check_rounds
+            config["check_timeout_s"] = DEFAULT_CHECK_TIMEOUT_S
+
+        run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config,
+                         echo=sys.stdout if json_output else None)
+        if max_spend_usd is not None:
+            signer = (
+                PaycheckSigner(max_spend_usd, ["node", str(paycheck_server)])
+                if spend_backend == "paycheck" and paycheck_server is not None
+                else MockLedgerSigner(cap_usd=max_spend_usd)
+            )
+
+        engine = AgentEngine(
+            provider=provider, workspace=workspace, run_log=run_log, policy=policy,
+            budget=budget, model=model_name,
+            confirmation_callback=_make_confirmation_callback(json_output, console),
+            runner=runner, check_runner=check_runner, prepare_check_workspace=prepare_check_workspace,
+            text_tool_fallback=text_tool_fallback,
+            allow_sensitive=allow_sensitive, redact_artifacts=redact_artifacts, signer=signer,
+            done_checks=done_checks, max_check_rounds=max_check_rounds,
+            finalize_success=finalize_success, before_finalize_success=close_provider,
+            source_workspace=source_workspace,
+        )
         # Run the agent
         if not json_output:
             console.print(f"[bold]Starting run {run_id}[/bold]")
@@ -324,6 +415,7 @@ async def _run_agent(
             console.print(f"Model: {model}")
             console.print(f"Mode: {mode.value}")
 
+        engine_started = True  # The engine now owns runner and signer cleanup.
         exit_code = await engine.run(task)
 
         if not json_output:
@@ -332,8 +424,29 @@ async def _run_agent(
         return exit_code.value
 
     finally:
-        await provider.close()
-        _seal_run_log(run_log)
+        active_exception = (sys.exc_info()[0] is not None or
+                            (exit_code is not None and exit_code != ExitCode.SUCCESS))
+        cleanup_cancelled = False
+        # Before engine.run takes ownership, startup failures must close every
+        # supplied resource. Preserve the startup error if cleanup also fails.
+        if not engine_started:
+            _, error, cleanup_cancelled = await await_cleanup(
+                asyncio.to_thread(_close_unstarted_resources, check_runner, runner, signer=signer)
+            )
+            if error is not None:
+                log.warning("Startup resource cleanup failed: %s", type(error).__name__)
+        try:
+            try:
+                await close_provider()
+            except Exception:
+                if not active_exception and not cleanup_cancelled:
+                    raise
+                log.warning("Provider cleanup failed during startup or run")
+        finally:
+            if run_log is not None:
+                _seal_run_log(run_log)
+        if cleanup_cancelled:
+            raise asyncio.CancelledError
 
 
 def _seal_run_log(run_log: RunLog) -> None:
@@ -363,22 +476,31 @@ def run(
         "normal", "--mode", help="Execution mode: normal, safe, or yolo (yolo also needs --yes)"
     ),
     yes: bool = typer.Option(
-        False, "--yes", "-y", help="Skip prompts (YOLO mode)"
+        False, "--yes", "-y", help="YOLO: dangerous commands and caution payments prompt"
     ),
     ci: bool = typer.Option(
         False, "--ci", help="CI preset: docker runner, safe mode, non-interactive, tight budgets"
     ),
-    max_steps: int = typer.Option(
-        50, "--max-steps", help="Maximum number of steps"
+    max_steps: int | None = typer.Option(
+        None, "--max-steps", min=1, help="Maximum number of steps (default 50; 20 with --ci)"
     ),
-    timeout: int = typer.Option(
-        600, "--timeout", help="Wall time limit in seconds"
+    timeout: int | None = typer.Option(
+        None, "--timeout", min=1, max=MAX_CLI_TIMEOUT_S,
+        help="Wall time limit in seconds (default 600; 300 with --ci)"
+    ),
+    max_context_tokens: int = typer.Option(
+        BudgetConfig.max_context_tokens, "--context-tokens", min=1, max=MAX_CLI_TIMEOUT_S,
+        help="Estimated context budget including response space (default 16000)"
+    ),
+    max_output_tokens: int = typer.Option(
+        BudgetConfig.max_output_tokens, "--output-tokens", min=1, max=MAX_CLI_TIMEOUT_S,
+        help="Response token cap; may be reduced to fit context (default 4096)"
     ),
     json_output: bool = typer.Option(
         False, "--json", help="JSONL output to stdout"
     ),
     continue_from: str | None = typer.Option(
-        None, "--continue", help="Continue from run ID"
+        None, "--continue", help="Unsupported: start a new run instead"
     ),
     runner_type: str | None = typer.Option(
         None, "--runner",
@@ -439,6 +561,23 @@ def run(
         None, "--paycheck-server",
         help="Path to paycheck-mcp's dist/server.js (needs Node; for --spend-backend paycheck)",
     ),
+    check: list[str] = typer.Option(
+        [], "--check",
+        help="Command the engine runs after the model calls finish (repeatable). "
+             "All must exit 0, else the model is sent back to work. "
+             "Windows native uses Windows quoting; Docker and WSL use POSIX quoting.",
+    ),
+    check_rounds: int = typer.Option(
+        3, "--check-rounds", min=0,
+        help="How many times a failed check sends the model back before the run ends as check_failed",
+    ),
+    tier: str | None = typer.Option(
+        None, "--tier",
+        help="Scrutiny tier: trusted, standard, contained, or isolated (patch output, yolo allowed)",
+    ),
+    patch_out: Path | None = typer.Option(
+        None, "--patch-out", help="New patch file outside the workspace (required for isolated tier)"
+    ),
     allow_host_payments: bool = typer.Option(
         False, "--allow-host-payments",
         help="Allow --max-spend-usd with --runner docker --docker-network none. "
@@ -446,6 +585,14 @@ def run(
     ),
 ) -> None:
     """Execute a task."""
+    if continue_from is not None:
+        typer.echo("Error: --continue is not supported; start a new run instead", err=True)
+        raise typer.Exit(code=1)
+    try:
+        validate_text_tool_fallback(text_tool_fallback)
+    except ValueError:
+        typer.echo("Error: --text-tool-fallback must be off, on, or auto", err=True)
+        raise typer.Exit(code=1)
     # Handle stdin task
     actual_task = task
     if task == "-":
@@ -453,6 +600,11 @@ def run(
         if not actual_task:
             typer.echo("Error: No task provided via stdin", err=True)
             raise typer.Exit(code=1)
+
+    max_steps_explicit = max_steps is not None
+    timeout_explicit = timeout is not None
+    max_steps = 50 if max_steps is None else max_steps
+    timeout = 600 if timeout is None else timeout
 
     # Apply CI preset if requested
     if ci:
@@ -466,7 +618,11 @@ def run(
             timeout=timeout,
         )
         try:
-            opts = apply_ci_preset(opts)
+            opts = apply_ci_preset(
+                opts,
+                max_steps_explicit=max_steps_explicit,
+                timeout_explicit=timeout_explicit,
+            )
         except CIPresetError as e:
             typer.echo(f"Error: {e}", err=True)
             raise typer.Exit(code=1)
@@ -480,7 +636,9 @@ def run(
         timeout = opts.timeout
 
     # Parse mode. A typo must not silently downgrade "safe" to "normal".
-    if mode.lower() not in ("normal", "safe", "yolo"):
+    try:
+        execution_mode = _parse_mode(mode, yes)
+    except ValueError:
         typer.echo(f"Error: unknown --mode {mode!r} (use normal, safe or yolo)", err=True)
         raise typer.Exit(code=1)
     if yes and mode.lower() == "safe":
@@ -489,13 +647,57 @@ def run(
     if mode.lower() == "yolo" and not yes:
         typer.echo("Error: --mode yolo needs --yes to confirm", err=True)
         raise typer.Exit(code=1)
-    execution_mode = _parse_mode(mode, yes)
+    if execution_mode == Mode.YOLO and (tier or "").lower() != "isolated":
+        typer.echo("Error: yolo requires --tier isolated", err=True)
+        raise typer.Exit(code=1)
 
-    # Create workspace
-    ws = _create_workspace(workspace)
-
-    # Determine runs directory
-    runs_dir = ws / ".runs"
+    if tier is not None:
+        from operator_core.tiers import TierError, resolve_tier
+        try:
+            resolved = resolve_tier(
+                tier,
+                runner_type=runner_type,
+                docker_network=docker_network,
+                yolo=execution_mode == Mode.YOLO,
+                check_count=len(check),
+            )
+        except TierError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
+        tier = resolved.tier
+        runner_type = resolved.runner_type
+        if tier in ("standard", "contained", "isolated") and execution_mode != Mode.YOLO:
+            execution_mode = Mode.SAFE
+        if tier in ("contained", "isolated") and (not docker_readonly or docker_allow_root):
+            typer.echo(f"Error: --tier {tier} requires a read-only container root and non-root execution", err=True)
+            raise typer.Exit(code=1)
+        if tier in ("contained", "isolated") and max_spend_usd is not None:
+            typer.echo(f"Error: --tier {tier} does not allow host-side payments", err=True)
+            raise typer.Exit(code=1)
+    done_checks: list[list[str]] = []
+    for raw_check in check:
+        try:
+            argv = validate_done_checks([_split_check_command(raw_check, runner_type=runner_type)])[0]
+        except ValueError as exc:
+            typer.echo(f"Error: invalid --check: {exc}", err=True)
+            raise typer.Exit(code=1)
+        done_checks.append(argv)
+    if tier == "isolated":
+        if workspace is None or not workspace.is_dir():
+            typer.echo("Error: --tier isolated needs an existing --workspace", err=True)
+            raise typer.Exit(code=1)
+        if patch_out is None:
+            typer.echo("Error: --tier isolated requires --patch-out", err=True)
+            raise typer.Exit(code=1)
+        if patch_out.exists() or patch_out.resolve().is_relative_to(workspace.resolve()):
+            typer.echo("Error: --patch-out must be a new file outside the workspace", err=True)
+            raise typer.Exit(code=1)
+        if not patch_out.absolute().parent.is_dir():
+            typer.echo("Error: --patch-out parent directory must exist", err=True)
+            raise typer.Exit(code=1)
+    elif patch_out is not None:
+        typer.echo("Error: --patch-out requires --tier isolated", err=True)
+        raise typer.Exit(code=1)
 
     if max_spend_usd is not None and not math.isfinite(max_spend_usd):
         typer.echo("Error: --max-spend-usd must be a finite number", err=True)
@@ -529,6 +731,13 @@ def run(
         )
         raise typer.Exit(code=1)
 
+    docker_user = (
+        "65534:65534"
+        if tier in ("contained", "isolated")
+        and (sys.platform == "win32" or getattr(os, "getuid", lambda: 0)() == 0)
+        else None
+    )
+
     # Create runner
     runner: Runner | None = None
     if runner_type.lower() == "wsl":
@@ -552,6 +761,7 @@ def run(
                 pids_limit=docker_pids,
                 readonly_root=docker_readonly,
                 allow_root=docker_allow_root,
+                user=docker_user,
             )
         except Exception as e:
             if ci:
@@ -570,31 +780,95 @@ def run(
         typer.echo(f"Error: Unknown runner type: {runner_type}", err=True)
         raise typer.Exit(code=1)
 
-    # Run the agent
-    exit_code = asyncio.run(
-        _run_agent(
-            task=actual_task,
-            workspace=ws,
-            model=model,
-            mode=execution_mode,
-            max_steps=max_steps,
-            timeout=timeout,
-            json_output=json_output,
-            continue_from=continue_from,
-            runs_dir=runs_dir,
-            runner=runner,
-            base_url=base_url,
-            api_key=api_key,
-            text_tool_fallback=text_tool_fallback,
-            allow_sensitive=allow_sensitive,
-            redact_artifacts=redact_artifacts,
-            max_spend_usd=max_spend_usd,
-            spend_backend=spend_backend,
-            paycheck_server=paycheck_server,
-        )
-    )
+    isolated_mode = tier == "isolated"
+    check_runner: Runner | None = None
+    runner_handed_off = False
+    try:
+        # Earlier validation must not leave a timestamped workspace behind.
+        ws = _create_workspace(workspace)
+        context = IsolatedWorkspace(ws) if isolated_mode else nullcontext(None)
+        with context as isolated:
+            finalize_success = None
+            prepare_check_workspace = None
+            runs_dir = ws / ".runs"
+            if isolated is not None:
+                assert patch_out is not None
+                from operator_core.runners.docker import DockerRunner
 
+                runs_dir = patch_out.absolute().parent / ".operator-runs"
+                def finalize_success() -> None:
+                    isolated.finalize_patch(patch_out)
+                prepare_check_workspace = isolated.snapshot_for_checks
+                ws = isolated.work
+                check_runner = DockerRunner(
+                    image=docker_image, network="none", cpus=docker_cpus, memory=docker_mem,
+                    pids_limit=docker_pids, readonly_root=True, allow_root=False,
+                    readonly_workspace=True, user=docker_user,
+                )
+            async def run_with_owned_runners() -> int:
+                nonlocal runner_handed_off
+                runner_handed_off = True
+                return await _run_agent(
+                    task=actual_task,
+                    workspace=ws,
+                    model=model,
+                    mode=execution_mode,
+                    max_steps=max_steps,
+                    timeout=timeout,
+                    max_context_tokens=max_context_tokens,
+                    max_output_tokens=max_output_tokens,
+                    json_output=json_output,
+                    runs_dir=runs_dir,
+                    runner=runner,
+                    runner_type=runner_type.lower(),
+                    check_runner=check_runner,
+                    prepare_check_workspace=prepare_check_workspace,
+                    base_url=base_url,
+                    api_key=api_key,
+                    text_tool_fallback=text_tool_fallback,
+                    allow_sensitive=allow_sensitive,
+                    redact_artifacts=redact_artifacts,
+                    max_spend_usd=max_spend_usd,
+                    spend_backend=spend_backend,
+                    paycheck_server=paycheck_server,
+                    done_checks=done_checks,
+                    max_check_rounds=check_rounds,
+                    tier=tier,
+                    source_workspace=isolated.source if isolated is not None else None,
+                    finalize_success=finalize_success,
+                )
+
+            run_coro = run_with_owned_runners()
+            try:
+                exit_code = asyncio.run(run_coro)
+            finally:
+                if not runner_handed_off:
+                    run_coro.close()
+            if isolated is not None and exit_code == 0:
+                typer.echo(f"Patch written to {patch_out}", err=True)
+    except (IsolationError, DockerRunnerError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        if not isolated_mode:
+            raise
+        typer.echo(f"Error: isolated run failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    finally:
+        if not runner_handed_off:
+            _close_unstarted_resources(check_runner, runner)
     raise typer.Exit(code=exit_code)
+
+
+@app.command(name="apply-isolated-patch")
+def apply_isolated_patch_command(
+    patch: Path = typer.Argument(..., help="Reviewed patch produced by an isolated run"),
+    workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="Original project directory"),
+) -> None:
+    """Apply an isolated patch without project Git settings changing its bytes."""
+    try:
+        apply_isolated_patch(workspace, patch)
+    except (IsolationError, OSError, subprocess.SubprocessError) as exc:
+        typer.echo(f"Error: {visible_lines(str(exc))}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo("Patch applied.")
 
 
 @app.command()
@@ -620,6 +894,12 @@ def replay(
     if runs_dir is None:
         runs_dir = Path.cwd() / ".runs"
 
+    try:
+        run_id = validate_run_id(run_id)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     run_dir = runs_dir / run_id
     log_file = run_dir / "run.jsonl"
 
@@ -637,11 +917,18 @@ def replay(
         return
 
     # Read and display events
-    with open(log_file, encoding="utf-8") as f:
-        for line in f:
+    from operator_core import chain
+
+    try:
+        for _, raw_line in chain.iter_log_lines(log_file):
+            chain.check_json_complexity(raw_line)
+            line = raw_line.decode("utf-8")
             if line.strip():
                 event = json.loads(line)
                 console.print_json(data=event)
+    except (OSError, ValueError, UnicodeError) as exc:
+        typer.echo(f"Error: Cannot safely read run log: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -659,6 +946,12 @@ def explain(
 
     if runs_dir is None:
         runs_dir = Path.cwd() / ".runs"
+
+    try:
+        run_id = validate_run_id(run_id)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
     run_dir = runs_dir / run_id
 
@@ -696,6 +989,12 @@ def report(
     if runs_dir is None:
         runs_dir = Path.cwd() / ".runs"
 
+    try:
+        run_id = validate_run_id(run_id)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     run_dir = runs_dir / run_id
 
     try:
@@ -723,6 +1022,7 @@ def list_runs(
     # Default runs directory
     if runs_dir is None:
         runs_dir = Path.cwd() / ".runs"
+    runs_dir = Path(os.path.abspath(runs_dir))
 
     if not runs_dir.exists():
         typer.echo("No runs found.")
@@ -737,17 +1037,36 @@ def list_runs(
 
     for run_dir in run_dirs:
         if run_dir.is_dir():
+            try:
+                run_id = validate_run_id(run_dir.name)
+            except ValueError:
+                _print_log_text(f"{run_dir.name[:80]} - (invalid run ID)")
+                continue
             config_file = run_dir / "config.json"
             if config_file.exists():
-                with open(config_file, encoding="utf-8") as f:
-                    config = json.load(f)
+                try:
+                    from operator_core import chain
+                    from operator_core.report import MAX_RUN_CONFIG_BYTES
+                    from operator_core.tools._anchored_fs import anchored_path
+
+                    with anchored_path(runs_dir, config_file) as safe_config:
+                        raw_config = safe_config.read(MAX_RUN_CONFIG_BYTES)
+                    chain.check_json_complexity(raw_config)
+                    config = json.loads(raw_config.decode("utf-8"))
+                    if not isinstance(config, dict):
+                        raise ValueError("config must be a JSON object")
+                except (OSError, UnicodeError, ValueError, RecursionError):
+                    _print_log_text(f"{run_id} - (invalid config)")
+                    continue
+                mode = config.get("mode")
+                task = config.get("task")
                 _print_log_text(
-                    f"{run_dir.name} - "
-                    f"{config.get('mode', 'unknown')} mode - "
-                    f"{str(config.get('task', 'no task'))[:50]}"
+                    f"{run_id} - "
+                    f"{mode if isinstance(mode, str) else 'unknown'} mode - "
+                    f"{task[:50] if isinstance(task, str) else 'no task'}"
                 )
             else:
-                _print_log_text(f"{run_dir.name} - (no config)")
+                _print_log_text(f"{run_id} - (no config)")
 
 
 @app.command()
@@ -758,6 +1077,8 @@ def config() -> None:
         "default_mode": "normal",
         "default_max_steps": 50,
         "default_timeout": 600,
+        "default_max_context_tokens": BudgetConfig.max_context_tokens,
+        "default_max_output_tokens": BudgetConfig.max_output_tokens,
     }
     console.print_json(data=config_data)
 
@@ -777,41 +1098,41 @@ def doctor(
 
     # Build display
     lines = []
-    passed = 0
-    total = len(checks)
+    counts = dict.fromkeys(CheckStatus, 0)
 
     ok, fail, skip = _status_glyphs(getattr(console.file, "encoding", None))
     status_symbols = {
-        CheckStatus.OK: (f"[green]{ok}[/green]", "green"),
-        CheckStatus.WARN: ("[yellow]![/yellow]", "yellow"),
-        CheckStatus.FAIL: (f"[red]{fail}[/red]", "red"),
-        CheckStatus.SKIP: (f"[dim]{skip}[/dim]", "dim"),
+        CheckStatus.OK: f"[green]{ok}[/green]",
+        CheckStatus.WARN: "[yellow]![/yellow]",
+        CheckStatus.FAIL: f"[red]{fail}[/red]",
+        CheckStatus.SKIP: f"[dim]{skip}[/dim]",
     }
 
     for check in checks:
-        symbol, color = status_symbols.get(check.status, ("?", "white"))
+        symbol = status_symbols.get(check.status, "?")
         line = f"  {symbol} [bold]{check.name:12}[/bold] {check.message}"
         lines.append(line)
 
-        if check.status == CheckStatus.OK:
-            passed += 1
-        elif check.status == CheckStatus.SKIP:
-            passed += 1  # Skip counts as pass
+        if check.status in counts:
+            counts[check.status] += 1
 
         # Show details in verbose mode
         if verbose and check.details:
             lines.append(f"               [dim]{check.details}[/dim]")
 
     lines.append("")
-    lines.append(f"  {passed}/{total} checks passed")
+    warnings = counts[CheckStatus.WARN]
+    lines.append(
+        f"  {counts[CheckStatus.OK]} passed, {warnings} warning{'s' if warnings != 1 else ''}, "
+        f"{counts[CheckStatus.FAIL]} failed, {counts[CheckStatus.SKIP]} skipped"
+    )
 
     content = "\n".join(lines)
     panel = Panel(content, title="Operator Doctor", border_style="blue")
     console.print(panel)
 
     # Exit with error if any checks failed
-    failed = any(c.status == CheckStatus.FAIL for c in checks)
-    if failed:
+    if counts[CheckStatus.FAIL]:
         raise typer.Exit(code=1)
 
 
@@ -861,6 +1182,10 @@ def mcp_serve(
     ),
     max_context_messages: int = typer.Option(
         12, "--max-context-messages", help="Max conversation messages to send"
+    ),
+    provider_token_limit: int = typer.Option(
+        ProviderBudget.max_total_tokens, "--provider-token-limit", min=1,
+        help="Per-provider token cap since server start.",
     ),
     log_prompts: bool = typer.Option(
         False, "--log-prompts", help="Log raw prompt content (debug only)"
@@ -950,6 +1275,7 @@ def mcp_serve(
             api_key=api_key,
             max_context_messages=max_context_messages,
             allowed_models=allow_model,
+            provider_token_limit=provider_token_limit,
         )
 
     # Create sandbox if workspace specified
@@ -1004,7 +1330,19 @@ def mcp_serve(
         uvicorn.run(app_instance, host=host, port=port, log_level="info")
     finally:
         if sandbox is not None:
-            sandbox.close()
+            try:
+                cleanup_confirmed = sandbox.close()
+            except Exception as exc:
+                cleanup_confirmed = False
+                typer.echo(
+                    f"Error: sandbox cleanup raised {type(exc).__name__}", err=True
+                )
+            if cleanup_confirmed is not True:
+                typer.echo(
+                    "Error: could not confirm sandbox container removal at shutdown",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
 
 
 @app.command(name="provider-validate")

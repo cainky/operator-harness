@@ -21,6 +21,39 @@ def post_raw(client, body):
     return client.post("/mcp", content=body, headers={"Content-Type": "application/json"})
 
 
+@pytest.mark.parametrize("method", ["initialize", "ping", "tools/list"])
+def test_known_notifications_do_not_return_jsonrpc_responses(probe, method):
+    client, _ = probe
+    response = client.post("/mcp", json={"jsonrpc": "2.0", "method": method})
+    assert response.status_code == 204
+    assert response.content == b""
+
+
+def test_tool_notification_runs_without_a_response(probe):
+    client, handler = probe
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "method": "tools/call", "params": {"name": "probe"},
+    })
+    assert response.status_code == 204
+    handler.assert_awaited_once()
+
+
+def test_null_id_is_a_request_not_a_notification(probe):
+    client, _ = probe
+    response = client.post("/mcp", json={"jsonrpc": "2.0", "id": None, "method": "ping"})
+    assert response.status_code == 200
+    assert response.json()["id"] is None
+
+
+def test_invalid_notification_params_do_not_run_or_respond(probe):
+    client, handler = probe
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "method": "tools/call", "params": [],
+    })
+    assert response.status_code == 204
+    handler.assert_not_awaited()
+
+
 @pytest.mark.parametrize("raw_id", ["NaN", "Infinity", "-Infinity", "1e999", '"\\ud800"'])
 def test_unrepresentable_id_never_executes_tool(probe, raw_id):
     client, handler = probe
@@ -162,6 +195,7 @@ def test_invalid_write_request_leaves_workspace_unchanged(tmp_path, raw_id):
     # File operations run on the host. Only container startup is mocked.
     with patch("operator_core.mcp.sandbox.DockerRunner"):
         sandbox = SandboxManager(workspace=tmp_path / "workspace")
+    sandbox._runner._container_id = None
     client = TestClient(MCPServer(sandbox=sandbox).create_app(), raise_server_exceptions=False)
     body = (
         '{"jsonrpc":"2.0","id":' + raw_id

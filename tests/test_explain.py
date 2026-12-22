@@ -151,6 +151,14 @@ class TestExplainBudgetExceeded:
         report = explain_run(run_dir)
         assert report.budget_reason == "max_tool_calls"
         assert "100 calls" in report.reason
+        assert not any("--max-tool-calls" in r or "--continue" in r for r in report.recommendations)
+
+    def test_error_recommendation_does_not_claim_resume(self, tmp_path):
+        run_dir = tmp_path / "test_run"
+        _write_jsonl(run_dir, [_base_start(), _base_end(stop_reason="error")])
+        report = explain_run(run_dir)
+        assert any("new run" in r for r in report.recommendations)
+        assert not any("--continue" in r for r in report.recommendations)
 
     def test_consecutive_failures(self, tmp_path):
         run_dir = tmp_path / "test_run"

@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -25,6 +27,682 @@ from operator_core.policy import Mode
 from operator_core.provider.factory import create_provider
 
 runner = CliRunner()
+
+
+@pytest.mark.parametrize("extra", [[], ["--ci", "--runner", "native"]])
+def test_cli_forwards_context_and_output_limits(tmp_path, extra):
+    with patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as run:
+        result = runner.invoke(app, [
+            "run", "task", "--workspace", str(tmp_path),
+            "--context-tokens", "32000", "--output-tokens", "6000", *extra,
+        ])
+
+    assert result.exit_code == 0, result.output
+    assert run.call_args.kwargs["max_context_tokens"] == 32000
+    assert run.call_args.kwargs["max_output_tokens"] == 6000
+
+
+@pytest.mark.parametrize("option", ["--context-tokens", "--output-tokens"])
+def test_cli_rejects_nonpositive_context_limits_before_startup(tmp_path, option):
+    workspace = tmp_path / "new"
+    with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as run:
+        result = runner.invoke(app, ["run", "task", "--workspace", str(workspace), option, "0"])
+
+    assert result.exit_code != 0
+    assert option in _strip_ansi(result.output)
+    assert "range" in _strip_ansi(result.output)
+    assert not workspace.exists()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["automatic", "ON", ""])
+def test_cli_rejects_unknown_text_tool_fallback_before_startup(tmp_path, value):
+    workspace = tmp_path / "new"
+    with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as run:
+        result = runner.invoke(app, ["run", "task", "--workspace", str(workspace),
+                                     "--text-tool-fallback", value])
+    assert result.exit_code != 0
+    assert "--text-tool-fallback" in _strip_ansi(result.output)
+    assert "off, on, or auto" in _strip_ansi(result.output)
+    assert not workspace.exists()
+    run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_records_limits_and_passes_output_cap_to_provider(tmp_path):
+    from operator_core.cli import _run_agent
+    from operator_core.provider import CompletionResult, FinishReason, ToolCall
+
+    provider = AsyncMock()
+    provider.chat_completion.return_value = CompletionResult(
+        content=None, finish_reason=FinishReason.TOOL_CALLS,
+        tool_calls=[ToolCall(id="finish", name="finish", arguments={"message": "done"},
+                             arguments_raw='{"message":"done"}')],
+    )
+    with patch("operator_core.cli.create_provider", return_value=(provider, "model")):
+        code = await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                                tmp_path / "runs", max_context_tokens=32000, max_output_tokens=6000)
+
+    assert code == 0
+    assert provider.chat_completion.await_args.kwargs["max_tokens"] == 6000
+    config_path = next((tmp_path / "runs").glob("*/config.json"))
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    assert config["max_context_tokens"] == 32000
+    assert config["max_output_tokens"] == 6000
+
+
+def test_cli_run_records_effective_scrutiny_settings_without_check_arguments(tmp_path):
+    from operator_core.provider import CompletionResult, FinishReason, ToolCall
+
+    class Provider:
+        async def chat_completion(self, **kwargs):
+            return CompletionResult(
+                content=None, finish_reason=FinishReason.TOOL_CALLS,
+                tool_calls=[ToolCall(id="finish", name="finish", arguments={"message": "done"},
+                                     arguments_raw='{"message":"done"}')],
+            )
+
+        async def close(self):
+            pass
+
+    workspace = tmp_path / "project"
+    secret = "private-check-argument-7392"
+    with patch("operator_core.cli.create_provider", return_value=(Provider(), "model")):
+        result = runner.invoke(app, [
+            "run", "task", "--workspace", str(workspace), "--tier", "standard",
+            "--runner", "native", "--json", "--redact-artifacts", "--allow-sensitive",
+            "--text-tool-fallback", "off", "--check-rounds", "2",
+            "--check", f'python -c "pass" {secret}',
+        ])
+    assert result.exit_code == 0, result.output
+    config_path = next((workspace / ".runs").glob("*/config.json"))
+    config_text = config_path.read_text(encoding="utf-8")
+    config = json.loads(config_text)
+    assert config["tier"] == "standard" and config["mode"] == "safe"
+    assert config["runner"] == "native"
+    assert config["done_check_count"] == 1 and config["max_check_rounds"] == 2
+    assert config["check_timeout_s"] == 300
+    assert config["redact_artifacts"] is True and config["allow_sensitive"] is True
+    assert config["text_tool_fallback"] == "off"
+    assert secret not in config_text
+    assert secret not in (config_path.parent / "run.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows command-line parsing")
+def test_check_command_windows_quoted_arguments():
+    from operator_core.cli import _split_check_command
+
+    assert _split_check_command('python -c "print(1 + 2)"') == [
+        "python", "-c", "print(1 + 2)"
+    ]
+
+
+@pytest.mark.parametrize("check", ['""', "python \x00bad", "python \ud800"])
+def test_cli_rejects_invalid_checks_before_startup(tmp_path, check):
+    workspace = tmp_path / "new"
+    with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as run:
+        result = runner.invoke(app, ["run", "task", "--workspace", str(workspace), "--check", check])
+
+    assert result.exit_code != 0
+    assert "--check" in _strip_ansi(result.output)
+    assert not workspace.exists()
+    run.assert_not_called()
+
+
+def test_check_command_accepts_empty_non_executable_argument():
+    from operator_core.cli import _split_check_command
+
+    assert _split_check_command('python ""') == ["python", ""]
+
+
+@pytest.mark.parametrize("extra", [
+    ["--runner", "docker"],
+    ["--tier", "contained"],
+    ["--ci"],
+])
+def test_linux_runner_check_uses_posix_quoting_after_runner_resolution(tmp_path, extra):
+    with patch("operator_core.runners.docker.DockerRunner"), \
+            patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as run:
+        result = runner.invoke(app, [
+            "run", "task", "--workspace", str(tmp_path), "--check", "python -c 'exit(1)'", *extra,
+        ])
+
+    assert result.exit_code == 0, result.output
+    argv = run.call_args.kwargs["done_checks"][0]
+    assert argv == ["python", "-c", "exit(1)"]
+    command = subprocess.run([sys.executable, *argv[1:]], capture_output=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    assert command.returncode == 1
+
+
+def test_wsl_check_uses_posix_quoting():
+    from operator_core.cli import _split_check_command
+
+    assert _split_check_command("python -c 'exit(1)'", runner_type="wsl") == ["python", "-c", "exit(1)"]
+
+
+def test_unknown_runner_with_tier_is_rejected_before_startup(tmp_path):
+    workspace = tmp_path / "new"
+    with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as run:
+        result = runner.invoke(app, ["run", "task", "--workspace", str(workspace),
+                                     "--tier", "standard", "--check", "python -V",
+                                     "--runner", "unknown"])
+    assert result.exit_code != 0
+    assert "runner" in _strip_ansi(result.output).lower()
+    assert not workspace.exists()
+    run.assert_not_called()
+
+
+def test_isolated_cli_exports_only_after_success(tmp_path):
+    source = tmp_path / "project"
+    source.mkdir()
+    (source / "file.txt").write_text("before\n")
+    patch_path = tmp_path / "result.patch"
+
+    async def simulate_run(**kwargs):
+        assert kwargs["mode"] == Mode.YOLO
+        assert kwargs["max_context_tokens"] == 16000
+        assert kwargs["max_output_tokens"] == 4096
+        assert kwargs["runner"] is not kwargs["check_runner"]
+        assert kwargs["check_runner"].readonly_workspace
+        (kwargs["workspace"] / "file.txt").write_text("after\n")
+        checked = kwargs["prepare_check_workspace"]()
+        assert (checked / "file.txt").read_text() == "after\n"
+        (kwargs["workspace"] / "file.txt").write_text("unverified\n")
+        kwargs["finalize_success"]()
+        return 0
+
+    class FakeDocker:
+        def __init__(self, **kwargs):
+            self.user = kwargs.get("user")
+            self.readonly_workspace = kwargs.get("readonly_workspace", False)
+
+    with patch("operator_core.runners.docker.DockerRunner", FakeDocker), \
+            patch("operator_core.cli._run_agent", side_effect=simulate_run):
+        result = runner.invoke(app, ["run", "task", "--tier", "isolated", "--yes",
+                                    "--workspace", str(source), "--check", "python -V",
+                                    "--patch-out", str(patch_path)])
+    assert result.exit_code == 0, result.output
+    assert (source / "file.txt").read_text() == "before\n"
+    assert b"after" in patch_path.read_bytes()
+    assert b"unverified" not in patch_path.read_bytes()
+
+
+def test_isolated_cli_does_not_export_failed_run(tmp_path):
+    source = tmp_path / "project"
+    source.mkdir()
+    patch_path = tmp_path / "result.patch"
+
+    class FakeDocker:
+        def __init__(self, **kwargs):
+            self.user = kwargs.get("user")
+
+    with patch("operator_core.runners.docker.DockerRunner", FakeDocker), \
+            patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=8):
+        result = runner.invoke(app, ["run", "task", "--tier", "isolated",
+                                    "--workspace", str(source), "--check", "python -V",
+                                    "--patch-out", str(patch_path)])
+    assert result.exit_code == 8
+    assert not patch_path.exists()
+
+
+def test_isolated_startup_failure_closes_created_runner(tmp_path):
+    from operator_core.isolated_workspace import IsolationError
+
+    source = tmp_path / "project"
+    source.mkdir()
+    created = []
+
+    class FakeDocker:
+        def __init__(self, **kwargs):
+            self.closed = 0
+            created.append(self)
+
+        def close(self):
+            self.closed += 1
+            return True
+
+    with patch("operator_core.runners.docker.DockerRunner", FakeDocker), \
+            patch("operator_core.cli.IsolatedWorkspace", side_effect=IsolationError("setup failed")):
+        result = runner.invoke(app, ["run", "task", "--tier", "isolated", "--workspace",
+                                    str(source), "--check", "python -V", "--patch-out",
+                                    str(tmp_path / "result.patch")])
+    assert result.exit_code == 1
+    assert len(created) == 1 and created[0].closed == 1
+
+
+def test_check_runner_startup_failure_closes_work_runner(tmp_path):
+    from operator_core.runners.docker.runner import DockerRunnerError
+
+    source = tmp_path / "project"
+    source.mkdir()
+    created = []
+
+    class FakeDocker:
+        def __init__(self, **kwargs):
+            if kwargs.get("readonly_workspace"):
+                raise DockerRunnerError("check runner failed")
+            self.closed = 0
+            created.append(self)
+
+        def close(self):
+            self.closed += 1
+            return True
+
+    with patch("operator_core.runners.docker.DockerRunner", FakeDocker):
+        result = runner.invoke(app, ["run", "task", "--tier", "isolated", "--workspace",
+                                    str(source), "--check", "python -V", "--patch-out",
+                                    str(tmp_path / "result.patch")])
+    assert result.exit_code == 1
+    assert len(created) == 1 and created[0].closed == 1
+
+
+def test_event_loop_startup_failure_closes_runner(tmp_path):
+    created = []
+
+    class FakeRunner:
+        def __init__(self):
+            self.closed = 0
+            created.append(self)
+
+        def close(self):
+            self.closed += 1
+            return True
+
+    def fail_start(coroutine):
+        coroutine.close()
+        raise RuntimeError("loop startup failed")
+
+    with patch("operator_core.cli.NativeRunner", FakeRunner), \
+            patch("operator_core.cli.asyncio.run", side_effect=fail_start):
+        result = runner.invoke(app, ["run", "task", "--runner", "native", "--workspace", str(tmp_path)])
+    assert isinstance(result.exception, RuntimeError)
+    assert len(created) == 1 and created[0].closed == 1
+
+
+def test_standard_tier_uses_safe_mode(tmp_path):
+    with patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as run:
+        result = runner.invoke(app, ["run", "task", "--tier", "standard", "--mode", "normal",
+                                    "--workspace", str(tmp_path), "--check", "python -V"])
+    assert result.exit_code == 0
+    assert run.call_args.kwargs["mode"] == Mode.SAFE
+
+
+@pytest.mark.asyncio
+async def test_run_log_is_sealed_even_if_provider_close_fails(tmp_path):
+    from operator_core.cli import _run_agent
+    from operator_core.engine import ExitCode
+
+    class Provider:
+        async def close(self):
+            raise RuntimeError("close failed")
+
+    class Engine:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, task):
+            return ExitCode.SUCCESS
+
+    with patch("operator_core.cli.create_provider", return_value=(Provider(), "model")), \
+            patch("operator_core.cli.AgentEngine", Engine), \
+            patch("operator_core.cli._seal_run_log") as seal:
+        with pytest.raises(RuntimeError, match="close failed"):
+            await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                             tmp_path / "runs")
+    seal.assert_called_once()
+    config_path = next((tmp_path / "runs").glob("*/config.json"))
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    assert config["max_tool_calls"] == 100
+    assert config["timeout"] == 60
+
+
+@pytest.mark.asyncio
+async def test_engine_startup_failure_closes_all_resources_and_preserves_error(tmp_path):
+    from operator_core.cli import _run_agent
+
+    class Resource:
+        def __init__(self):
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+            return True
+
+    class Provider:
+        closed = 0
+
+        async def close(self):
+            self.closed += 1
+            raise RuntimeError("provider close failed")
+
+    provider, runner_resource, check_resource, signer = Provider(), Resource(), Resource(), Resource()
+    with patch("operator_core.cli.create_provider", return_value=(provider, "model")), \
+            patch("operator_core.cli.MockLedgerSigner", return_value=signer), \
+            patch("operator_core.cli.AgentEngine", side_effect=ValueError("startup failed")), \
+            patch("operator_core.cli._seal_run_log") as seal:
+        with pytest.raises(ValueError, match="startup failed"):
+            await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                             tmp_path / "runs", runner=runner_resource, check_runner=check_resource,
+                             max_spend_usd=1)
+    assert (runner_resource.closed, check_resource.closed, signer.closed, provider.closed) == (1, 1, 1, 1)
+    seal.assert_called_once()
+
+
+@pytest.mark.parametrize("failed_resource", ["work", "check", "signer"])
+@pytest.mark.parametrize("failure", ["false", "exception"])
+@pytest.mark.asyncio
+async def test_startup_retries_unconfirmed_cleanup_without_masking_error(
+    tmp_path, failed_resource, failure,
+):
+    from operator_core.cli import _run_agent
+
+    calls = []
+
+    class Resource:
+        close_requires_confirmation = True
+
+        def __init__(self, name):
+            self.name = name
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+            calls.append(self.name)
+            if self.name == failed_resource and self.closed == 1:
+                if failure == "exception":
+                    raise RuntimeError("private cleanup detail")
+                return False
+            return True
+
+    work, check, signer = (Resource(name) for name in ("work", "check", "signer"))
+    provider = AsyncMock()
+    with patch("operator_core.cli.create_provider", return_value=(provider, "model")), \
+            patch("operator_core.cli.MockLedgerSigner", return_value=signer), \
+            patch("operator_core.cli.AgentEngine", side_effect=ValueError("startup failed")), \
+            patch("operator_core.cli._seal_run_log"):
+        with pytest.raises(ValueError, match="startup failed"):
+            await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                             tmp_path / "runs", runner=work, check_runner=check, max_spend_usd=1)
+    assert calls == ["check", "work", "signer", failed_resource]
+    provider.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_provider_factory_failure_closes_shared_runner_once(tmp_path):
+    from operator_core.cli import _run_agent
+
+    class Resource:
+        closed = 0
+
+        def close(self):
+            self.closed += 1
+            return True
+
+    runner_resource = Resource()
+    with patch("operator_core.cli.create_provider", side_effect=ValueError("provider setup failed")), \
+            patch("operator_core.cli._seal_run_log") as seal:
+        with pytest.raises(ValueError, match="provider setup failed"):
+            await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                             tmp_path / "runs", runner=runner_resource, check_runner=runner_resource)
+    assert runner_resource.closed == 1
+    seal.assert_not_called()
+
+
+@pytest.mark.parametrize("cleanup_result", [False, None, 0, 1, "yes"])
+@pytest.mark.asyncio
+async def test_startup_reports_unconfirmed_runner_cleanup_without_masking_error(
+    tmp_path, caplog, cleanup_result
+):
+    from operator_core.cli import _run_agent
+
+    class Resource:
+        closed = 0
+
+        def close(self):
+            self.closed += 1
+            return cleanup_result
+
+    runner_resource = Resource()
+    with patch("operator_core.cli.create_provider", side_effect=ValueError("provider setup failed")):
+        with pytest.raises(ValueError, match="provider setup failed"):
+            await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                             tmp_path / "runs", runner=runner_resource, check_runner=runner_resource)
+    assert runner_resource.closed == 2
+    assert "Startup resource cleanup could not be confirmed" in caplog.text
+
+
+def test_startup_accepts_signer_close_without_confirmation(caplog):
+    from operator_core.cli import _close_unstarted_resources
+
+    class Signer:
+        def close(self):
+            return None
+
+    _close_unstarted_resources(signer=Signer())
+    assert "Startup resource cleanup" not in caplog.text
+
+
+def test_startup_cleanup_continues_if_close_attribute_raises(caplog):
+    from operator_core.cli import _close_unstarted_resources
+
+    class Broken:
+        @property
+        def close(self):
+            raise RuntimeError("private cleanup detail")
+
+    class Clean:
+        closed = 0
+
+        def close(self):
+            self.closed += 1
+            return True
+
+    clean = Clean()
+    _close_unstarted_resources(Broken(), clean)
+    assert clean.closed == 1
+    assert "Startup resource cleanup failed: RuntimeError" in caplog.text
+    assert "private cleanup detail" not in caplog.text
+
+
+@pytest.mark.parametrize("cleanup_result", [None, False, 0, 1, "yes"])
+def test_startup_reports_unconfirmed_resource_signer_cleanup(caplog, cleanup_result):
+    from operator_core.cli import _close_unstarted_resources
+    from operator_core.paycheck_signer import PaycheckSigner
+
+    class Signer(PaycheckSigner):
+        def __init__(self):
+            pass
+
+        def close(self):
+            return cleanup_result
+
+    _close_unstarted_resources(signer=Signer())
+    assert "Startup resource cleanup could not be confirmed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_provider_cleanup_failure_does_not_mask_failed_run(tmp_path):
+    from operator_core.cli import _run_agent
+    from operator_core.engine import ExitCode
+
+    class Provider:
+        async def close(self):
+            raise RuntimeError("close failed")
+
+    class Engine:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run(self, task):
+            return ExitCode.BUDGET_EXCEEDED
+
+    with patch("operator_core.cli.create_provider", return_value=(Provider(), "model")), \
+            patch("operator_core.cli.AgentEngine", Engine), \
+            patch("operator_core.cli._seal_run_log") as seal:
+        code = await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                                tmp_path / "runs")
+    assert code == ExitCode.BUDGET_EXCEEDED.value
+    seal.assert_called_once()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.asyncio
+async def test_cancelled_startup_waits_for_resource_cleanup(tmp_path, retry):
+    import asyncio
+    import threading
+
+    from operator_core.cli import _run_agent
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Resource:
+        closes = 0
+
+        def close(self):
+            self.closes += 1
+            if retry and self.closes == 1:
+                return False
+            entered.set()
+            assert release.wait(timeout=3)
+            return True
+
+    provider = AsyncMock()
+    resource = Resource()
+    with patch("operator_core.cli.create_provider", return_value=(provider, "model")), \
+            patch("operator_core.cli.AgentEngine", side_effect=ValueError("startup failed")), \
+            patch("operator_core.cli._seal_run_log") as seal:
+        task = asyncio.create_task(_run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                                             tmp_path / "runs", runner=resource))
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    provider.close.assert_awaited_once()
+    assert resource.closes == (2 if retry else 1)
+    seal.assert_called_once()
+
+
+@pytest.mark.parametrize("self_cancel", [False, True])
+@pytest.mark.asyncio
+async def test_provider_close_failure_prevents_success_and_publication(tmp_path, self_cancel):
+    import asyncio
+
+    from operator_core.cli import _run_agent
+    from operator_core.engine import ExitCode
+    from operator_core.provider import CompletionResult, FinishReason, ToolCall
+
+    class Provider:
+        close_calls = 0
+
+        async def chat_completion(self, **kwargs):
+            return CompletionResult(content=None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=[
+                ToolCall(id="finish", name="finish", arguments={"message": "done"},
+                         arguments_raw='{"message":"done"}')])
+
+        async def close(self):
+            self.close_calls += 1
+            if self_cancel:
+                raise asyncio.CancelledError
+            raise RuntimeError("close failed")
+
+    provider = Provider()
+    published = []
+    with patch("operator_core.cli.create_provider", return_value=(provider, "model")), \
+            patch("operator_core.cli._seal_run_log") as seal:
+        code = await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                                tmp_path / "runs", finalize_success=lambda: published.append(True))
+    assert code == ExitCode.ERROR.value
+    assert published == []
+    assert provider.close_calls == 1
+    seal.assert_called_once()
+    events = [json.loads(line) for line in next((tmp_path / "runs").glob("*/run.jsonl"))
+              .read_text(encoding="utf-8").splitlines()]
+    end = next(event for event in events if event["event"] == "run_end")
+    assert end["stop_reason"] == "error"
+    assert "Provider cleanup failed" in end["final_message"]
+
+
+@pytest.mark.asyncio
+async def test_provider_closes_before_success_publication(tmp_path):
+    from operator_core.cli import _run_agent
+    from operator_core.engine import ExitCode
+    from operator_core.provider import CompletionResult, FinishReason, ToolCall
+
+    operations = []
+
+    class Provider:
+        async def chat_completion(self, **kwargs):
+            return CompletionResult(content=None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=[
+                ToolCall(id="finish", name="finish", arguments={"message": "done"},
+                         arguments_raw='{"message":"done"}')])
+
+        async def close(self):
+            operations.append("close")
+
+    with patch("operator_core.cli.create_provider", return_value=(Provider(), "model")), \
+            patch("operator_core.cli._seal_run_log"):
+        code = await _run_agent("task", tmp_path, "model", Mode.NORMAL, 10, 60, True,
+                                tmp_path / "runs", finalize_success=lambda: operations.append("publish"))
+    assert code == ExitCode.SUCCESS.value
+    assert operations == ["close", "publish"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_waits_for_provider_close_before_returning(tmp_path):
+    import asyncio
+
+    from operator_core.cli import _run_agent
+    from operator_core.provider import CompletionResult, FinishReason, ToolCall
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    published = []
+
+    class Provider:
+        close_calls = 0
+
+        async def chat_completion(self, **kwargs):
+            return CompletionResult(content=None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=[
+                ToolCall(id="finish", name="finish", arguments={"message": "done"},
+                         arguments_raw='{"message":"done"}')])
+
+        async def close(self):
+            self.close_calls += 1
+            entered.set()
+            await release.wait()
+
+    provider = Provider()
+    with patch("operator_core.cli.create_provider", return_value=(provider, "model")), \
+            patch("operator_core.cli._seal_run_log") as seal:
+        task = asyncio.create_task(_run_agent(
+            "task", tmp_path, "model", Mode.NORMAL, 10, 60, True, tmp_path / "runs",
+            finalize_success=lambda: published.append(True)))
+        await entered.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert provider.close_calls == 1
+    assert published == []
+    seal.assert_called_once()
+
+
+@pytest.mark.parametrize("extra", [
+    ["--docker-allow-root"],
+    ["--no-docker-readonly"],
+    ["--max-spend-usd", "1", "--allow-host-payments"],
+])
+def test_contained_rejects_weakened_boundaries(extra):
+    result = runner.invoke(app, ["run", "task", "--tier", "contained", "--check", "python -V", *extra])
+    assert result.exit_code != 0
+    assert "Error:" in result.output
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -85,14 +763,15 @@ class TestHelpers:
         assert _parse_mode("normal", True) == Mode.YOLO
         assert _parse_mode("safe", True) == Mode.YOLO
 
+    @pytest.mark.parametrize("yes", [False, True])
+    def test_parse_mode_rejects_unknown_values(self, yes):
+        with pytest.raises(ValueError):
+            _parse_mode("saf", yes)
+
     def test_parse_mode_case_insensitive(self):
         """Test mode parsing is case insensitive."""
         assert _parse_mode("NORMAL", False) == Mode.NORMAL
         assert _parse_mode("Safe", False) == Mode.SAFE
-
-    def test_parse_mode_unknown_defaults_to_normal(self):
-        """Test unknown mode defaults to normal."""
-        assert _parse_mode("unknown", False) == Mode.NORMAL
 
     def test_provider_factory_ollama_prefix(self):
         """Test provider factory with ollama/ prefix."""
@@ -137,6 +816,12 @@ class TestHelpCommand:
         assert "--timeout" in output
         assert "--json" in output
         assert "--continue" in output
+
+    def test_yes_help_explains_remaining_approvals(self):
+        result = runner.invoke(app, ["run", "--help"], env={"COLUMNS": "140"})
+        output = _strip_ansi(result.output)
+        assert result.exit_code == 0
+        assert "dangerous commands and caution payments prompt" in output
 
 
 class TestRunCommand:
@@ -195,14 +880,14 @@ class TestRunCommand:
             assert call_kwargs["mode"] == Mode.SAFE
 
     def test_yes_flag_yolo_mode(self):
-        """Test that --yes flag sets YOLO mode."""
+        """YOLO cannot run without the isolated tier."""
         with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = 0
             result = runner.invoke(app, ["run", "test", "--yes"])
 
-            mock_run.assert_called_once()
-            call_kwargs = mock_run.call_args[1]
-            assert call_kwargs["mode"] == Mode.YOLO
+            assert result.exit_code == 1
+            assert "requires --tier isolated" in result.output
+            mock_run.assert_not_called()
 
     def test_yes_flag_conflicts_with_safe_mode(self):
         """--yes (YOLO) must not silently override an explicit --mode safe."""
@@ -254,14 +939,12 @@ class TestRunCommand:
             assert call_kwargs["model"] == "ollama/llama3:8b"
 
     def test_continue_flag(self):
-        """Test continue flag."""
+        """A run cannot pretend to restore a conversation it does not have."""
         with patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = 0
             result = runner.invoke(app, ["run", "test", "--continue", "20240101_120000"])
-
-            mock_run.assert_called_once()
-            call_kwargs = mock_run.call_args[1]
-            assert call_kwargs["continue_from"] == "20240101_120000"
+            assert result.exit_code != 0
+            assert "--continue is not supported" in result.output
+            mock_run.assert_not_called()
 
 
 class TestListCommand:
@@ -295,6 +978,25 @@ class TestListCommand:
             assert result.exit_code == 0
             assert "20240101_120000" in _strip_ansi(result.output)
 
+    def test_list_command_does_not_read_hard_linked_config(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            runs_dir = root / "runs"
+            run_dir = runs_dir / "run-id"
+            run_dir.mkdir(parents=True)
+            outside = root / "outside.json"
+            outside.write_text('{"mode":"normal","task":"outside-secret"}', encoding="utf-8")
+            try:
+                os.link(outside, run_dir / "config.json")
+            except OSError as exc:
+                pytest.skip(f"Cannot create hard link: {exc}")
+
+            result = runner.invoke(app, ["list", "--runs-dir", str(runs_dir)])
+
+            assert result.exit_code == 0
+            assert "outside-secret" not in result.output
+            assert "invalid config" in result.output
+
 
 class TestReplayCommand:
     """Test replay command."""
@@ -327,6 +1029,42 @@ class TestReplayCommand:
                 app, ["replay", "20240101_120000", "--runs-dir", str(runs_dir)]
             )
             assert result.exit_code == 0
+
+    def test_replay_rejects_run_id_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            runs_dir = root / "runs"
+            runs_dir.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "run.jsonl").write_text(
+                '{"event":"run_start","secret":"outside-secret"}\n', encoding="utf-8"
+            )
+
+            result = runner.invoke(app, ["replay", "../outside", "--runs-dir", str(runs_dir)])
+
+            assert result.exit_code == 1
+            assert "outside-secret" not in result.output
+
+    def test_replay_refuses_a_hard_linked_log(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            runs_dir = root / "runs"
+            run_dir = runs_dir / "run-id"
+            run_dir.mkdir(parents=True)
+            outside = root / "outside.jsonl"
+            outside.write_text(
+                '{"event":"run_start","secret":"outside-secret"}\n', encoding="utf-8"
+            )
+            try:
+                os.link(outside, run_dir / "run.jsonl")
+            except OSError as exc:
+                pytest.skip(f"Cannot create hard link: {exc}")
+
+            result = runner.invoke(app, ["replay", "run-id", "--runs-dir", str(runs_dir)])
+
+            assert result.exit_code == 1
+            assert "outside-secret" not in result.output
 
 
 class TestCIPreset:
@@ -397,9 +1135,91 @@ class TestCIPreset:
         assert result.runner_type == "docker"
         mock_log.warning.assert_not_called()
 
+    @pytest.mark.parametrize("name", ["Docker", "DOCKER"])
+    def test_ci_does_not_warn_for_case_insensitive_docker(self, name):
+        opts = RunOptions(ci=True, runner_type=name)
+        with patch("operator_core.cli.log") as mock_log:
+            result = apply_ci_preset(opts)
+
+        assert result.runner_type.lower() == "docker"
+        mock_log.warning.assert_not_called()
+
 
 class TestCIPresetCLI:
     """Test --ci flag integration with CLI."""
+
+    def test_ci_mixed_case_docker_selects_docker_without_warning(self, tmp_path):
+        with patch("operator_core.cli.log") as mock_log, \
+             patch("operator_core.runners.docker.DockerRunner") as docker, \
+             patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as run:
+            result = runner.invoke(app, ["run", "task", "--ci", "--runner", "Docker",
+                                         "--workspace", str(tmp_path)])
+
+        assert result.exit_code == 0, result.output
+        docker.assert_called_once()
+        assert run.call_args.kwargs["runner"] is docker.return_value
+        mock_log.warning.assert_not_called()
+
+    def test_ci_rejects_unknown_mode_before_startup(self, tmp_path):
+        with patch("operator_core.cli.NativeRunner") as mock_runner, \
+                patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
+            result = runner.invoke(app, [
+                "run", "test", "--ci", "--runner", "native", "--workspace", str(tmp_path),
+                "--mode", "sfae",
+            ])
+
+        assert result.exit_code == 1
+        assert "unknown --mode" in _strip_ansi(result.output)
+        mock_runner.assert_not_called()
+        mock_run.assert_not_called()
+
+    @pytest.mark.parametrize("args,expected_steps,expected_timeout", [
+        (["--max-steps", "50"], 50, CI_TIMEOUT),
+        (["--timeout", "600"], CI_MAX_STEPS, 600),
+        (["--max-steps", "50", "--timeout", "600"], 50, 600),
+    ])
+    def test_ci_preserves_explicit_values_equal_to_regular_defaults(
+        self, tmp_path, args, expected_steps, expected_timeout
+    ):
+        with patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as mock_run:
+            result = runner.invoke(app, [
+                "run", "test", "--ci", "--runner", "native", "--workspace", str(tmp_path), *args,
+            ])
+
+        assert result.exit_code == 0, result.output
+        assert mock_run.call_args.kwargs["max_steps"] == expected_steps
+        assert mock_run.call_args.kwargs["timeout"] == expected_timeout
+
+    @pytest.mark.parametrize("option,value", [
+        ("--max-steps", "0"), ("--max-steps", "-1"),
+        ("--timeout", "0"), ("--timeout", "-1"),
+        ("--timeout", "2147483648"),
+    ])
+    def test_invalid_run_limits_do_not_start_or_create_workspace(self, tmp_path, option, value):
+        workspace = tmp_path / "new-workspace"
+        with patch("operator_core.cli.NativeRunner") as mock_runner, \
+                patch("operator_core.cli._run_agent", new_callable=AsyncMock) as mock_run:
+            result = runner.invoke(app, [
+                "run", "test", "--runner", "native", "--workspace", str(workspace), option, value,
+            ])
+
+        assert result.exit_code != 0
+        assert option in _strip_ansi(result.output)
+        assert not workspace.exists()
+        mock_runner.assert_not_called()
+        mock_run.assert_not_called()
+
+    @pytest.mark.parametrize("timeout", ["1", "2147483647"])
+    def test_timeout_accepts_boundary_values(self, tmp_path, timeout):
+        with patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as mock_run:
+            result = runner.invoke(app, [
+                "run", "test", "--runner", "native", "--workspace", str(tmp_path),
+                "--max-steps", "1", "--timeout", timeout,
+            ])
+
+        assert result.exit_code == 0, result.output
+        assert mock_run.call_args.kwargs["max_steps"] == 1
+        assert mock_run.call_args.kwargs["timeout"] == int(timeout)
 
     def test_ci_flag_in_help(self):
         """--ci flag appears in run help output."""
@@ -555,12 +1375,12 @@ class TestModeAndRunnerFlags:
         assert result.exit_code == 1
         mock_run.assert_not_called()
 
-    def test_yolo_with_yes_runs(self, tmp_path):
+    def test_yolo_with_yes_requires_isolated(self, tmp_path):
         with patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as m:
             result = runner.invoke(app, ["run", "x", "--workspace", str(tmp_path),
                                          "--mode", "yolo", "--yes"])
-        assert result.exit_code == 0
-        m.assert_called_once()
+        assert result.exit_code == 1
+        m.assert_not_called()
 
 
 def test_dry_run_flag_removed(tmp_path):

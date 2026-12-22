@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from operator_core.provider.text_tool_fallback import (
     make_fallback_id,
     parse_tool_call_from_text,
@@ -85,6 +87,28 @@ This will list the directory.'''
 
         assert not result.ok
         assert "invalid_json" in result.error
+
+    @pytest.mark.parametrize("value", ["NaN", "Infinity", '"\\ud800"', "9" * 5000])
+    def test_rejects_invalid_or_unparseable_argument_values(self, value):
+        result = parse_tool_call_from_text('{"tool":"read_file","arguments":{"path":' + value + '}}')
+        assert not result.ok
+        assert result.error.startswith("invalid_json")
+
+    def test_rejects_parser_recursion_error(self, monkeypatch):
+        def fail(_):
+            raise RecursionError
+
+        monkeypatch.setattr("operator_core.provider.text_tool_fallback.json.loads", fail)
+        result = parse_tool_call_from_text('{"tool":"read_file","arguments":{}}')
+        assert not result.ok and result.error == "invalid_json:unparseable_value"
+
+    def test_rejects_unserializable_arguments(self, monkeypatch):
+        def fail(*args, **kwargs):
+            raise RecursionError
+
+        monkeypatch.setattr("operator_core.provider.text_tool_fallback.json.dumps", fail)
+        result = parse_tool_call_from_text('{"tool":"read_file","arguments":{}}')
+        assert not result.ok and result.error == "invalid_json:invalid_value"
 
     def test_rejects_json_array(self):
         """Test rejection when JSON is an array (not extracted as candidate)."""

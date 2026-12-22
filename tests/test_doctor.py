@@ -13,6 +13,7 @@ from operator_core.cli import app
 from operator_core.doctor import (
     CheckResult,
     CheckStatus,
+    check_docker,
     check_environment,
     check_kill_tree,
     check_ollama,
@@ -34,6 +35,61 @@ class TestCheckStatus:
         assert CheckStatus.WARN == "warn"
         assert CheckStatus.FAIL == "fail"
         assert CheckStatus.SKIP == "skip"
+
+
+class TestDockerDiagnostics:
+    @pytest.mark.parametrize("binary,expected", [
+        (None, "install"),
+        ("/path/to/docker", "start"),
+    ])
+    def test_unavailable_docker_suggests_the_right_next_step(self, binary, expected):
+        with patch("operator_core.runners.docker.detect.docker_available", return_value=False), \
+             patch("shutil.which", return_value=binary):
+            result = check_docker()
+
+        assert result.status == CheckStatus.SKIP
+        assert expected in result.details.lower()
+
+    def test_available_docker_reports_version(self):
+        with patch("operator_core.runners.docker.detect.docker_available", return_value=True), \
+             patch("operator_core.runners.docker.detect.docker_version", return_value="1.2.3"):
+            result = check_docker()
+
+        assert result.status == CheckStatus.OK
+        assert "1.2.3" in result.message
+
+    @pytest.mark.parametrize("inspect_result", [0, 1, "exception"])
+    def test_runner_diagnostic_reports_only_checked_prerequisites(self, inspect_result):
+        from operator_core.doctor import check_docker_runner
+
+        with patch("operator_core.runners.docker.detect.docker_available", return_value=True), \
+             patch("operator_core._subproc.run") as inspect:
+            if inspect_result == "exception":
+                inspect.side_effect = OSError("inspection failed")
+            else:
+                inspect.return_value.returncode = inspect_result
+            result = check_docker_runner()
+        assert "not tested" in result.details.lower()
+        assert "active" not in result.message.lower()
+        if inspect_result == 0:
+            assert result.status == CheckStatus.OK
+            assert "image available" in result.message.lower()
+        else:
+            assert result.status == CheckStatus.WARN
+            assert "not confirmed" in result.message.lower()
+            assert "not cached" not in result.details.lower()
+
+    def test_wsl_runner_diagnostic_does_not_claim_execution_was_tested(self):
+        from operator_core.doctor import check_wsl_runner
+
+        with patch("operator_core.doctor.sys.platform", "win32"), \
+             patch("operator_core.doctor.wsl_available", return_value=True), \
+             patch("operator_core.doctor.default_distro", return_value="Ubuntu"), \
+             patch("operator_core.doctor.check_wsl_python", return_value=True):
+            result = check_wsl_runner()
+        assert result.status == CheckStatus.OK
+        assert "prerequisites" in result.message.lower()
+        assert "not tested" in result.details.lower()
 
 
 class TestCheckResult:
@@ -138,6 +194,16 @@ class TestCheckOllama:
 class TestCheckWorkspace:
     """Test workspace check."""
 
+    def test_workspace_probe_preserves_existing_files(self, tmp_path):
+        existing = tmp_path / "test.txt"
+        existing.write_text("important project data", encoding="utf-8")
+
+        result = check_workspace(tmp_path)
+
+        assert result.status == CheckStatus.OK
+        assert existing.read_text(encoding="utf-8") == "important project data"
+        assert list(tmp_path.iterdir()) == [existing]
+
     def test_workspace_writable(self):
         """Test workspace is writable."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -172,6 +238,7 @@ class TestCheckRunCmd:
     def test_run_cmd_failure(self):
         """Test command execution failure."""
         with patch("operator_core.doctor.NativeRunner") as mock_runner_cls:
+            mock_runner_cls.return_value.close.return_value = True
             mock_result = MagicMock()
             mock_result.success = False
             mock_result.stdout = "error output"
@@ -185,6 +252,7 @@ class TestCheckRunCmd:
     def test_run_cmd_exception(self):
         """Test command execution exception."""
         with patch("operator_core.doctor.NativeRunner") as mock_runner_cls:
+            mock_runner_cls.return_value.close.return_value = True
             mock_runner_cls.return_value.run_cmd.side_effect = Exception("Unexpected error")
 
             result = check_run_cmd()
@@ -192,27 +260,48 @@ class TestCheckRunCmd:
             assert result.status == CheckStatus.FAIL
             assert "Unexpected error" in result.message
 
+    def test_unconfirmed_runner_cleanup_is_a_failure(self):
+        with patch("operator_core.doctor.NativeRunner") as runner:
+            runner.return_value.run_cmd.return_value = MagicMock(success=True, stdout="test")
+            runner.return_value.close.return_value = False
+            result = check_run_cmd()
+        assert result.status == CheckStatus.FAIL
+        assert "cleanup" in result.message.lower()
+
 
 class TestCheckKillTree:
     """Test process termination check."""
 
-    def test_kill_tree_success(self):
-        """Test successful process termination."""
+    def test_kill_tree_observes_a_real_background_process_exit(self):
         result = check_kill_tree()
         assert result.status == CheckStatus.OK
-        assert "termination works" in result.message
+        assert "terminated" in result.message.lower()
 
-    def test_kill_tree_with_exit_code(self):
-        """Test kill tree when command has exit code."""
-        with patch("operator_core.doctor.NativeRunner") as mock_runner_cls:
-            mock_result = MagicMock()
-            mock_result.success = False
-            mock_result.exit_code = 1  # Has exit code, so subprocess handling works
-            mock_runner_cls.return_value.run_cmd.return_value = mock_result
-
+    def test_missing_child_evidence_does_not_pass(self):
+        with patch("operator_core.doctor._run_native_probe", return_value=MagicMock(success=True)):
             result = check_kill_tree()
+        assert result.status == CheckStatus.FAIL
 
-            assert result.status == CheckStatus.OK
+    def test_surviving_child_does_not_pass(self):
+        import subprocess
+        import sys
+
+        from operator_core import _subproc
+
+        child = _subproc.Popen([sys.executable, "-c", "import time; time.sleep(15)"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def unclean_probe(_cmd, workspace, timeout_s):
+                (workspace / "child.pid").write_text(str(child.pid), encoding="ascii")
+                return MagicMock(success=True)
+
+            with patch("operator_core.doctor._run_native_probe", side_effect=unclean_probe):
+                result = check_kill_tree()
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+        assert result.status == CheckStatus.FAIL
+        assert "survived" in result.message.lower()
 
 
 class TestCheckEnvironment:
@@ -280,6 +369,23 @@ class TestRunAllChecks:
 
 class TestDoctorCommand:
     """Test doctor CLI command."""
+
+    @pytest.mark.parametrize("statuses,summary,exit_code", [
+        ([CheckStatus.OK, CheckStatus.WARN, CheckStatus.FAIL, CheckStatus.SKIP],
+         "1 passed, 1 warning, 1 failed, 1 skipped", 1),
+        ([CheckStatus.SKIP, CheckStatus.SKIP],
+         "0 passed, 0 warnings, 0 failed, 2 skipped", 0),
+        ([CheckStatus.OK, CheckStatus.OK],
+         "2 passed, 0 warnings, 0 failed, 0 skipped", 0),
+    ])
+    def test_summary_distinguishes_skipped_and_warning_checks(self, statuses, summary, exit_code):
+        with patch("operator_core.doctor.run_all_checks") as checks:
+            checks.return_value = [CheckResult(str(index), status, "result")
+                                   for index, status in enumerate(statuses)]
+            result = runner.invoke(app, ["doctor"])
+
+        assert result.exit_code == exit_code
+        assert summary in result.output
 
     def test_doctor_help(self):
         """Test doctor command help."""

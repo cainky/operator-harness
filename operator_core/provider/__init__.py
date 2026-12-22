@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
+from operator_core._json_values import validate_json_values
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,6 +56,55 @@ class Usage:
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+
+
+def _validate_response_text(value: Any) -> str | None:
+    """Reject response text that cannot be consumed as UTF-8 text."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("response text must be a string or null")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("response text must be valid UTF-8") from exc
+    return value
+
+
+def _parse_usage(
+    raw: Any, *, prompt_key: str, completion_key: str, total_key: str | None = None
+) -> Usage | None:
+    """Normalize independent provider counters without discarding valid fields."""
+    if not isinstance(raw, dict):
+        return None
+
+    def count(value: Any) -> int:
+        return value if type(value) is int and 0 <= value <= 2**63 - 1 else 0
+
+    prompt = count(raw.get(prompt_key))
+    completion = count(raw.get(completion_key))
+    reported_total = count(raw.get(total_key)) if total_key is not None else 0
+    return Usage(prompt, completion, max(reported_total, prompt + completion))
+
+
+def _read_provider_field(value: Any, name: str, default: Any = None) -> Any:
+    """Read an untrusted provider field, treating an exception as missing."""
+    try:
+        return getattr(value, name, default)
+    except Exception:
+        return default
+
+
+def _normalize_usage(usage: Any) -> Usage | None:
+    """Normalize usage supplied by any provider implementation."""
+    if usage is None:
+        return None
+    raw = {
+        key: _read_provider_field(usage, key)
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+    }
+    return _parse_usage(raw, prompt_key="prompt_tokens", completion_key="completion_tokens",
+                        total_key="total_tokens")
 
 
 @dataclass
@@ -172,21 +223,62 @@ def normalize_provider_key(spec: str, default: str = "ollama") -> str:
     return key
 
 
-def normalize_finish_reason(raw: str) -> FinishReason:
+def normalize_finish_reason(raw: str | None) -> FinishReason:
     """Normalize various finish reason strings to our enum."""
     raw_lower = raw.lower() if raw else ""
 
-    if raw_lower in ("stop", "end_turn", "complete"):
+    if raw_lower in ("stop", "end_turn", "complete", "stop_sequence"):
         return FinishReason.STOP
     elif raw_lower in ("tool_calls", "function_call", "tool_use"):
         return FinishReason.TOOL_CALLS
-    elif raw_lower in ("length", "max_tokens"):
+    elif raw_lower in ("length", "max_tokens", "model_context_window_exceeded"):
         return FinishReason.LENGTH
-    elif raw_lower in ("error", "content_filter"):
-        return FinishReason.ERROR
     else:
-        # Default to stop for unknown reasons
-        return FinishReason.STOP
+        return FinishReason.ERROR
+
+
+def _parse_tool_arguments(
+    raw: Any, *, encoded_string: bool = True
+) -> tuple[dict[str, Any] | None, str, str | None]:
+    """Normalize provider arguments and reject malformed or non-object values."""
+    try:
+        is_encoded = encoded_string and isinstance(raw, str)
+        raw_text = raw if is_encoded else json.dumps(raw)
+        parsed = json.loads(raw) if is_encoded else raw
+    except (json.JSONDecodeError, RecursionError, TypeError, ValueError) as exc:
+        return None, raw if isinstance(raw, str) else "", f"Invalid JSON: {type(exc).__name__}: {exc}"
+    if not isinstance(parsed, dict):
+        return None, raw_text, f"Arguments must be an object, got {type(parsed).__name__}"
+    try:
+        validate_json_values(parsed)
+    except ValueError as exc:
+        return None, raw_text, f"Invalid JSON value: {type(exc).__name__}"
+    return parsed, raw_text, None
+
+
+def _make_tool_call(call_id: Any, name: Any, raw: Any, *, encoded_string: bool = True) -> ToolCall:
+    """Normalize tool calls before they enter the engine's protocol checks."""
+    args, raw_text, error = _parse_tool_arguments(raw, encoded_string=encoded_string)
+    valid_identifiers = isinstance(call_id, str) and isinstance(name, str)
+    if valid_identifiers:
+        try:
+            validate_json_values([call_id, name])
+        except ValueError:
+            valid_identifiers = False
+    if not valid_identifiers:
+        args = None
+        error = "Tool call ID and name must be valid UTF-8 strings"
+    return ToolCall(
+        id=call_id if valid_identifiers else "",
+        name=name if valid_identifiers else "",
+        arguments=args,
+        arguments_raw=raw_text,
+        arguments_error=error,
+    )
+
+
+def _malformed_tool_call(reason: str) -> ToolCall:
+    return ToolCall(id="", name="", arguments=None, arguments_raw="", arguments_error=reason)
 
 
 def parse_tool_calls(raw_tool_calls: list[dict[str, Any]] | None) -> list[ToolCall]:
@@ -196,6 +288,10 @@ def parse_tool_calls(raw_tool_calls: list[dict[str, Any]] | None) -> list[ToolCa
     arguments=None and arguments_error set to the error message. The caller
     should check for this and handle appropriately (e.g., protocol violation).
     """
+    if raw_tool_calls is None:
+        return []
+    if not isinstance(raw_tool_calls, list):
+        return [_malformed_tool_call("Tool calls must be an array")]
     if not raw_tool_calls:
         return []
 
@@ -203,55 +299,20 @@ def parse_tool_calls(raw_tool_calls: list[dict[str, Any]] | None) -> list[ToolCa
     for tc in raw_tool_calls:
         # Handle OpenAI format
         if not isinstance(tc, dict):
+            result.append(_malformed_tool_call("Tool call must be an object"))
             continue
         if "function" in tc and isinstance(tc["function"], dict):
             func = tc["function"]
-            args_raw = func.get("arguments", "{}")
-            args: dict[str, Any] | None = None
-            args_error: str | None = None
-
-            try:
-                parsed = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-                if isinstance(parsed, dict):
-                    args = parsed
-                else:
-                    args_error = f"Arguments must be an object, got {type(parsed).__name__}"
-            except (json.JSONDecodeError, RecursionError) as e:
-                args_error = f"Invalid JSON: {type(e).__name__}: {e}"
-
-            result.append(
-                ToolCall(
-                    id=tc.get("id", ""),
-                    name=func.get("name", ""),
-                    arguments=args,
-                    arguments_raw=args_raw if isinstance(args_raw, str) else json.dumps(args_raw),
-                    arguments_error=args_error,
-                )
-            )
-        # Handle direct format (some providers)
         elif "name" in tc:
-            args_raw = tc.get("arguments", "{}")
-            args = None
-            args_error = None
-
-            try:
-                parsed = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-                if isinstance(parsed, dict):
-                    args = parsed
-                else:
-                    args_error = f"Arguments must be an object, got {type(parsed).__name__}"
-            except (json.JSONDecodeError, RecursionError) as e:
-                args_error = f"Invalid JSON: {type(e).__name__}: {e}"
-
-            result.append(
-                ToolCall(
-                    id=tc.get("id", ""),
-                    name=tc.get("name", ""),
-                    arguments=args,
-                    arguments_raw=args_raw if isinstance(args_raw, str) else json.dumps(args_raw),
-                    arguments_error=args_error,
-                )
+            func = tc
+        else:
+            result.append(_malformed_tool_call("Tool call has no function"))
+            continue
+        result.append(
+            _make_tool_call(
+                tc.get("id", ""), func.get("name", ""), func.get("arguments", "{}")
             )
+        )
 
     return result
 
@@ -261,31 +322,17 @@ def parse_legacy_function_call(function_call: dict[str, Any] | None) -> list[Too
 
     If JSON parsing fails, arguments will be None with error message set.
     """
+    if function_call is None:
+        return []
+    if not isinstance(function_call, dict):
+        return [_malformed_tool_call("Function call must be an object")]
     if not function_call:
         return []
 
-    args_raw = function_call.get("arguments", "{}")
-    args: dict[str, Any] | None = None
-    args_error: str | None = None
-
-    try:
-        parsed = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-        if isinstance(parsed, dict):
-            args = parsed
-        else:
-            args_error = f"Arguments must be an object, got {type(parsed).__name__}"
-    except json.JSONDecodeError as e:
-        args_error = f"Invalid JSON: {e}"
-
-    return [
-        ToolCall(
-            id="fc_" + function_call.get("name", "unknown"),
-            name=function_call.get("name", ""),
-            arguments=args,
-            arguments_raw=args_raw if isinstance(args_raw, str) else json.dumps(args_raw),
-            arguments_error=args_error,
-        )
-    ]
+    name = function_call.get("name", "")
+    id_name = function_call.get("name", "unknown")
+    call_id = "fc_" + id_name if isinstance(id_name, str) else "fc_invalid"
+    return [_make_tool_call(call_id, name, function_call.get("arguments", "{}"))]
 
 
 __all__ = [

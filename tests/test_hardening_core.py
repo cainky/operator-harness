@@ -58,13 +58,17 @@ def test_hard_deny_survives_exe_suffix_and_wrappers(argv):
 
 
 @pytest.mark.parametrize("argv", [
-    ["git", "status"], ["git", "log", "su"], ["git", "config", "--get", "user.name"],
-    ["git", "push", "origin", "main"], ["git", "diff"], ["pytest", "-k", "su"],
+    ["git", "config", "--get", "user.name"],
+    ["pytest", "-k", "su"],
     ["pytest", "-x", "-q"], ["python", "script.py", "su"], ["python", "script.py"],
     ["npm", "test"], ["cargo", "build"],
 ])
 def test_ordinary_commands_stay_allowed(argv):
     assert classify_command(argv).category == C.ALLOWLISTED
+
+
+def test_git_push_is_not_an_ordinary_allowlisted_command():
+    assert classify_command(["git", "push", "origin", "main"]).category == C.DANGEROUS
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +93,7 @@ def ws(tmp_path):
 
 
 @pytest.mark.parametrize("cmd", ["python -c \"open('pwned.txt','w')\"", "sudo --help", [1, 2], [],
-                                 ["ok", ""], ["a\x00b"], None])
+                                 ["", "arg"], ["a\x00b"], None])
 async def test_run_cmd_requires_a_list_of_strings(ws, tmp_path, cmd):
     engine, log, _ = make(ws, tmp_path, [resp(call("run_cmd", {"cmd": cmd}, "t1"))])
     await engine.run("x")
@@ -99,7 +103,7 @@ async def test_run_cmd_requires_a_list_of_strings(ws, tmp_path, cmd):
     assert not (ws / "pwned.txt").exists()
 
 
-@pytest.mark.parametrize("timeout", ["abc", float("nan"), -1, 0, True])
+@pytest.mark.parametrize("timeout", ["abc", float("nan"), -1, 0, True, 10**1000])
 async def test_bad_timeout_is_invalid_args_not_a_crash(ws, tmp_path, timeout):
     engine, log, _ = make(ws, tmp_path, [resp(call("run_cmd", {"cmd": ["python", "-V"],
                                                                 "timeout_s": timeout}, "t1"))])
@@ -111,11 +115,14 @@ async def test_bad_timeout_is_invalid_args_not_a_crash(ws, tmp_path, timeout):
 
 async def test_tool_exception_becomes_failed_result_and_run_still_ends(ws, tmp_path):
     engine, log, _ = make(ws, tmp_path, [resp(call("list_dir", {"path": "."}, "t1"))])
+    dispatch = engine._dispatch_tool
 
-    async def boom(_tc):
-        raise RuntimeError("tool bug")
+    async def boom(tc):
+        if tc.name == "list_dir":
+            raise RuntimeError("tool bug")
+        return await dispatch(tc)
     engine._dispatch_tool = boom
-    await engine.run("x")
+    assert await engine.run("x") == ExitCode.SUCCESS
     [res] = [e for e in events(log, "tool_result") if e["tool"] == "list_dir"]
     assert res["error_code"] == "TOOL_EXCEPTION" and events(log, "run_end")
     assert engine.stats.total_failures == 1
@@ -128,6 +135,15 @@ async def test_non_finite_payment_args_do_not_crash(ws, tmp_path, price):
         "url": "https://a.example/x", "max_price_usd": price}, "t1"))], signer=signer)
     await engine.run("x")
     assert events(log, "run_end")
+
+
+async def test_unrepresentably_large_payment_cap_is_invalid_args(ws, tmp_path):
+    signer = MockLedgerSigner(cap_usd=1)
+    engine, log, _ = make(ws, tmp_path, [resp(call("x402_pay", {
+        "url": "https://a.example/x", "max_price_usd": 10**1000}, "t1"))], signer=signer)
+    await engine.run("x")
+    [result] = [e for e in events(log, "tool_result") if e["tool"] == "x402_pay"]
+    assert result["error_code"] == "INVALID_ARGS"
 
 
 async def test_secrets_in_tool_arguments_never_reach_the_log(ws, tmp_path):

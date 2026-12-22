@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -18,6 +21,7 @@ from operator_core.spend import (
     SignerBackend,
     sanitize_url,
     target_refusal,
+    to_micro,
 )
 from operator_core.verify import verify_run
 
@@ -42,6 +46,10 @@ class ScriptedProvider:
 
 def call(name: str, args: dict[str, Any], cid: str) -> ToolCall:
     return ToolCall(id=cid, name=name, arguments=args, arguments_raw=json.dumps(args))
+
+
+def test_finite_large_usd_converts_without_float_overflow():
+    assert to_micro(1e308) == 10**314
 
 
 def resp(*calls: ToolCall) -> CompletionResult:
@@ -90,6 +98,94 @@ def make_engine(ws, run_log, responses, signer, *, mode=Mode.YOLO, interactive=F
     return engine, provider
 
 
+@pytest.mark.parametrize("stage", ["quote", "payment", "payment_error"])
+@pytest.mark.asyncio
+async def test_cancel_waits_for_signer_and_records_payment(ws, run_log, stage):
+    from contextlib import suppress
+
+    entered, release, interrupted, closed = (threading.Event() for _ in range(4))
+
+    class BlockingSigner(MockLedgerSigner):
+        def quote(self, url):
+            if stage == "quote":
+                entered.set()
+                release.wait(timeout=5)
+            return super().quote(url)
+
+        def authorize_and_pay(self, quote):
+            entered.set()
+            release.wait(timeout=5)
+            if stage == "payment_error":
+                raise RuntimeError("outcome unknown")
+            return super().authorize_and_pay(quote)
+
+        def cancel_pending(self):
+            interrupted.set()
+
+        def close(self):
+            closed.set()
+
+    signer = BlockingSigner(cap_usd=1)
+    engine, _ = make_engine(ws, run_log, [resp(pay("https://safe.example/x", "p"))], signer)
+    task = asyncio.create_task(engine.run("pay"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        assert await asyncio.to_thread(interrupted.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert not closed.is_set()
+    finally:
+        release.set()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    assert closed.is_set()
+    spend = events(run_log, "spend")
+    if stage == "quote":
+        assert spend == []
+    else:
+        assert len(spend) == 1
+        assert spend[0]["settlement_status"] == ("mismatch" if stage == "payment_error" else "mock")
+        assert spend[0]["settled_usd"] == pytest.approx(0.01)
+        assert events(run_log, "run_end")[0]["total_spend_usd"] == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+async def test_cancel_waits_for_signer_even_if_interrupt_lookup_fails(ws, run_log):
+    entered, release, closed = (threading.Event() for _ in range(3))
+
+    class BlockingSigner(MockLedgerSigner):
+        def quote(self, url):
+            entered.set()
+            release.wait(timeout=5)
+            return super().quote(url)
+
+        @property
+        def cancel_pending(self):
+            raise RuntimeError("interrupt unavailable")
+
+        def close(self):
+            closed.set()
+
+    engine, _ = make_engine(ws, run_log, [resp(pay("https://safe.example/x", "p"))],
+                            BlockingSigner(cap_usd=1))
+    task = asyncio.create_task(engine.run("pay"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        assert not closed.is_set()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert closed.is_set()
+    assert events(run_log, "run_end")[0]["final_message"] == "Run cancelled"
+
+
 class TestSanitizeUrl:
     def test_strips_query_fragment_userinfo(self):
         assert (sanitize_url("https://user:pw@Example.COM:8443/a/b?token=SECRET#frag")
@@ -116,6 +212,21 @@ class TestMockLedgerSigner:
         s = MockLedgerSigner(cap_usd=1, verdicts={"evil.example": "do_not_pay"})
         out = s.authorize_and_pay(s.quote("https://evil.example/x"))
         assert out.status == "failed"
+
+    @pytest.mark.parametrize("changes", [
+        {"quoted_usd": -0.01}, {"quoted_usd": float("nan")},
+        {"quoted_usd": 10**1000}, {"verdict": "unknown"}, {"pay_to": []},
+    ])
+    def test_direct_malformed_quote_cannot_refill_signer_cap(self, changes):
+        from dataclasses import replace
+
+        signer = MockLedgerSigner(cap_usd=0.01)
+        bad_quote = replace(signer.quote("https://safe.example/x"), **changes)
+
+        outcome = signer.authorize_and_pay(bad_quote)
+
+        assert outcome.status == "failed"
+        assert signer.balance_remaining() == pytest.approx(0.01)
 
 
 class TestPaymentPolicy:
@@ -238,6 +349,44 @@ class TestEnginePayments:
             assert (sp["settlement_status"], sp["policy_decision"]) == (status, decision)
 
     @pytest.mark.asyncio
+    async def test_truthy_denial_response_never_authorizes_payment(self, ws, run_log):
+        from operator_core.policy.prompt import PromptResponse
+
+        async def deny(_tool, _message):
+            return PromptResponse.DENY
+
+        signer = MockLedgerSigner(cap_usd=1, verdicts={"iffy.example": "caution"})
+        engine, _ = make_engine(ws, run_log, [resp(pay("https://iffy.example/x", "tc1"))],
+                                signer, mode=Mode.YOLO, interactive=True, callback=deny,
+                                max_spend=1)
+        await engine.run("buy")
+        [sp] = events(run_log, "spend")
+        assert sp["settlement_status"] == "not_attempted"
+        assert sp["policy_decision"] == "prompt_denied"
+        assert signer.balance_remaining() == 1
+
+    @pytest.mark.asyncio
+    async def test_invalid_policy_decision_never_authorizes_payment(self, ws, run_log, monkeypatch):
+        from types import SimpleNamespace
+
+        from operator_core.policy.engine import PolicyResult
+
+        signer = MockLedgerSigner(cap_usd=1)
+        engine, _ = make_engine(ws, run_log, [resp(pay("https://iffy.example/x", "tc1"))],
+                                signer, mode=Mode.YOLO, interactive=True, max_spend=1)
+        monkeypatch.setattr(engine.policy, "check_payment", lambda _verdict: PolicyResult(
+            decision=SimpleNamespace(value="future_decision"), reason_codes=[]
+        ))
+        await engine.run("buy")
+        [sp] = events(run_log, "spend")
+        assert sp["settlement_status"] == "not_attempted"
+        assert sp["policy_decision"] == "deny"
+        assert signer.balance_remaining() == 1
+        [event] = events(run_log, "policy_decision")
+        assert event["decision"] == "deny"
+        assert "invalid_policy_decision" in event["reason_codes"]
+
+    @pytest.mark.asyncio
     async def test_caution_denied_when_non_interactive(self, ws, run_log):
         signer = MockLedgerSigner(cap_usd=1, verdicts={"iffy.example": "caution"})
         engine, _ = make_engine(ws, run_log, [resp(pay("https://iffy.example/x", "tc1"))],
@@ -342,6 +491,41 @@ class TestTargetGuard:
         def boom(host, port):
             raise OSError("nope")
         assert target_refusal("https://nx.example/x", True, boom)
+
+    def test_empty_dns_answer_is_refused_when_resolving(self):
+        assert target_refusal("https://nx.example/x", True, lambda host, port: [])
+
+    @pytest.mark.asyncio
+    async def test_slow_dns_lookup_does_not_block_engine_event_loop(self, ws, run_log):
+        started = threading.Event()
+        release = threading.Event()
+        resolver_timed_out = threading.Event()
+
+        def slow_dns(host, port):
+            started.set()
+            if not release.wait(2):
+                resolver_timed_out.set()
+            return [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+        signer = MockLedgerSigner(cap_usd=1)
+        signer.makes_network_requests = True
+        signer.resolver = slow_dns
+        engine, _ = make_engine(
+            ws, run_log, [resp(pay("https://slow-dns.example/x", "tc1"))], signer,
+            max_spend=1,
+        )
+        task = asyncio.create_task(engine.run("keep the event loop responsive"))
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            start = time.monotonic()
+            await asyncio.wait_for(asyncio.sleep(0.05), timeout=0.15)
+            assert time.monotonic() - start < 0.15
+            assert not release.is_set()
+            assert not resolver_timed_out.is_set(), "DNS blocked the event loop"
+            release.set()
+            await task
+        finally:
+            release.set()
 
     @pytest.mark.asyncio
     async def test_engine_refuses_private_target_before_quoting(self, ws, run_log):

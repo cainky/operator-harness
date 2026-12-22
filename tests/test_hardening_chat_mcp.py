@@ -95,6 +95,19 @@ class TestMcpServerEnvelope:
                                  "params": {"name": "ask_model", "arguments": {"prompt": "hi"}}})
         assert "secret path" not in json.dumps(r.json())
 
+    def test_provider_error_does_not_leak_through_mcp(self):
+        rt = _runtime()
+        provider = _provider()
+        provider.chat_completion.side_effect = RuntimeError("private-provider-credential")
+        rt._providers["ollama/qwen2.5-coder:14b"] = (provider, "qwen2.5-coder:14b")
+        c = TestClient(MCPServer(runtime=rt).create_app())
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "ask_model", "arguments": {"prompt": "hi"}}})
+        payload = r.json()
+        assert payload["result"]["isError"]
+        assert payload["result"]["metadata"]["error_code"] == "PROVIDER_ERROR"
+        assert "private-provider-credential" not in json.dumps(payload)
+
 
 class TestChatBudgets:
     async def test_negative_or_non_int_max_tokens_rejected(self):
@@ -166,7 +179,9 @@ class TestParsers:
         assert calls[0].arguments is None and calls[0].arguments_error
 
     def test_malformed_function_field_does_not_crash(self):
-        assert parse_tool_calls([{"function": "oops"}, "junk", 5]) == []
+        calls = parse_tool_calls([{"function": "oops"}, "junk", 5])
+        assert len(calls) == 3
+        assert all(call.arguments is None and call.arguments_error for call in calls)
 
     def test_unterminated_fences_are_not_quadratic(self):
         text = "```json\n{" * 8000

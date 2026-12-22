@@ -7,12 +7,19 @@ No I/O, no provider calls — deterministic and testable.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from enum import Enum
+from typing import Any
+
+from jsonschema import Draft202012Validator
 
 from operator_core.chat.context import estimate_messages_tokens
 from operator_core.chat.errors import ContextOverflowError
 from operator_core.provider import Message
+
+CHECK_FAILURE_PREFIX = "NOT DONE:"
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -33,6 +40,7 @@ class FileStatus(str, Enum):
 
     READ = "read"
     CREATED = "created"
+    WRITTEN = "written"
     MODIFIED = "modified"
     DELETED = "deleted"
 
@@ -90,7 +98,7 @@ class WorkspaceIndex:
 
     def record_read(self, path: str, content_hash: str | None, step_id: int) -> None:
         existing = self.files.get(path)
-        if existing is None:
+        if existing is None or existing.status == FileStatus.DELETED:
             self.files[path] = TrackedFile(
                 path=path, hash=content_hash, status=FileStatus.READ, last_step=step_id
             )
@@ -101,13 +109,8 @@ class WorkspaceIndex:
         self.dirty = True
 
     def record_write(self, path: str, new_hash: str | None, step_id: int) -> None:
-        existing = self.files.get(path)
-        if existing is None:
-            status = FileStatus.CREATED
-        else:
-            status = FileStatus.MODIFIED
         self.files[path] = TrackedFile(
-            path=path, hash=new_hash, status=status, last_step=step_id
+            path=path, hash=new_hash, status=FileStatus.WRITTEN, last_step=step_id
         )
         self._add_progress(step_id, f"wrote {path}")
         self.dirty = True
@@ -165,7 +168,12 @@ class RunningSummary:
     """Renders a deterministic structured summary from WorkspaceIndex."""
 
     @staticmethod
-    def render(index: WorkspaceIndex, objective: str, step_id: int) -> str:
+    def render(
+        index: WorkspaceIndex, objective: str, step_id: int, *, max_items: int | None = None,
+    ) -> str:
+        def recent(items):
+            return items if max_items is None else items[-max_items:] if max_items else []
+
         parts: list[str] = []
         parts.append(f"--- RUNNING SUMMARY (step {step_id}) ---")
         parts.append(f"OBJECTIVE: {objective}")
@@ -173,20 +181,25 @@ class RunningSummary:
         # Progress
         if index.progress:
             parts.append(f"\nPROGRESS ({len(index.progress)} actions):")
-            for entry in index.progress:
+            progress = recent(index.progress)
+            for entry in progress:
                 parts.append(f"- [step {entry.step_id}] {entry.action}")
+            if len(progress) < len(index.progress):
+                parts.append(f"- {len(index.progress) - len(progress)} earlier actions omitted")
 
         # Workspace state
+        files = sorted(index.files.items(), key=lambda item: (item[1].last_step, item[0]))
+        selected_files = dict(recent(files))
         active_files = {
-            p: f for p, f in sorted(index.files.items()) if f.status != FileStatus.DELETED
+            p: f for p, f in sorted(selected_files.items()) if f.status != FileStatus.DELETED
         }
         deleted_files = {
-            p: f for p, f in sorted(index.files.items()) if f.status == FileStatus.DELETED
+            p: f for p, f in sorted(selected_files.items()) if f.status == FileStatus.DELETED
         }
 
-        if active_files or deleted_files:
-            total = len(active_files) + len(deleted_files)
-            parts.append(f"\nWORKSPACE STATE ({total} files):")
+        if index.files:
+            total = len(index.files)
+            parts.append(f"\nWORKSPACE OBSERVATIONS ({total} files; commands may change them):")
             for path, tf in active_files.items():
                 hash_str = f", hash: {tf.hash}" if tf.hash else ""
                 parts.append(
@@ -194,14 +207,19 @@ class RunningSummary:
                 )
             for path, tf in deleted_files.items():
                 parts.append(f"- {path} [deleted, step {tf.last_step}]")
+            if len(selected_files) < total:
+                parts.append(f"- {total - len(selected_files)} earlier file observations omitted")
 
         # Recent failures
         if index.failures:
             parts.append(f"\nRECENT FAILURES ({len(index.failures)}):")
-            for fr in index.failures:
+            failures = recent(index.failures)
+            for fr in failures:
                 parts.append(
                     f"- [step {fr.step_id}] {fr.tool} {fr.error_code}: {fr.error_message}"
                 )
+            if len(failures) < len(index.failures):
+                parts.append(f"- {len(index.failures) - len(failures)} earlier failures omitted")
 
         parts.append("---")
         return "\n".join(parts)
@@ -350,6 +368,79 @@ def _find_pinned_messages(
     return system_msg, user_task_msg, remaining
 
 
+def _latest_tool_exchange(history: list[Message]) -> tuple[Message, list[Message]] | None:
+    """Return the final complete assistant/tool batch, if history ends with one."""
+    end = len(history)
+    start = end
+    while start and history[start - 1].role == "tool":
+        start -= 1
+    if start == end or not start:
+        return None
+    assistant = history[start - 1]
+    calls = assistant.tool_calls if assistant.role == "assistant" else None
+    results = history[start:end]
+    if not calls or len(calls) != len(results):
+        return None
+    if any(call.id != result.tool_call_id for call, result in zip(calls, results, strict=True)):
+        return None
+    return assistant, results
+
+
+def _compact_tool_results(results: list[Message], limit: int) -> list[Message]:
+    """Keep both ends of recent tool output while preserving its metadata."""
+    compacted = []
+    marker = b"\n[tool output omitted during compaction]\n"
+    for result in results:
+        raw = (result.content or "").encode("utf-8")
+        if len(raw) > limit:
+            available = limit - len(marker)
+            head = available // 2
+            tail = available - head
+            content = (raw[:head] + marker + raw[-tail:]).decode("utf-8", errors="ignore")
+            result = replace(result, content=content)
+        elif result.content is None:
+            result = replace(result, content="")
+        compacted.append(result)
+    return compacted
+
+
+def _compact_argument_value(value: Any, depth: int = 0) -> Any:
+    """Abbreviate large JSON values while preserving their basic types."""
+    if depth >= 16:
+        return value
+    if isinstance(value, str):
+        return "[omitted during compaction]" if len(value.encode("utf-8")) > 128 else value
+    if isinstance(value, list):
+        items = value if len(value) <= 8 else value[:4] + value[-4:]
+        return [_compact_argument_value(item, depth + 1) for item in items]
+    if isinstance(value, dict):
+        return {key: _compact_argument_value(item, depth + 1) for key, item in value.items()}
+    return value
+
+
+def _compact_tool_exchange(
+    exchange: tuple[Message, list[Message]], limit: int,
+    validators: Mapping[str, Draft202012Validator] | None,
+) -> list[Message]:
+    """Keep paired results and abbreviate arguments only when the schema permits."""
+    assistant, results = exchange
+    calls = []
+    omitted = False
+    for call in assistant.tool_calls or []:
+        parsed = json.dumps(call.arguments, ensure_ascii=True) if call.arguments is not None else ""
+        if max(len(parsed.encode("utf-8")), len(call.arguments_raw.encode("utf-8"))) > 256:
+            validator = validators.get(call.name) if validators else None
+            args = _compact_argument_value(call.arguments)
+            if validator is not None and isinstance(args, dict) and validator.is_valid(args):
+                raw = json.dumps(args, ensure_ascii=True, separators=(",", ":"))
+                if len(raw.encode("utf-8")) < max(len(parsed), len(call.arguments_raw.encode("utf-8"))):
+                    omitted |= args != call.arguments
+                    call = replace(call, arguments=args, arguments_raw=raw, arguments_error=None)
+        calls.append(call)
+    note = "[Some tool arguments omitted during compaction]" if omitted else None
+    return [Message(role="assistant", content=note, tool_calls=calls), *_compact_tool_results(results, limit)]
+
+
 def compact_messages(
     messages: list[Message],
     workspace_index: WorkspaceIndex,
@@ -357,6 +448,9 @@ def compact_messages(
     budget_tokens: int,
     step_id: int = 0,
     tail_k: int = 2,
+    force: bool = False,
+    fixed_context_tokens: int = 0,
+    tool_validators: Mapping[str, Draft202012Validator] | None = None,
 ) -> tuple[list[Message], CompactionLevel, list[str]]:
     """Compact a message list to fit within budget.
 
@@ -366,11 +460,14 @@ def compact_messages(
     Raises:
         ContextOverflowError: If even emergency compaction can't fit.
     """
-    estimated = estimate_messages_tokens(messages)
+    estimated = estimate_messages_tokens(messages) + fixed_context_tokens
     level = determine_compaction_level(estimated, budget_tokens)
+    optional = level == CompactionLevel.NONE
 
-    if level == CompactionLevel.NONE:
+    if level == CompactionLevel.NONE and not force:
         return list(messages), CompactionLevel.NONE, []
+    if level == CompactionLevel.NONE:
+        level = CompactionLevel.NORMAL
 
     # Pin first system + first user task
     system_msg, user_task_msg, history = _find_pinned_messages(messages)
@@ -378,27 +475,66 @@ def compact_messages(
     # Build summary message
     summary_text = RunningSummary.render(workspace_index, objective, step_id)
     summary_msg = Message(role="user", content=summary_text)
+    pending_check = history[-1] if history and (
+        history[-1].role == "tool"
+        and history[-1].name == "finish"
+        and (history[-1].content or "").startswith(CHECK_FAILURE_PREFIX)
+    ) else None
+    pending_user = history[-1] if history and history[-1].role == "user" else None
+    pending_tools = None if pending_check is not None else _latest_tool_exchange(history)
 
     reason_codes: list[str] = [f"level={level.value}"]
     current_tail_k = tail_k
     stripped = False
+    summary_limit: int | None = None
+    pending_tool_limit = 1024
 
     # Escalation loop — monotonic: reduce tail, strip, drop tail, overflow.
     while True:
         tail = _find_tail_window(history, current_tail_k)
         if stripped:
             tail = _strip_tool_contents(tail)
+            if pending_check is not None and tail:
+                # The check failure is the reason the model must continue; keep
+                # its diagnostics rather than replacing them with a short header.
+                tail[-1] = pending_check
+            elif pending_tools is not None and tail:
+                results = pending_tools[1]
+                tail[-len(results):] = _compact_tool_results(results, pending_tool_limit)
 
         # Assemble candidate: [system?, user_task?, summary, ...tail]
         candidate: list[Message] = [
             m for m in (system_msg, user_task_msg) if m is not None
         ]
         candidate.append(summary_msg)
+        if current_tail_k == 0 and pending_check is not None:
+            # Retain the tool result with a small, valid finish call. This avoids
+            # promoting untrusted check output into a higher-trust user message.
+            assistant = history[-2] if len(history) >= 2 else None
+            calls = assistant.tool_calls if assistant is not None and assistant.role == "assistant" else None
+            if not calls or len(calls) != 1 or calls[0].id != pending_check.tool_call_id or calls[0].name != "finish":
+                raise ContextOverflowError(estimated, budget_tokens)
+            compact_args = {"message": "[finish message omitted during compaction]"}
+            compact_call = replace(calls[0], arguments=compact_args, arguments_raw=json.dumps(compact_args))
+            candidate.extend([Message(role="assistant", tool_calls=[compact_call]), pending_check])
+        elif current_tail_k == 0 and pending_tools is not None:
+            candidate.extend(_compact_tool_exchange(pending_tools, pending_tool_limit, tool_validators))
         candidate.extend(tail)
+        retained_user = pending_user is not None and (not tail or tail[-1] is not pending_user)
+        if retained_user:
+            candidate.append(pending_user)
 
-        candidate_tokens = estimate_messages_tokens(candidate)
-        if candidate_tokens <= budget_tokens:
+        candidate_tokens = estimate_messages_tokens(candidate) + fixed_context_tokens
+        if candidate_tokens <= budget_tokens and (
+            force or candidate_tokens <= estimated or estimated > budget_tokens
+        ):
             reason_codes.append(f"tail_k={current_tail_k}")
+            if current_tail_k == 0 and pending_check is not None:
+                reason_codes.append("retained_failed_check")
+            if current_tail_k == 0 and pending_tools is not None:
+                reason_codes.append("retained_latest_tool_results")
+            if retained_user:
+                reason_codes.append("retained_latest_user")
             if stripped:
                 reason_codes.append("stripped_tool_contents")
             return candidate, level, reason_codes
@@ -414,8 +550,37 @@ def compact_messages(
         elif current_tail_k >= 1:
             current_tail_k = 0
             level = CompactionLevel.EMERGENCY
+        elif optional:
+            # A cadence-only summary is optional when the current context fits.
+            return list(messages), CompactionLevel.NONE, []
+        elif summary_limit is None or summary_limit > 0:
+            summary_limit = 10 if summary_limit is None else 0
+            summary_text = RunningSummary.render(workspace_index, objective, step_id, max_items=summary_limit)
+            summary_msg = Message(role="user", content=summary_text)
+            if "reduced_summary" not in reason_codes:
+                reason_codes.append("reduced_summary")
         else:
-            # tail_k=0 and still over budget — nothing left to try
+            # If the original context fits, compaction is not needed.
+            if estimated <= budget_tokens:
+                return list(messages), CompactionLevel.NONE, []
+            # Check output is untrusted tool data and must stay paired with its
+            # finish call, but retaining it in full can itself prevent recovery.
+            feedback = (pending_check.content or "").encode("utf-8") if pending_check else b""
+            if len(feedback) > 256:
+                marker = b"\n[check feedback omitted during compaction]\n"
+                head = 96
+                tail = max(0, len(feedback) // 2 - head - len(marker))
+                shortened = feedback[:head] + marker + (feedback[-tail:] if tail else b"")
+                pending_check = replace(pending_check, content=shortened.decode("utf-8", errors="ignore"))
+                if "shortened_failed_check" not in reason_codes:
+                    reason_codes.append("shortened_failed_check")
+                continue
+            if pending_tools is not None and pending_tool_limit > 128:
+                pending_tool_limit = max(128, pending_tool_limit // 2)
+                if "shortened_latest_tool_results" not in reason_codes:
+                    reason_codes.append("shortened_latest_tool_results")
+                continue
+            # No smaller candidate remains.
             raise ContextOverflowError(candidate_tokens, budget_tokens)
 
 
@@ -443,6 +608,7 @@ def format_cmd_summary(argv: list[str]) -> str:
 
 
 __all__ = [
+    "CHECK_FAILURE_PREFIX",
     "CompactionLevel",
     "FileStatus",
     "TrackedFile",
