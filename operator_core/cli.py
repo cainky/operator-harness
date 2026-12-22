@@ -3,28 +3,37 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import logging
-import math
 import os
-import secrets
-import shlex
 import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 import typer
 from rich.console import Console
 from rich.text import Text
 
-from operator_core._async_cleanup import await_cleanup, retry_cleanup
+from operator_core._async_cleanup import await_cleanup
+from operator_core.cli_support.formatting import describe_run_dir, format_doctor_report
+from operator_core.cli_support.mcp_options import validate_mcp_serve_options
+from operator_core.cli_support.run_lifecycle import (
+    _close_unstarted_resources,
+    _create_workspace,
+    _generate_run_id,
+    _make_confirmation_callback,
+    _seal_run_log,
+    build_run_config,
+)
+from operator_core.cli_support.run_options import (
+    parse_done_checks,
+    resolve_run_settings,
+    validate_isolated_options,
+)
+from operator_core.cli_support.runner_factory import create_runner, docker_user_for_tier
 from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
-from operator_core.engine.checks import DEFAULT_CHECK_TIMEOUT_S, validate_done_checks
 from operator_core.events import reset_event_counter
 from operator_core.isolated_workspace import IsolatedWorkspace, IsolationError, apply_isolated_patch
 from operator_core.policy import Mode, PolicyEngine
@@ -34,132 +43,10 @@ from operator_core.provider.text_tool_fallback import validate_text_tool_fallbac
 from operator_core.run_log import RunLog, validate_run_id
 from operator_core.runners import NativeRunner, Runner
 from operator_core.runners.docker import DockerRunnerError
-from operator_core.workspace_guard import dangerous_workspace_reason
 
 log = logging.getLogger(__name__)
 
-
-def _split_check_command(command: str, *, runner_type: str | None = None) -> list[str]:
-    """Parse check argv using the selected runner's platform conventions."""
-    if "\x00" in command:
-        raise ValueError("command must not contain NUL bytes")
-    try:
-        command.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError("command must be valid Unicode text") from exc
-    if sys.platform != "win32" or (runner_type or "native").lower() in {"docker", "wsl"}:
-        return shlex.split(command)
-    import ctypes
-    from ctypes import wintypes
-
-    shell = ctypes.WinDLL("shell32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    split = shell.CommandLineToArgvW
-    split.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
-    split.restype = ctypes.POINTER(wintypes.LPWSTR)
-    kernel.LocalFree.argtypes = (ctypes.c_void_p,)
-    kernel.LocalFree.restype = ctypes.c_void_p
-    count = ctypes.c_int()
-    # A dummy program name avoids the Windows parser's special argv[0] rules.
-    args = split("operator " + command, ctypes.byref(count))
-    if not args:
-        raise ValueError("could not parse command")
-    try:
-        return [args[i] for i in range(1, count.value)]
-    finally:
-        kernel.LocalFree(args)
-
-
-class CIPresetError(Exception):
-    """Conflict between --ci and other flags."""
-
-
-# CI budget defaults (tight but reasonable for automated jobs)
-CI_MAX_STEPS = 20
-CI_TIMEOUT = 300  # 5 minutes
 MAX_CLI_TIMEOUT_S = 2_147_483_647  # Keep runner and event-loop deadlines within signed 32-bit seconds.
-
-
-@dataclass
-class RunOptions:
-    """Parsed run command options (pre-preset)."""
-
-    ci: bool = False
-    runner_type: str | None = None  # None = not given on the command line
-    mode: str = "normal"
-    yes: bool = False
-    json_output: bool = False
-    max_steps: int = 50
-    timeout: int = 600
-
-
-def apply_ci_preset(
-    opts: RunOptions, *, max_steps_explicit: bool = False, timeout_explicit: bool = False,
-) -> RunOptions:
-    """Apply CI preset defaults and validate invariants.
-
-    Hard invariants (always forced):
-    - mode=safe
-    - json_output=True (non-interactive)
-    - runner_type=docker (unless explicitly overridden)
-
-    Tight defaults (applied if user didn't set them):
-    - max_steps=20
-    - timeout=300
-
-    Conflicts (raised as CIPresetError):
-    - --ci + --yes: contradictory (CI is non-interactive, YOLO requires trust)
-    - --ci + --mode yolo: contradictory
-
-    Warnings (logged to stderr):
-    - --ci + --runner native|wsl: weaker isolation than docker
-
-    Args:
-        opts: Current parsed options.
-
-    Returns:
-        Modified options with CI preset applied.
-
-    Raises:
-        CIPresetError: On conflicting flags.
-    """
-    if not opts.ci:
-        return opts
-
-    # Conflict detection
-    if opts.yes:
-        raise CIPresetError("--ci and --yes are contradictory: CI is non-interactive and safe-by-default")
-
-    try:
-        Mode(opts.mode.lower())
-    except ValueError as exc:
-        raise CIPresetError(f"unknown --mode {opts.mode!r} (use normal, safe or yolo)") from exc
-
-    if opts.mode.lower() == "yolo":
-        raise CIPresetError("--ci and --mode yolo are contradictory: CI requires safe mode")
-
-    # Force invariants
-    opts.mode = "safe"
-    opts.json_output = True
-
-    # Runner: docker unless the user explicitly picked another one.
-    if opts.runner_type is None:
-        opts.runner_type = "docker"
-    elif opts.runner_type.lower() != "docker":
-        # User explicitly chose non-docker runner
-        log.warning(
-            "CI preset recommends --runner docker for full isolation; "
-            "running with --runner %s has weaker sandboxing",
-            opts.runner_type,
-        )
-
-    # Tight budget defaults (only if user didn't override from CLI defaults)
-    if not max_steps_explicit and opts.max_steps == 50:  # CLI default
-        opts.max_steps = CI_MAX_STEPS
-    if not timeout_explicit and opts.timeout == 600:  # CLI default
-        opts.timeout = CI_TIMEOUT
-
-    return opts
 
 
 app = typer.Typer(
@@ -170,16 +57,6 @@ app = typer.Typer(
 
 # Console for human output (stderr in JSON mode)
 console = Console()
-
-
-def _status_glyphs(encoding: str | None) -> tuple[str, str, str]:
-    """Check/cross/circle glyphs, or ASCII when the console can't encode them."""
-    glyphs = ("\u2713", "\u2717", "\u25cb")
-    try:
-        "".join(glyphs).encode(encoding or "ascii")
-    except (LookupError, UnicodeEncodeError):
-        return ("+", "x", "-")
-    return glyphs
 
 
 def _version_callback(value: bool) -> None:
@@ -200,16 +77,6 @@ def _main(
     """Run untrusted LLM coding agents in a guarded sandbox"""
 
 
-def _generate_run_id() -> str:
-    """Generate a unique run ID: timestamp plus a random suffix.
-
-    The timestamp alone has one-second resolution, so two runs started in the same
-    second (parallel CI jobs, a script looping over tasks) would share a run directory
-    and interleave their run.jsonl.
-    """
-    return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
-
-
 def _print_log_text(text: str) -> None:
     """Print run-log-derived text (model output, commands) as plain, escaped text.
 
@@ -217,83 +84,6 @@ def _print_log_text(text: str) -> None:
     sequences they could hide or redraw lines in front of the person auditing them.
     """
     console.print(Text(visible_lines(text)), highlight=False)
-
-
-def _make_confirmation_callback(json_output: bool, out: Console):
-    """The approval prompt used by `run`."""
-
-    async def confirmation_callback(tool: str, message: str) -> bool:
-        if json_output:
-            # In JSON mode, emit prompt_skipped event to stdout
-            event = {
-                "event": "prompt_skipped",
-                "tool": tool,
-                "message": message,
-            }
-            print(json.dumps(event), flush=True)
-            return False
-
-        # Plain text only: model-chosen values must not be read as Rich markup.
-        out.print(Text(visible_lines(message), style="yellow"))
-        response = typer.prompt("Allow? (y/n)", default="n")
-        return response.lower() in ("y", "yes")
-
-    return confirmation_callback
-
-
-def _create_workspace(base: Path | None) -> Path:
-    """Create or validate workspace directory."""
-    if base:
-        workspace = Path(os.path.abspath(base))
-        reason = dangerous_workspace_reason(workspace)
-        if reason:
-            typer.echo(
-                f"Error: refusing workspace {workspace}: {reason}. Use a project folder.",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-        workspace = workspace.resolve()
-        workspace.mkdir(parents=True, exist_ok=True)
-        return workspace
-
-    # Create timestamped workspace in current directory
-    workspace = Path.cwd() / f".agent_workspace_{_generate_run_id()}"
-    workspace.mkdir(parents=True, exist_ok=True)
-    return workspace
-
-
-def _parse_mode(mode_str: str, yes_flag: bool) -> Mode:
-    """Parse the mode without treating an invalid value as normal."""
-    parsed = Mode(mode_str.lower())
-    return Mode.YOLO if yes_flag else parsed
-
-
-def _close_unstarted_resources(*runners: object | None) -> None:
-    """Close startup resources, retrying only unconfirmed cleanup."""
-    seen: set[int] = set()
-    retry_closers: list[Callable[[], object]] = []
-    for resource in runners:
-        if resource is None or id(resource) in seen:
-            continue
-        seen.add(id(resource))
-        try:
-            close = getattr(resource, "close", None)
-        except Exception as exc:
-            log.warning("Startup resource cleanup failed: %s", type(exc).__name__)
-            retry_closers.append(lambda resource=resource: getattr(resource, "close")())
-            continue
-        if not callable(close):
-            log.warning("Startup resource cleanup could not be confirmed")
-            continue
-        try:
-            result = close()
-            if result is not True:
-                log.warning("Startup resource cleanup could not be confirmed")
-                retry_closers.append(close)
-        except Exception as exc:
-            log.warning("Startup resource cleanup failed: %s", type(exc).__name__)
-            retry_closers.append(close)
-    retry_cleanup(retry_closers)
 
 
 async def _run_agent(
@@ -350,33 +140,15 @@ async def _run_agent(
         budget = BudgetConfig(max_steps=max_steps, max_wall_time_s=timeout,
                               max_context_tokens=max_context_tokens,
                               max_output_tokens=max_output_tokens)
-        config = {
-            "task": task, "model": model, "mode": mode.value, "workspace": str(workspace),
-            "max_steps": max_steps, "max_tool_calls": budget.max_tool_calls, "timeout": timeout,
-            "max_context_tokens": max_context_tokens, "max_output_tokens": max_output_tokens,
-            "allow_sensitive": allow_sensitive, "redact_artifacts": redact_artifacts,
-            "text_tool_fallback": text_tool_fallback,
-        }
-        if runner_type is not None:
-            config["runner"] = runner_type
-        elif runner is None:
-            config["runner"] = "native"
-        if runner_type == "docker" and runner is not None:
-            config["docker_network"] = runner.network
-            config["docker_readonly_root"] = runner.readonly_root
-            config["docker_allow_root"] = runner.allow_root
-            if done_checks:
-                check_backend = check_runner if check_runner is not None else runner
-                config["check_workspace_readonly"] = check_backend.readonly_workspace
-        if tier:
-            config["tier"] = tier
-        if source_workspace is not None:
-            config["source_workspace"] = str(source_workspace)
-        if done_checks:
-            # Do not persist check arguments, which may contain credentials.
-            config["done_check_count"] = len(done_checks)
-            config["max_check_rounds"] = max_check_rounds
-            config["check_timeout_s"] = DEFAULT_CHECK_TIMEOUT_S
+        config = build_run_config(
+            task=task, model=model, mode=mode, workspace=workspace, max_steps=max_steps,
+            budget=budget, timeout=timeout, max_context_tokens=max_context_tokens,
+            max_output_tokens=max_output_tokens, allow_sensitive=allow_sensitive,
+            redact_artifacts=redact_artifacts, text_tool_fallback=text_tool_fallback,
+            runner_type=runner_type, runner=runner, check_runner=check_runner,
+            done_checks=done_checks, max_check_rounds=max_check_rounds, tier=tier,
+            source_workspace=source_workspace,
+        )
 
         run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config,
                          echo=sys.stdout if json_output else None)
@@ -431,20 +203,6 @@ async def _run_agent(
                 _seal_run_log(run_log)
         if cleanup_cancelled:
             raise asyncio.CancelledError
-
-
-def _seal_run_log(run_log: RunLog) -> None:
-    """Print the log's chain head (stderr) and save it as an anchor outside the workspace.
-
-    The printed line is the copy a model command cannot reach; keep it (terminal, CI
-    log) to check the run later with ``replay --verify --expect-head``.
-    """
-    head = run_log.chain_head
-    try:
-        where = f"anchor: {run_log.seal()}"
-    except (OSError, ValueError) as exc:
-        where = f"anchor NOT saved: {type(exc).__name__}"
-    typer.echo(f"run {run_log.run_id} log chain head {head} ({where})", err=True)
 
 
 @app.command()
@@ -572,146 +330,37 @@ def run(
     max_steps = 50 if max_steps is None else max_steps
     timeout = 600 if timeout is None else timeout
 
-    # Apply CI preset if requested
-    if ci:
-        opts = RunOptions(
-            ci=True,
-            runner_type=runner_type,
-            mode=mode,
-            yes=yes,
-            json_output=json_output,
-            max_steps=max_steps,
-            timeout=timeout,
-        )
-        try:
-            opts = apply_ci_preset(
-                opts,
-                max_steps_explicit=max_steps_explicit,
-                timeout_explicit=timeout_explicit,
-            )
-        except CIPresetError as e:
-            typer.echo(f"Error: {e}", err=True)
-            raise typer.Exit(code=1)
-
-        # Apply preset results back
-        runner_type = opts.runner_type or "docker"
-        mode = opts.mode
-        yes = opts.yes
-        json_output = opts.json_output
-        max_steps = opts.max_steps
-        timeout = opts.timeout
-
-    # Parse mode. A typo must not silently downgrade "safe" to "normal".
-    try:
-        execution_mode = _parse_mode(mode, yes)
-    except ValueError:
-        typer.echo(f"Error: unknown --mode {mode!r} (use normal, safe or yolo)", err=True)
-        raise typer.Exit(code=1)
-    if yes and mode.lower() == "safe":
-        typer.echo("Error: --yes (YOLO) and --mode safe are contradictory", err=True)
-        raise typer.Exit(code=1)
-    if mode.lower() == "yolo" and not yes:
-        typer.echo("Error: --mode yolo needs --yes to confirm", err=True)
-        raise typer.Exit(code=1)
-    if execution_mode == Mode.YOLO and (tier or "").lower() != "isolated":
-        typer.echo("Error: yolo requires --tier isolated", err=True)
-        raise typer.Exit(code=1)
-
-    if tier is not None:
-        from operator_core.tiers import TierError, resolve_tier
-        try:
-            resolved = resolve_tier(
-                tier,
-                runner_type=runner_type,
-                docker_network=docker_network,
-                yolo=execution_mode == Mode.YOLO,
-                check_count=len(check),
-            )
-        except TierError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1)
-        tier = resolved.tier
-        runner_type = resolved.runner_type
-        if tier in ("standard", "contained", "isolated") and execution_mode != Mode.YOLO:
-            execution_mode = Mode.SAFE
-        if tier in ("contained", "isolated") and (not docker_readonly or docker_allow_root):
-            typer.echo(f"Error: --tier {tier} requires a read-only container root and non-root execution", err=True)
-            raise typer.Exit(code=1)
-    done_checks: list[list[str]] = []
-    for raw_check in check:
-        try:
-            argv = validate_done_checks([_split_check_command(raw_check, runner_type=runner_type)])[0]
-        except ValueError as exc:
-            typer.echo(f"Error: invalid --check: {exc}", err=True)
-            raise typer.Exit(code=1)
-        done_checks.append(argv)
-    if tier == "isolated":
-        if workspace is None or not workspace.is_dir():
-            typer.echo("Error: --tier isolated needs an existing --workspace", err=True)
-            raise typer.Exit(code=1)
-        if patch_out is None:
-            typer.echo("Error: --tier isolated requires --patch-out", err=True)
-            raise typer.Exit(code=1)
-        if patch_out.exists() or patch_out.resolve().is_relative_to(workspace.resolve()):
-            typer.echo("Error: --patch-out must be a new file outside the workspace", err=True)
-            raise typer.Exit(code=1)
-        if not patch_out.absolute().parent.is_dir():
-            typer.echo("Error: --patch-out parent directory must exist", err=True)
-            raise typer.Exit(code=1)
-    elif patch_out is not None:
-        typer.echo("Error: --patch-out requires --tier isolated", err=True)
-        raise typer.Exit(code=1)
+    settings = resolve_run_settings(
+        ci=ci, runner_type=runner_type, mode=mode, yes=yes, json_output=json_output,
+        max_steps=max_steps, timeout=timeout, max_steps_explicit=max_steps_explicit,
+        timeout_explicit=timeout_explicit, tier=tier, docker_network=docker_network,
+        docker_readonly=docker_readonly, docker_allow_root=docker_allow_root,
+        check_count=len(check),
+    )
+    runner_type = settings.runner_type
+    json_output = settings.json_output
+    max_steps = settings.max_steps
+    timeout = settings.timeout
+    execution_mode = settings.execution_mode
+    tier = settings.tier
+    done_checks = parse_done_checks(check, runner_type)
+    validate_isolated_options(tier, workspace, patch_out)
 
     runner_type = runner_type or "native"
 
-    docker_user = (
-        "65534:65534"
-        if tier in ("contained", "isolated")
-        and (sys.platform == "win32" or getattr(os, "getuid", lambda: 0)() == 0)
-        else None
-    )
+    docker_user = docker_user_for_tier(tier)
 
     # Create runner
-    runner: Runner | None = None
-    if runner_type.lower() == "wsl":
-        if sys.platform != "win32":
-            typer.echo("Error: WSL runner only available on Windows", err=True)
-            raise typer.Exit(code=1)
-        try:
-            from operator_core.runners.wsl import WSLRunner
-            runner = WSLRunner(distro=wsl_distro)
-        except Exception as e:
-            typer.echo(f"Error: Failed to initialize WSL runner: {e}", err=True)
-            raise typer.Exit(code=1)
-    elif runner_type.lower() == "docker":
-        try:
-            from operator_core.runners.docker import DockerRunner
-            runner = DockerRunner(
-                image=docker_image,
-                network=docker_network,
-                cpus=docker_cpus,
-                memory=docker_mem,
-                pids_limit=docker_pids,
-                readonly_root=docker_readonly,
-                allow_root=docker_allow_root,
-                user=docker_user,
-            )
-        except Exception as e:
-            if ci:
-                typer.echo(
-                    f"Error: Docker required for --ci mode but unavailable: {e}\n"
-                    "Use --runner native explicitly if you accept reduced isolation,\n"
-                    "or run 'operator-harness doctor' to diagnose.",
-                    err=True,
-                )
-            else:
-                typer.echo(f"Error: Failed to initialize Docker runner: {e}", err=True)
-            raise typer.Exit(code=1)
-    elif runner_type.lower() == "native":
+    runner: Runner
+    if runner_type.lower() == "native":
         runner = NativeRunner()
     else:
-        typer.echo(f"Error: Unknown runner type: {runner_type}", err=True)
-        raise typer.Exit(code=1)
+        runner = create_runner(
+            runner_type, ci=ci, wsl_distro=wsl_distro, docker_image=docker_image,
+            docker_network=docker_network, docker_cpus=docker_cpus, docker_mem=docker_mem,
+            docker_pids=docker_pids, docker_readonly=docker_readonly,
+            docker_allow_root=docker_allow_root, docker_user=docker_user,
+        )
 
     isolated_mode = tier == "isolated"
     check_runner: Runner | None = None
@@ -967,36 +616,7 @@ def list_runs(
 
     for run_dir in run_dirs:
         if run_dir.is_dir():
-            try:
-                run_id = validate_run_id(run_dir.name)
-            except ValueError:
-                _print_log_text(f"{run_dir.name[:80]} - (invalid run ID)")
-                continue
-            config_file = run_dir / "config.json"
-            if config_file.exists():
-                try:
-                    from operator_core import chain
-                    from operator_core.report import MAX_RUN_CONFIG_BYTES
-                    from operator_core.tools._anchored_fs import anchored_path
-
-                    with anchored_path(runs_dir, config_file) as safe_config:
-                        raw_config = safe_config.read(MAX_RUN_CONFIG_BYTES)
-                    chain.check_json_complexity(raw_config)
-                    config = json.loads(raw_config.decode("utf-8"))
-                    if not isinstance(config, dict):
-                        raise ValueError("config must be a JSON object")
-                except (OSError, UnicodeError, ValueError, RecursionError):
-                    _print_log_text(f"{run_id} - (invalid config)")
-                    continue
-                mode = config.get("mode")
-                task = config.get("task")
-                _print_log_text(
-                    f"{run_id} - "
-                    f"{mode if isinstance(mode, str) else 'unknown'} mode - "
-                    f"{task[:50] if isinstance(task, str) else 'no task'}"
-                )
-            else:
-                _print_log_text(f"{run_id} - (no config)")
+            _print_log_text(describe_run_dir(runs_dir, run_dir))
 
 
 @app.command()
@@ -1021,58 +641,20 @@ def doctor(
     """Run diagnostic checks on the environment."""
     from rich.panel import Panel
 
-    from operator_core.doctor import CheckStatus, run_all_checks
+    from operator_core.doctor import run_all_checks
 
     # Run all checks
     checks = asyncio.run(run_all_checks(workspace))
 
-    # Build display
-    lines = []
-    counts = dict.fromkeys(CheckStatus, 0)
-
-    ok, fail, skip = _status_glyphs(getattr(console.file, "encoding", None))
-    status_symbols = {
-        CheckStatus.OK: f"[green]{ok}[/green]",
-        CheckStatus.WARN: "[yellow]![/yellow]",
-        CheckStatus.FAIL: f"[red]{fail}[/red]",
-        CheckStatus.SKIP: f"[dim]{skip}[/dim]",
-    }
-
-    for check in checks:
-        symbol = status_symbols.get(check.status, "?")
-        line = f"  {symbol} [bold]{check.name:12}[/bold] {check.message}"
-        lines.append(line)
-
-        if check.status in counts:
-            counts[check.status] += 1
-
-        # Show details in verbose mode
-        if verbose and check.details:
-            lines.append(f"               [dim]{check.details}[/dim]")
-
-    lines.append("")
-    warnings = counts[CheckStatus.WARN]
-    lines.append(
-        f"  {counts[CheckStatus.OK]} passed, {warnings} warning{'s' if warnings != 1 else ''}, "
-        f"{counts[CheckStatus.FAIL]} failed, {counts[CheckStatus.SKIP]} skipped"
+    content, failed = format_doctor_report(
+        checks, verbose=verbose, encoding=getattr(console.file, "encoding", None)
     )
-
-    content = "\n".join(lines)
     panel = Panel(content, title="Operator Doctor", border_style="blue")
     console.print(panel)
 
     # Exit with error if any checks failed
-    if counts[CheckStatus.FAIL]:
+    if failed:
         raise typer.Exit(code=1)
-
-
-def _is_loopback_host(host: str) -> bool:
-    if host.strip().lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host.strip().strip("[]")).is_loopback
-    except ValueError:
-        return False
 
 
 @app.command(name="mcp-serve")
@@ -1136,25 +718,7 @@ def mcp_serve(
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-    if not math.isfinite(rate_limit) or rate_limit <= 0:
-        typer.echo("Error: --rate-limit must be a finite positive number.", err=True)
-        raise typer.Exit(code=1)
-
-    loopback = _is_loopback_host(host)
-    if not token and not loopback:
-        typer.echo(
-            f"Error: --host {host} exposes the server beyond this machine; "
-            "a bearer token is required (--token or OPERATOR_HARNESS_MCP_TOKEN).",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    if token and not loopback and len(token.encode("utf-8")) < 32:
-        typer.echo(
-            "Error: a non-loopback MCP server requires a bearer token of at least "
-            "32 bytes; generate one with a cryptographically secure random source.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
+    loopback = validate_mcp_serve_options(host, token, rate_limit)
     if not token:
         console.print(
             "[yellow]No bearer token: any local process can call this server.[/yellow]"

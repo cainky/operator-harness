@@ -13,16 +13,18 @@ import pytest
 from typer.testing import CliRunner
 
 from operator_core.cli import (
+    _create_workspace,
+    _generate_run_id,
+    app,
+)
+from operator_core.cli_support.ci_preset import (
     CI_MAX_STEPS,
     CI_TIMEOUT,
     CIPresetError,
     RunOptions,
-    _create_workspace,
-    _generate_run_id,
-    _parse_mode,
-    app,
     apply_ci_preset,
 )
+from operator_core.cli_support.run_options import _parse_mode
 from operator_core.policy import Mode
 from operator_core.provider.factory import create_provider
 
@@ -130,7 +132,7 @@ def test_cli_run_records_effective_scrutiny_settings_without_check_arguments(tmp
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows command-line parsing")
 def test_check_command_windows_quoted_arguments():
-    from operator_core.cli import _split_check_command
+    from operator_core.cli_support.run_options import _split_check_command
 
     assert _split_check_command('python -c "print(1 + 2)"') == [
         "python", "-c", "print(1 + 2)"
@@ -150,7 +152,7 @@ def test_cli_rejects_invalid_checks_before_startup(tmp_path, check):
 
 
 def test_check_command_accepts_empty_non_executable_argument():
-    from operator_core.cli import _split_check_command
+    from operator_core.cli_support.run_options import _split_check_command
 
     assert _split_check_command('python ""') == ["python", ""]
 
@@ -176,7 +178,7 @@ def test_linux_runner_check_uses_posix_quoting_after_runner_resolution(tmp_path,
 
 
 def test_wsl_check_uses_posix_quoting():
-    from operator_core.cli import _split_check_command
+    from operator_core.cli_support.run_options import _split_check_command
 
     assert _split_check_command("python -c 'exit(1)'", runner_type="wsl") == ["python", "-c", "exit(1)"]
 
@@ -1079,7 +1081,7 @@ class TestCIPreset:
     def test_ci_warns_on_wsl_runner(self):
         """--ci + --runner wsl keeps wsl but logs warning."""
         opts = RunOptions(ci=True, runner_type="wsl")
-        with patch("operator_core.cli.log") as mock_log:
+        with patch("operator_core.cli_support.ci_preset.log") as mock_log:
             result = apply_ci_preset(opts)
 
         assert result.runner_type == "wsl"
@@ -1098,7 +1100,7 @@ class TestCIPreset:
     def test_ci_keeps_docker_if_explicit(self):
         """--ci + --runner docker is fine (no warning)."""
         opts = RunOptions(ci=True, runner_type="docker")
-        with patch("operator_core.cli.log") as mock_log:
+        with patch("operator_core.cli_support.ci_preset.log") as mock_log:
             result = apply_ci_preset(opts)
 
         assert result.runner_type == "docker"
@@ -1107,7 +1109,7 @@ class TestCIPreset:
     @pytest.mark.parametrize("name", ["Docker", "DOCKER"])
     def test_ci_does_not_warn_for_case_insensitive_docker(self, name):
         opts = RunOptions(ci=True, runner_type=name)
-        with patch("operator_core.cli.log") as mock_log:
+        with patch("operator_core.cli_support.ci_preset.log") as mock_log:
             result = apply_ci_preset(opts)
 
         assert result.runner_type.lower() == "docker"
@@ -1118,7 +1120,7 @@ class TestCIPresetCLI:
     """Test --ci flag integration with CLI."""
 
     def test_ci_mixed_case_docker_selects_docker_without_warning(self, tmp_path):
-        with patch("operator_core.cli.log") as mock_log, \
+        with patch("operator_core.cli_support.ci_preset.log") as mock_log, \
              patch("operator_core.runners.docker.DockerRunner") as docker, \
              patch("operator_core.cli._run_agent", new_callable=AsyncMock, return_value=0) as run:
             result = runner.invoke(app, ["run", "task", "--ci", "--runner", "Docker",
@@ -1272,12 +1274,12 @@ class TestVersion:
 
 class TestDoctorGlyphs:
     def test_unicode_console_gets_real_glyphs(self):
-        from operator_core.cli import _status_glyphs
+        from operator_core.cli_support.formatting import _status_glyphs
 
         assert _status_glyphs("utf-8") == ("\u2713", "\u2717", "\u25cb")
 
     def test_legacy_console_gets_ascii(self):
-        from operator_core.cli import _status_glyphs
+        from operator_core.cli_support.formatting import _status_glyphs
 
         assert _status_glyphs("cp1252") == ("+", "x", "-")
         assert _status_glyphs(None) == ("+", "x", "-")

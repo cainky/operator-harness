@@ -4,16 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import hashlib
-import json
-import math
-import re
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from enum import Enum
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +16,34 @@ from operator_core._async_cleanup import (
     SKIPPED_ON_CANCEL,
     await_cleanup,
     call_unless_cancelled,
-    retry_cleanup,
     run_owned_sync,
 )
-from operator_core._json_values import validate_json_values
+from operator_core.engine._cleanup import close_runners
+from operator_core.engine._log_text import (
+    _loggable,
+    _summarize_args,
+    provider_error_detail,
+)
+from operator_core.engine._provider_response import (
+    _provider_name,
+    assign_unique_tool_call_ids,
+    collect_tool_call_ids,
+    fallback_tool_call_from_text,
+    snapshot_provider_response,
+    validate_provider_response,
+)
+from operator_core.engine._results import (
+    _result_to_content,
+    tool_result_log_fields,
+)
+from operator_core.engine._tool_args import (
+    MAX_CMD_TIMEOUT_S,
+    STOP_TOOLS,
+    _validate_run_cmd_args,
+    validate_stop_tool,
+)
+from operator_core.engine.budget import BudgetConfig, _finite_nonnegative, check_budget_limits
+from operator_core.engine.check_report import check_passed, format_failed_check
 from operator_core.engine.checks import (
     DEFAULT_CHECK_TIMEOUT_S,
     CheckFailureSummary,
@@ -39,14 +56,21 @@ from operator_core.engine.compaction import (
     compact_messages,
     determine_compaction_level,
     extract_objective,
-    format_cmd_summary,
 )
 from operator_core.engine.context import (
     ContextOverflowError,
     estimate_messages_tokens,
     estimate_tool_schemas_tokens,
 )
-from operator_core.engine.repair_hints import format_error_with_hint
+from operator_core.engine.loop_guard import detect_loop
+from operator_core.engine.state import (
+    EngineState,
+    EngineStats,
+    ExitCode,
+    _exit_code_to_stop_reason,
+)
+from operator_core.engine.tool_schemas import build_tool_schemas, default_system_prompt
+from operator_core.engine.workspace_tracking import record_tool_result
 from operator_core.events import (
     CompactionEvent,
     ErrorEvent,
@@ -55,17 +79,12 @@ from operator_core.events import (
     PolicyDecisionEvent,
     RunEndEvent,
     RunStartEvent,
-    StopReason,
     ToolCallEvent,
     ToolResultEvent,
 )
 from operator_core.isolated_workspace import (
     UnrepresentableDirectoryError,
     UnrepresentablePermissionsError,
-)
-from operator_core.policy.classifier import (
-    MAX_CLASSIFIER_ARGUMENTS,
-    MAX_CLASSIFIER_CHARACTERS,
 )
 from operator_core.policy.display import content_preview, show_command, visible
 from operator_core.policy.engine import PolicyDecision, PolicyEngine
@@ -79,20 +98,14 @@ from operator_core.provider import (
     _normalize_usage,
     _read_provider_field,
 )
-from operator_core.provider._http import MAX_PROVIDER_RESPONSE_BYTES
-from operator_core.provider.text_tool_fallback import (
-    make_fallback_id,
-    parse_tool_call_from_text,
-    validate_text_tool_fallback,
-    validate_tool_name,
-)
+from operator_core.provider.text_tool_fallback import validate_text_tool_fallback
 from operator_core.redaction import RedactionInfo, Redactor
 from operator_core.run_log import RunLog
 from operator_core.runners import NativeRunner, Runner
 from operator_core.runners.base import normalize_command_result, redact_command_result
 from operator_core.sensitive import SensitivePathChecker
 from operator_core.tools.base import ToolResult
-from operator_core.tools.command import COMMAND_FAILED, KILL_FAILED, CmdResult
+from operator_core.tools.command import KILL_FAILED, CmdResult
 from operator_core.tools.filesystem import (
     ApplyPatchResult,
     DeleteResult,
@@ -106,111 +119,7 @@ from operator_core.tools.filesystem import (
     write_file,
 )
 
-
-class EngineState(str, Enum):
-    """States in the engine state machine."""
-
-    INIT = "init"
-    READY = "ready"
-    THINKING = "thinking"
-    DISPATCH = "dispatch"
-    EXECUTING = "executing"
-    CHECK_BUDGETS = "check_budgets"
-    DONE = "done"
-    NEEDS_INPUT = "needs_input"
-    ERROR = "error"
-
-
-class ExitCode(int, Enum):
-    """Exit codes for engine completion."""
-
-    SUCCESS = 0
-    ERROR = 1
-    NEEDS_INPUT = 2
-    LOOP_DETECTED = 3
-    BUDGET_EXCEEDED = 4
-    USER_ABORT = 5
-    PROTOCOL_VIOLATION = 6
-    MODEL_ABORT = 7
-    CHECK_FAILED = 8
-
-
-def _finite_nonnegative(value: object) -> bool:
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value) and value >= 0
-    except OverflowError:
-        return False
-
-
-@dataclass
-class BudgetConfig:
-    """Budget configuration for the engine."""
-
-    max_steps: int = 50
-    max_tool_calls: int = 100
-    max_wall_time_s: float = 600
-    max_consecutive_failures: int = 5
-    max_total_failures: int = 20
-    max_tool_calls_per_step: int = 8
-    max_protocol_violations: int = 3
-    max_context_tokens: int = 16_000
-    compaction_cadence: int = 5
-    max_output_tokens: int = 4096
-
-    def __post_init__(self) -> None:
-        self._validate()
-
-    def _validate(self) -> None:
-        for name in ("max_steps", "max_tool_calls", "max_consecutive_failures",
-                     "max_total_failures", "max_tool_calls_per_step",
-                     "max_protocol_violations", "compaction_cadence"):
-            value = getattr(self, name)
-            if type(value) is not int or value < 0:
-                raise ValueError(f"{name} must be a non-negative integer")
-        for name in ("max_context_tokens", "max_output_tokens"):
-            value = getattr(self, name)
-            if type(value) is not int or value < 1:
-                raise ValueError(f"{name} must be a positive integer")
-        if not _finite_nonnegative(self.max_wall_time_s):
-            raise ValueError("max_wall_time_s must be a finite non-negative number")
-
-
-@dataclass
-class EngineStats:
-    """Runtime statistics for the engine."""
-
-    steps: int = 0
-    tool_calls: int = 0
-    consecutive_failures: int = 0
-    total_failures: int = 0
-    protocol_violations: int = 0
-    start_time: float = 0.0
-    total_tokens: int = 0
-    compactions: int = 0
-
-
-# Stop tools that terminate the agent loop
-STOP_TOOLS = frozenset({"finish", "need_input", "abort"})
 _DEADLINE_NOT_STARTED = object()
-
-
-def _canonicalize_args(args: dict[str, Any]) -> str:
-    """Canonicalize tool arguments for hashing.
-
-    Produces a deterministic string representation by sorting keys.
-    """
-    return json.dumps(args, sort_keys=True, separators=(",", ":"))
-
-
-def _compute_tool_call_hash(tool_name: str, args: dict[str, Any]) -> str:
-    """Compute hash of tool call for loop detection."""
-    canonical = f"{tool_name}:{_canonicalize_args(args)}"
-    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
-
-
-_LOOP_WINDOW = 6  # enough for 3 repetitions of a 2-step cycle
 
 
 class AgentEngine:
@@ -319,28 +228,7 @@ class AgentEngine:
 
     def _default_system_prompt(self) -> str:
         """Return the default system prompt."""
-        return f"""You are an AI assistant with access to tools for file operations and command execution.
-
-Workspace: {self.workspace}
-
-Available tools:
-- read_file: Read file contents
-- write_file: Write content to a file
-- list_dir: List directory contents
-- delete_file: Delete a file
-- apply_patch: Apply a unified diff patch
-- run_cmd: Execute a program with an argument array; no shell is started automatically
-- finish: Complete the task with a final message
-- need_input: Request clarification from the user
-- abort: Abort the task with an error message
-
-Rules:
-1. Always use tools through proper tool calls, not by describing actions.
-2. When you complete a task, call the finish tool with a summary.
-3. If you need user input, call need_input.
-4. If you cannot proceed, call abort.
-5. Stop tools (finish, need_input, abort) must be the ONLY tool call when used.
-"""
+        return default_system_prompt(self.workspace)
 
     @property
     def state(self) -> EngineState:
@@ -354,118 +242,7 @@ Rules:
 
     def _get_tool_schemas(self) -> list[ToolSchema]:
         """Get tool schemas for the LLM."""
-        return [
-            ToolSchema(
-                name="read_file",
-                description="Read the contents of a file.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Path to the file to read"},
-                        "start_line": {"type": "integer", "minimum": 1, "description": "Line to start from (1-indexed)", "default": 1},
-                        "max_lines": {"type": "integer", "minimum": 0, "description": "Maximum lines to return", "default": 200},
-                    },
-                    "required": ["path"],
-                },
-            ),
-            ToolSchema(
-                name="write_file",
-                description="Write content to a file. Creates parent directories as needed.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Path to the file to write"},
-                        "content": {"type": "string", "description": "Content to write"},
-                    },
-                    "required": ["path", "content"],
-                },
-            ),
-            ToolSchema(
-                name="list_dir",
-                description="List directory contents.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Path to directory (use '.' for workspace root)"},
-                    },
-                    "required": ["path"],
-                },
-            ),
-            ToolSchema(
-                name="delete_file",
-                description="Delete a file.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Path to the file to delete"},
-                    },
-                    "required": ["path"],
-                },
-            ),
-            ToolSchema(
-                name="apply_patch",
-                description="Apply a unified diff patch to a file.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Path to the file to patch"},
-                        "patch": {"type": "string", "description": "Unified diff format patch"},
-                        "expected_hash": {"type": "string", "description": "Expected file hash before patching"},
-                    },
-                    "required": ["path", "patch"],
-                },
-            ),
-            ToolSchema(
-                name="run_cmd",
-                description="Execute a program from an argument array; no shell is started automatically.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "cmd": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Executable followed by arguments; shell operators are literal unless a shell is explicitly invoked.",
-                        },
-                        "cwd": {"type": "string", "description": "Working directory (default '.')", "default": "."},
-                        "timeout_s": {"type": "integer", "description": "Timeout in seconds", "default": 60},
-                    },
-                    "required": ["cmd"],
-                },
-            ),
-            ToolSchema(
-                name="finish",
-                description="Complete the task. Must be the only tool call in the response.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "message": {"type": "string", "description": "Final summary message"},
-                    },
-                    "required": ["message"],
-                },
-            ),
-            ToolSchema(
-                name="need_input",
-                description="Request clarification from user. Must be the only tool call in the response.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "question": {"type": "string", "description": "Question to ask the user"},
-                    },
-                    "required": ["question"],
-                },
-            ),
-            ToolSchema(
-                name="abort",
-                description="Abort the task with an error. Must be the only tool call in the response.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "reason": {"type": "string", "description": "Reason for aborting"},
-                    },
-                    "required": ["reason"],
-                },
-            ),
-        ]
+        return build_tool_schemas()
 
     def _record_policy_decision(self, tool: str, policy_result: Any) -> PolicyDecision:
         """Record a validated decision, denying unrecognized policy outcomes."""
@@ -545,32 +322,7 @@ Rules:
         Returns:
             (ExitCode, budget_reason) if budget exceeded, None to continue.
         """
-        # Wall time check
-        elapsed = time.monotonic() - self._stats.start_time
-        if elapsed >= self.budget.max_wall_time_s:
-            return (ExitCode.BUDGET_EXCEEDED, "max_wall_time_s")
-
-        # Steps check
-        if self._stats.steps >= self.budget.max_steps:
-            return (ExitCode.BUDGET_EXCEEDED, "max_steps")
-
-        # Tool calls check
-        if self._stats.tool_calls >= self.budget.max_tool_calls:
-            return (ExitCode.BUDGET_EXCEEDED, "max_tool_calls")
-
-        # Consecutive failures check
-        if self._stats.consecutive_failures >= self.budget.max_consecutive_failures:
-            return (ExitCode.BUDGET_EXCEEDED, "max_consecutive_failures")
-
-        # Total failures check
-        if self._stats.total_failures >= self.budget.max_total_failures:
-            return (ExitCode.BUDGET_EXCEEDED, "max_total_failures")
-
-        # Protocol violations check
-        if self._stats.protocol_violations >= self.budget.max_protocol_violations:
-            return (ExitCode.PROTOCOL_VIOLATION, "max_protocol_violations")
-
-        return None
+        return check_budget_limits(self._stats, self.budget)
 
     def _detect_loop(self, tool_calls: list[ToolCall]) -> bool:
         """Check if we're in a tool call loop.
@@ -583,28 +335,7 @@ Rules:
         Returns:
             True if loop detected, False otherwise.
         """
-        if not tool_calls:
-            return False
-
-        # Compute hash for this set of tool calls
-        combined = "".join(
-            _compute_tool_call_hash(tc.name, tc.arguments)
-            for tc in tool_calls
-        )
-        current_hash = hashlib.sha256(combined.encode()).hexdigest()[:16]
-
-        # A loop is the same step 3 times in a row (A A A) or the same 2-step cycle 3
-        # times in a row (A B A B A B). Arguments must match exactly, so a model that
-        # is making progress (different paths, edits, commands) never trips this.
-        self._recent_tool_hashes.append(current_hash)
-        del self._recent_tool_hashes[:-_LOOP_WINDOW]
-        recent = self._recent_tool_hashes
-        for period in (1, 2):
-            window = recent[-3 * period:]
-            if len(window) == 3 * period and window == window[:period] * 3:
-                return True
-
-        return False
+        return detect_loop(self._recent_tool_hashes, tool_calls)
 
     def _validate_stop_tool(self, tool_calls: list[ToolCall]) -> str | None:
         """Validate stop tool usage.
@@ -617,15 +348,7 @@ Rules:
         Returns:
             Error message if invalid, None if valid.
         """
-        stop_tools_present = [tc for tc in tool_calls if tc.name in STOP_TOOLS]
-
-        if not stop_tools_present:
-            return None
-
-        if len(tool_calls) > 1:
-            return f"Stop tool '{stop_tools_present[0].name}' must be the only tool call"
-
-        return None
+        return validate_stop_tool(tool_calls)
 
     def _reject_tool_calls(self, message: str) -> None:
         """Keep retry history valid after rejecting an entire tool-call response."""
@@ -853,14 +576,7 @@ Rules:
             redaction_info = redact_command_result(result, self._redactor)
 
         # Log tool result event
-        error_code, code_truncated = _bounded_log_text(result.error_code, 256, keep_tail=False)
-        if result.success:
-            result_summary, summary_truncated = _bounded_log_text(_summarize_result(result), 2300)
-        else:
-            summary_code, summary_message = _failure_details(result)
-            summary_code, _ = _bounded_log_text(summary_code, 256, keep_tail=False)
-            error_message, summary_truncated = _bounded_log_text(summary_message, 2048)
-            result_summary = f"Error: {summary_code}: {error_message}"
+        error_code, result_summary, truncated = tool_result_log_fields(result)
         duration_ms = (time.monotonic() - start_time) * 1000
         event_kwargs: dict[str, Any] = dict(
             run_id=self.run_log.run_id,
@@ -871,7 +587,7 @@ Rules:
             error_code=error_code,
             result_summary=result_summary,
             duration_ms=duration_ms,
-            truncated=code_truncated or summary_truncated,
+            truncated=truncated,
         )
         if isinstance(result, CmdResult):
             event_kwargs["exit_code"] = result.exit_code
@@ -973,39 +689,7 @@ Rules:
 
     def _update_workspace_index(self, tool_call: ToolCall, result: ToolResult) -> None:
         """Update workspace index from a tool result."""
-        step = self._step_id
-
-        # Record failures
-        if not result.success:
-            error_code, error_message = _failure_details(result)
-            bounded_code, _ = _bounded_log_text(error_code, 256, keep_tail=False)
-            bounded_message, _ = _bounded_log_text(error_message, 2048)
-            self._workspace_index.record_failure(
-                step, _loggable(tool_call.name), bounded_code or "UNKNOWN", bounded_message or ""
-            )
-            return
-
-        if isinstance(result, ReadResult) and result.success:
-            path = (tool_call.arguments or {}).get("path", "")
-            self._workspace_index.record_read(path, result.content_hash, step)
-
-        elif isinstance(result, WriteResult) and result.success:
-            path = (tool_call.arguments or {}).get("path", "")
-            self._workspace_index.record_write(path, result.new_hash, step)
-
-        elif isinstance(result, ApplyPatchResult) and result.success:
-            path = (tool_call.arguments or {}).get("path", "")
-            self._workspace_index.record_patch(
-                path, result.old_hash, result.new_hash, step
-            )
-
-        elif isinstance(result, DeleteResult) and result.success:
-            path = (tool_call.arguments or {}).get("path", "")
-            self._workspace_index.record_delete(path, step)
-
-        elif isinstance(result, CmdResult) and result.success:
-            cmd = (tool_call.arguments or {}).get("cmd", [])
-            self._workspace_index.record_cmd(format_cmd_summary(cmd), step)
+        record_tool_result(self._workspace_index, self._step_id, tool_call, result)
 
     def _run_command_before_deadline(self, runner: Runner, kwargs: dict[str, Any]) -> CmdResult:
         remaining = self._wall_time_left()
@@ -1226,11 +910,7 @@ Rules:
                         time.monotonic() - self._stats.start_time >= self.budget.max_wall_time_s):
                     self._mark_wall_time_expired()
                     break
-                try:
-                    detail = str(e).encode("utf-8", errors="replace").decode("utf-8")
-                except Exception:
-                    detail = type(e).__name__
-                detail = _bounded_log_text(_LOG_REDACTOR.redact(detail)[0], 2048)[0]
+                detail = provider_error_detail(e)
                 self.run_log.write(
                     ErrorEvent(
                         run_id=self.run_log.run_id,
@@ -1266,57 +946,13 @@ Rules:
             try:
                 # Snapshot provider-owned objects once so validation and dispatch
                 # use the same fields, even for custom provider implementations.
-                content = response.content
-                finish_reason_raw = response.finish_reason_raw
-                calls = response.tool_calls
-                if not isinstance(calls, list):
-                    raise ValueError("provider tool calls are malformed")
-                copied_calls = []
-                for call in calls:
-                    if not isinstance(call, ToolCall):
-                        raise ValueError("provider tool calls are malformed")
-                    copied_calls.append(ToolCall(
-                        id=call.id, name=call.name, arguments=call.arguments,
-                        arguments_raw=call.arguments_raw, arguments_error=call.arguments_error,
-                    ))
-                response = CompletionResult(
-                    content=content, tool_calls=copied_calls, finish_reason=finish_reason,
-                    finish_reason_raw=finish_reason_raw, usage=usage,
-                    latency_ms=_read_provider_field(response, "latency_ms"),
-                )
+                response = snapshot_provider_response(response, finish_reason, usage)
             except Exception:
                 self._fail_provider_response("Provider returned invalid response text or tool calls")
                 break
 
             try:
-                if any(value is not None and not isinstance(value, str)
-                       for value in (response.content, response.finish_reason_raw)):
-                    raise ValueError("provider response text must be a string")
-                if any(
-                    not isinstance(call.name, str)
-                    or not isinstance(call.arguments_raw, str)
-                    or (call.arguments is not None and not isinstance(call.arguments, dict))
-                    or (call.arguments_error is not None and not isinstance(call.arguments_error, str))
-                    for call in response.tool_calls
-                ):
-                    raise ValueError("provider tool calls are malformed")
-                validate_json_values(
-                    [response.content, response.finish_reason_raw, *(
-                        [call.name, call.arguments, call.arguments_raw, call.arguments_error]
-                        for call in response.tool_calls
-                    )],
-                    check_finite=False,
-                    max_string_chars=MAX_PROVIDER_RESPONSE_BYTES,
-                )
-                encoder = json.JSONEncoder(ensure_ascii=True)
-                for call in response.tool_calls:
-                    if call.arguments is None:
-                        continue
-                    remaining = MAX_PROVIDER_RESPONSE_BYTES
-                    for chunk in encoder.iterencode(call.arguments):
-                        remaining -= len(chunk)
-                        if remaining < 0:
-                            raise ValueError("provider tool arguments exceed the size limit")
+                validate_provider_response(response)
             except (UnicodeEncodeError, ValueError, TypeError, RecursionError, OverflowError):
                 self._fail_provider_response("Provider returned invalid response text or tool calls")
                 break
@@ -1369,27 +1005,15 @@ Rules:
                     and response.content
                     and response.finish_reason == FinishReason.STOP
                 ):
-                    parse_result = parse_tool_call_from_text(response.content)
-                    if parse_result.ok:
-                        tool_names = frozenset(t.name for t in tools)
-                        name_error = validate_tool_name(parse_result.name, tool_names)
-                        if name_error:
-                            fallback_error = f"fallback:{name_error}"
-                        else:
-                            fallback_tool_call = ToolCall(
-                                id=make_fallback_id(parse_result.name, parse_result.raw or ""),
-                                name=parse_result.name,
-                                arguments=parse_result.arguments,
-                                arguments_raw=json.dumps(parse_result.arguments, ensure_ascii=True),
-                                arguments_error=None,
-                            )
-                            response.tool_calls.append(fallback_tool_call)
-                            fallback_used = True
-                            self._messages[-1] = Message(
-                                role="assistant", content=response.content, tool_calls=[fallback_tool_call],
-                            )
-                    else:
-                        fallback_error = f"fallback:{parse_result.error}"
+                    fallback_tool_call, fallback_error = fallback_tool_call_from_text(
+                        response.content, tools
+                    )
+                    if fallback_tool_call is not None:
+                        response.tool_calls.append(fallback_tool_call)
+                        fallback_used = True
+                        self._messages[-1] = Message(
+                            role="assistant", content=response.content, tool_calls=[fallback_tool_call],
+                        )
 
                 # If fallback was used successfully, continue to dispatch
                 if fallback_used:
@@ -1446,19 +1070,8 @@ Rules:
 
             # Tool results are paired by ID; ambiguous identifiers make the
             # entire batch invalid, so reject it before any call can run.
-            ids: set[str] = set()
-            invalid_ids = False
-            for call in response.tool_calls:
-                if not isinstance(call.id, str) or not call.id.strip() or call.id in ids:
-                    invalid_ids = True
-                    break
-                try:
-                    call.id.encode("utf-8")
-                except UnicodeEncodeError:
-                    invalid_ids = True
-                    break
-                ids.add(call.id)
-            if invalid_ids:
+            ids = collect_tool_call_ids(response.tool_calls)
+            if ids is None:
                 if self._reject_protocol(
                     "Error: Tool call IDs must be non-empty, valid UTF-8 and unique in each response."
                 ):
@@ -1476,19 +1089,7 @@ Rules:
 
             # Keep IDs bounded, portable and unambiguous across the run; avoid
             # persisting credential-shaped IDs in logs or reports.
-            reserved_ids = used_tool_ids | ids
-            for call in response.tool_calls:
-                if (call.id in used_tool_ids or len(call.id) > 256
-                        or not re.fullmatch(r"[a-zA-Z0-9_-]+", call.id)
-                        or _LOG_REDACTOR.redact(call.id)[1].applied):
-                    suffix = 0
-                    candidate = f"operator_{self._step_id}_{suffix}"
-                    while candidate in reserved_ids:
-                        suffix += 1
-                        candidate = f"operator_{self._step_id}_{suffix}"
-                    call.id = candidate
-                    reserved_ids.add(candidate)
-                used_tool_ids.add(call.id)
+            assign_unique_tool_call_ids(response.tool_calls, used_tool_ids, ids, self._step_id)
 
             # Failed completion checks have their own bounded retry count.
             # Repeated finish calls must reach that limit instead of being
@@ -1793,19 +1394,11 @@ Rules:
                 return self._done_check_failed(failures.render(), fatal=True)
             if self._done_check_budget_expired():
                 return timed_out()
-            if (res.success is True and type(res.exit_code) is int and res.exit_code == 0
-                    and res.error_code is None and res.error_message is None):
+            if check_passed(res):
                 continue
             if self._redactor:
                 redact_command_result(res, self._redactor)
-            output = _command_output(res, max_bytes=2000)
-            why = res.error_code or "runner reported failure"
-            why_bytes = why.encode("utf-8")
-            if len(why_bytes) > 128:
-                why = why_bytes[:128].decode("utf-8", errors="ignore") + " [error code truncated]"
-            if res.exit_code is not None:
-                why += f", exit {res.exit_code}"
-            failures.add(f"{shown}\n[{why}]\n{output}".rstrip())
+            failures.add(format_failed_check(shown, res))
         if not failures:
             self._checks_outcome = "passed"
             return None
@@ -1816,28 +1409,7 @@ Rules:
         if self._resources_closed:
             return
         self._resources_closed = True
-        failures: list[str] = []
-        retry_closers: list[Callable[[], object]] = []
-        if self.check_runner is not self.runner:
-            try:
-                if self.check_runner.close() is not True:
-                    failures.append("check runner cleanup was not confirmed")
-                    retry_closers.append(lambda: self.check_runner.close())
-            except Exception as exc:
-                failures.append(f"check runner cleanup raised {type(exc).__name__}")
-                retry_closers.append(lambda: self.check_runner.close())
-        try:
-            if self.runner.close() is not True:
-                failures.append("runner reported that resource removal was not confirmed")
-                retry_closers.append(lambda: self.runner.close())
-        except Exception as exc:
-            failures.append(f"runner cleanup raised {type(exc).__name__}")
-            retry_closers.append(lambda: self.runner.close())
-
-
-        # Give unconfirmed resources one more chance to release their handles.
-        # The first failure remains fatal even if this best-effort retry works.
-        retry_cleanup(retry_closers)
+        failures = close_runners(self.runner, self.check_runner)
 
         if failures:
             was_successful = self._exit_code == ExitCode.SUCCESS
@@ -1880,234 +1452,3 @@ Rules:
         )
 
 
-_LOG_REDACTOR = Redactor()
-
-
-def _loggable(value: Any, depth: int = 0) -> Any:
-    """Redact credentials and bound the size of a tool argument before it hits run.jsonl."""
-    if isinstance(value, str):
-        text, _ = _LOG_REDACTOR.redact(value)
-        return f"{text[:100]}... ({len(value)} chars)" if len(text) > 100 else text
-    if depth >= 4:
-        return "<nested>"
-    if isinstance(value, list):
-        items = [_loggable(v, depth + 1) for v in value[:20]]
-        if len(value) > 20:
-            items.append(f"... ({len(value)} items)")
-        return items
-    if isinstance(value, dict):
-        result = {}
-        for key, item in islice(value.items(), 20):
-            clean_key, _ = _LOG_REDACTOR.redact(key)
-            label = _loggable(clean_key, depth + 1)
-            base = label
-            suffix = 2
-            while label in result:
-                label = f"{base}#{suffix}"
-                suffix += 1
-            if isinstance(item, str):
-                prefix = f"{clean_key}="
-                redacted, _ = _LOG_REDACTOR.redact(prefix + item)
-                item = redacted[len(prefix):] if redacted.startswith(prefix) else "[REDACTED]"
-            result[label] = _loggable(item, depth + 1)
-        return result
-    return value
-
-
-def _summarize_args(args: dict[str, Any]) -> dict[str, Any]:
-    """Create a summary of tool arguments for logging (secrets redacted, sizes bounded)."""
-    # Reports use these fields even if a model puts them after many extra keys.
-    selected = {key: args[key] for key in ("path", "cmd") if key in args}
-    for key, value in args.items():
-        if len(selected) == 20:
-            break
-        selected.setdefault(key, value)
-    return _loggable(selected)
-
-
-MAX_CMD_TIMEOUT_S = 3600
-
-
-def _validate_run_cmd_args(cmd: Any, timeout_s: Any, cwd: Any) -> str | None:
-    """Return an error message if run_cmd arguments are malformed, else None."""
-    if not isinstance(cmd, list) or not cmd:
-        return "cmd is required and must be a non-empty list of strings (argv)"
-    if not isinstance(cmd[0], str) or not cmd[0]:
-        return "cmd executable must be a non-empty string"
-    if not all(isinstance(c, str) and "\x00" not in c for c in cmd):
-        return "every cmd element must be a string without NUL bytes"
-    if len(cmd) > MAX_CLASSIFIER_ARGUMENTS:
-        return f"cmd exceeds the {MAX_CLASSIFIER_ARGUMENTS}-argument limit"
-    if sum(len(arg) for arg in cmd) > MAX_CLASSIFIER_CHARACTERS:
-        return f"cmd exceeds the {MAX_CLASSIFIER_CHARACTERS}-character limit"
-    if (
-        not _finite_nonnegative(timeout_s)
-        or timeout_s < 1
-    ):
-        return "timeout_s must be a number >= 1"
-    if not isinstance(cwd, str):
-        return "cwd must be a string"
-    return None
-
-
-def _failure_details(result: ToolResult) -> tuple[str, str]:
-    """Provide consistent failure details even when a runner omits its error fields."""
-    if isinstance(result, CmdResult):
-        code = result.error_code or COMMAND_FAILED
-        message = result.error_message or (
-            f"Command exited with code {result.exit_code}" if result.exit_code is not None
-            else "Command failed without an exit code"
-        )
-        return code, message
-    return result.error_code or "UNKNOWN", result.error_message or "Unknown error"
-
-
-def _bounded_log_text(
-    value: str | None, max_bytes: int, *, keep_tail: bool = True,
-) -> tuple[str | None, bool]:
-    """Bound log fields without splitting Unicode, indicating omitted text."""
-    if value is None:
-        return None, False
-    raw = value.encode("utf-8")
-    if len(raw) <= max_bytes:
-        return value, False
-    if keep_tail:
-        marker = "[truncated] "
-        return marker + raw[-(max_bytes - len(marker)):].decode("utf-8", errors="ignore"), True
-    marker = " [truncated]"
-    return raw[:max_bytes - len(marker)].decode("utf-8", errors="ignore") + marker, True
-
-
-def _summarize_result(result: ToolResult) -> str:
-    """Create a summary of a successful tool result for logging."""
-    # Handle specific result types
-    if isinstance(result, ReadResult):
-        if result.is_binary:
-            return f"Binary file, {result.total_bytes} bytes"
-        return f"Read {result.lines_in_excerpt} lines ({result.start_line}-{result.end_line})"
-
-    if isinstance(result, WriteResult):
-        return f"Wrote {result.bytes_written} bytes"
-
-    if isinstance(result, ListDirResult):
-        qualifier = "at least " if result.count_is_lower_bound else ""
-        suffix = " (scan capped)" if result.count_is_lower_bound else ""
-        return f"Listed {qualifier}{result.total_count} entries{suffix}"
-
-    if isinstance(result, CmdResult):
-        return f"Exit code {result.exit_code}"
-
-    if isinstance(result, ApplyPatchResult):
-        return f"+{result.lines_added}/-{result.lines_removed} lines"
-
-    return "Success"
-
-
-def _command_output(result: CmdResult, max_bytes: int | None = None) -> str:
-    """Format captured streams and indicate incomplete output."""
-    parts: list[str] = []
-    streams = [("stdout", result.stdout, result.stdout_truncated),
-               ("stderr", result.stderr, result.stderr_truncated)]
-    encoded_streams = [content.encode("utf-8") for _, content, _ in streams]
-    limits = [len(content) for content in encoded_streams]
-    if max_bytes is not None:
-        active = sum(bool(content) for content in encoded_streams)
-        share = max(0, max_bytes) // active if active else 0
-        limits = [min(len(content), share) for content in encoded_streams]
-        remaining = max(0, max_bytes) - sum(limits)
-        for index, content in enumerate(encoded_streams):
-            extra = min(len(content) - limits[index], remaining)
-            limits[index] += extra
-            remaining -= extra
-    for (name, content, truncated), encoded, limit in zip(streams, encoded_streams, limits, strict=True):
-        if len(encoded) > limit:
-            content = encoded[-limit:].decode("utf-8", errors="ignore") if limit else ""
-            truncated = True
-        if truncated:
-            parts.append(f"[{name} truncated; output omitted]")
-        if content:
-            parts.append(f"{name}:\n{content}")
-    return "\n".join(parts)
-
-
-def _result_to_content(result: ToolResult, *, max_command_bytes: int | None = None) -> str:
-    """Convert tool result to message content."""
-    if not result.success:
-        error_code, error_message = _failure_details(result)
-        output_limit = max_command_bytes
-        if isinstance(result, CmdResult) and max_command_bytes is not None:
-            code_bytes = error_code.encode("utf-8")
-            code_limit = min(128, max_command_bytes // 4)
-            if len(code_bytes) > code_limit:
-                code_bytes = code_bytes[:code_limit]
-                error_code = code_bytes.decode("utf-8", errors="ignore") + " [error code truncated]"
-            message_bytes = error_message.encode("utf-8")
-            message_limit = (max_command_bytes // 2 if result.stdout or result.stderr
-                             else max_command_bytes - len(code_bytes))
-            if len(message_bytes) > message_limit:
-                message_bytes = message_bytes[-message_limit:] if message_limit else b""
-                error_message = "[error message truncated; output omitted] " + message_bytes.decode(
-                    "utf-8", errors="ignore"
-                )
-            output_limit = max(0, max_command_bytes - len(code_bytes) - len(message_bytes))
-        # Use structured repair hints for errors
-        message = format_error_with_hint(error_code, error_message)
-        output = _command_output(result, output_limit) if isinstance(result, CmdResult) else ""
-        return f"{message}\n{output}" if output else message
-
-    # Handle specific result types
-    if isinstance(result, ReadResult):
-        if result.is_binary:
-            return f"[Binary file, {result.total_bytes} bytes, hash: {result.content_hash}]"
-        content = result.content or ""
-        if result.truncated:
-            content += f"\n[Truncated, showing lines {result.start_line}-{result.end_line}]"
-        return content
-
-    if isinstance(result, WriteResult):
-        return f"File written successfully. {result.bytes_written} bytes, hash: {result.new_hash}"
-
-    if isinstance(result, ListDirResult):
-        lines = []
-        for entry in result.entries:
-            prefix = "[DIR]" if entry.is_dir else f"{entry.size:>8}"
-            lines.append(f"{prefix} {entry.name}")
-        if result.truncated:
-            if result.count_is_lower_bound:
-                lines.append(f"[Scan capped; at least {result.total_count} entries]")
-            else:
-                lines.append(f"[...and {result.total_count - len(result.entries)} more]")
-        return "\n".join(lines) or "[Empty directory]"
-
-    if isinstance(result, DeleteResult):
-        return "File deleted successfully."
-
-    if isinstance(result, ApplyPatchResult):
-        return f"Patch applied. +{result.lines_added}/-{result.lines_removed} lines. New hash: {result.new_hash}"
-
-    if isinstance(result, CmdResult):
-        return _command_output(result, max_command_bytes) or f"[No output, exit code {result.exit_code}]"
-
-    return "Success"
-
-
-def _exit_code_to_stop_reason(exit_code: ExitCode) -> StopReason:
-    """Convert exit code to stop reason for logging."""
-    mapping = {
-        ExitCode.SUCCESS: StopReason.SUCCESS,
-        ExitCode.ERROR: StopReason.ERROR,
-        ExitCode.NEEDS_INPUT: StopReason.NEEDS_INPUT,
-        ExitCode.LOOP_DETECTED: StopReason.LOOP,
-        ExitCode.BUDGET_EXCEEDED: StopReason.BUDGET,
-        ExitCode.USER_ABORT: StopReason.USER_ABORT,
-        ExitCode.PROTOCOL_VIOLATION: StopReason.PROTOCOL_VIOLATION,
-        ExitCode.MODEL_ABORT: StopReason.ABORT,
-        ExitCode.CHECK_FAILED: StopReason.CHECK_FAILED,
-    }
-    return mapping.get(exit_code, StopReason.ERROR)
-
-
-def _provider_name(provider: object) -> str:
-    """Provider label for model_request events ("ollama", "anthropic", "openai")."""
-    name = getattr(provider, "name", None)
-    return name if isinstance(name, str) and name else "unknown"

@@ -396,7 +396,7 @@ def test_command_feedback_limits_utf8_without_splitting_characters():
 
 @pytest.mark.parametrize("long_stream", ["stdout", "stderr"])
 def test_command_feedback_uses_space_left_by_short_stream(long_stream):
-    from operator_core.engine.core import _command_output
+    from operator_core.engine._results import _command_output
     from operator_core.tools.command import CmdResult
 
     streams = {"stdout": "x", "stderr": "x"}
