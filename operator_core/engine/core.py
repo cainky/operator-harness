@@ -27,8 +27,6 @@ from operator_core._async_cleanup import (
     run_owned_sync,
 )
 from operator_core._json_values import validate_json_values
-from operator_core.chat.context import estimate_messages_tokens, estimate_tool_schemas_tokens
-from operator_core.chat.errors import ContextOverflowError
 from operator_core.engine.checks import (
     DEFAULT_CHECK_TIMEOUT_S,
     CheckFailureSummary,
@@ -42,6 +40,11 @@ from operator_core.engine.compaction import (
     determine_compaction_level,
     extract_objective,
     format_cmd_summary,
+)
+from operator_core.engine.context import (
+    ContextOverflowError,
+    estimate_messages_tokens,
+    estimate_tool_schemas_tokens,
 )
 from operator_core.engine.repair_hints import format_error_with_hint
 from operator_core.events import (

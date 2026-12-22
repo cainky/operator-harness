@@ -23,7 +23,6 @@ from rich.console import Console
 from rich.text import Text
 
 from operator_core._async_cleanup import await_cleanup, retry_cleanup
-from operator_core.chat.budgets import ProviderBudget
 from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
 from operator_core.engine.checks import DEFAULT_CHECK_TIMEOUT_S, validate_done_checks
 from operator_core.events import reset_event_counter
@@ -1093,36 +1092,12 @@ def mcp_serve(
         help="Browser origin allowed to call the server (repeatable). "
              "Requests carrying any other Origin header are refused.",
     ),
-    model: str | None = typer.Option(
-        None, "--model", "-m", help="Default model (enables chat tools)"
-    ),
-    base_url: str | None = typer.Option(
-        None, "--base-url", help="Override provider base URL"
-    ),
-    api_key: str | None = typer.Option(
-        None, "--api-key",
-        help="API key for provider (prefer OPENAI_API_KEY or ANTHROPIC_API_KEY env vars)",
-    ),
-    allow_model: list[str] = typer.Option(
-        [], "--allow-model",
-        help="Extra provider/model spec clients may request (repeatable). "
-             "By default clients can use only --model.",
-    ),
     rate_limit: float = typer.Option(
         10.0, "--rate-limit", help="Requests per second limit"
     ),
-    max_context_messages: int = typer.Option(
-        12, "--max-context-messages", help="Max conversation messages to send"
-    ),
-    provider_token_limit: int = typer.Option(
-        ProviderBudget.max_total_tokens, "--provider-token-limit", min=1,
-        help="Per-provider token cap since server start.",
-    ),
-    log_prompts: bool = typer.Option(
-        False, "--log-prompts", help="Log raw prompt content (debug only)"
-    ),
     sandbox_workspace: Path | None = typer.Option(
-        None, "--sandbox-workspace", help="Enable sandbox tools with this workspace directory"
+        None, "--sandbox-workspace",
+        help="Workspace directory served by the sandbox tools (required)",
     ),
     sandbox_image: str = typer.Option(
         "python:3.11-slim", "--sandbox-image", help="Docker image for sandbox"
@@ -1145,7 +1120,7 @@ def mcp_serve(
         help="Scrub credentials from sandbox command output"
     ),
 ) -> None:
-    """Start the MCP server exposing chat and/or sandbox tools."""
+    """Start the MCP server exposing the sandbox tools."""
     try:
         from operator_core.mcp.server import LOOPBACK_HOSTS, MCPServer
     except ImportError as e:
@@ -1159,9 +1134,7 @@ def mcp_serve(
 
     import uvicorn
 
-    # Configure logging
-    log_level = logging.DEBUG if log_prompts else logging.INFO
-    logging.basicConfig(level=log_level, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     if not math.isfinite(rate_limit) or rate_limit <= 0:
         typer.echo("Error: --rate-limit must be a finite positive number.", err=True)
@@ -1187,50 +1160,31 @@ def mcp_serve(
             "[yellow]No bearer token: any local process can call this server.[/yellow]"
         )
 
-    # Must enable at least one of chat or sandbox
-    if model is None and sandbox_workspace is None:
+    if sandbox_workspace is None:
         typer.echo(
-            "Error: At least one of --model (chat tools) or --sandbox-workspace (sandbox tools) is required.",
+            "Error: --sandbox-workspace is required (the MCP server serves only sandbox tools).",
             err=True,
         )
         raise typer.Exit(code=1)
 
-    # Create runtime if model specified
-    runtime = None
-    if model is not None:
-        from operator_core.chat.runtime import ChatRuntime
+    try:
+        from operator_core.mcp.sandbox import SandboxManager
 
-        runtime = ChatRuntime(
-            default_provider=model,
-            base_url=base_url,
-            api_key=api_key,
-            max_context_messages=max_context_messages,
-            allowed_models=allow_model,
-            provider_token_limit=provider_token_limit,
+        sandbox = SandboxManager(
+            workspace=sandbox_workspace,
+            image=sandbox_image,
+            network=sandbox_network,
+            memory=sandbox_memory,
+            cpus=sandbox_cpus,
+            allow_sensitive=allow_sensitive,
+            redact_artifacts=redact_artifacts,
         )
-
-    # Create sandbox if workspace specified
-    sandbox = None
-    if sandbox_workspace is not None:
-        try:
-            from operator_core.mcp.sandbox import SandboxManager
-
-            sandbox = SandboxManager(
-                workspace=sandbox_workspace,
-                image=sandbox_image,
-                network=sandbox_network,
-                memory=sandbox_memory,
-                cpus=sandbox_cpus,
-                allow_sensitive=allow_sensitive,
-                redact_artifacts=redact_artifacts,
-            )
-        except Exception as e:
-            typer.echo(f"Error: Failed to initialize sandbox: {e}", err=True)
-            raise typer.Exit(code=1)
+    except Exception as e:
+        typer.echo(f"Error: Failed to initialize sandbox: {e}", err=True)
+        raise typer.Exit(code=1)
 
     # Create MCP server
     server = MCPServer(
-        runtime=runtime,
         sandbox=sandbox,
         bearer_token=token,
         rate_limit_rps=rate_limit,
@@ -1248,11 +1202,8 @@ def mcp_serve(
             "[yellow]MCP serves plain HTTP: expose it only over an encrypted private "
             "network or through a TLS-terminating proxy.[/yellow]"
         )
-    if model:
-        console.print(f"Chat model: {model}")
-    if sandbox_workspace:
-        console.print(f"Sandbox workspace: {sandbox_workspace}")
-        console.print(f"Sandbox image: {sandbox_image}")
+    console.print(f"Sandbox workspace: {sandbox_workspace}")
+    console.print(f"Sandbox image: {sandbox_image}")
     console.print(f"Auth: {'enabled' if token else 'disabled'}")
     console.print(f"Rate limit: {rate_limit} req/s")
     console.print(f"Endpoint: http://{host}:{port}/mcp")
@@ -1260,20 +1211,19 @@ def mcp_serve(
     try:
         uvicorn.run(app_instance, host=host, port=port, log_level="info")
     finally:
-        if sandbox is not None:
-            try:
-                cleanup_confirmed = sandbox.close()
-            except Exception as exc:
-                cleanup_confirmed = False
-                typer.echo(
-                    f"Error: sandbox cleanup raised {type(exc).__name__}", err=True
-                )
-            if cleanup_confirmed is not True:
-                typer.echo(
-                    "Error: could not confirm sandbox container removal at shutdown",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
+        try:
+            cleanup_confirmed = sandbox.close()
+        except Exception as exc:
+            cleanup_confirmed = False
+            typer.echo(
+                f"Error: sandbox cleanup raised {type(exc).__name__}", err=True
+            )
+        if cleanup_confirmed is not True:
+            typer.echo(
+                "Error: could not confirm sandbox container removal at shutdown",
+                err=True,
+            )
+            raise typer.Exit(code=1)
 
 
 @app.command(name="provider-validate")

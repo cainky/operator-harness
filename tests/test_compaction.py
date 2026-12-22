@@ -7,8 +7,6 @@ import json
 import pytest
 from jsonschema import Draft202012Validator
 
-from operator_core.chat.context import estimate_messages_tokens
-from operator_core.chat.errors import ContextOverflowError
 from operator_core.engine.compaction import (
     CompactionLevel,
     FileStatus,
@@ -21,6 +19,7 @@ from operator_core.engine.compaction import (
     extract_objective,
     format_cmd_summary,
 )
+from operator_core.engine.context import ContextOverflowError, estimate_messages_tokens
 from operator_core.provider import Message, ToolCall
 
 _TEST_TOOL_VALIDATORS = {

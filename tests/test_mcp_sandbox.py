@@ -1284,7 +1284,7 @@ class TestMCPServerSandboxIntegration:
         assert result["data"]["truncated"] is True
 
     def test_sandbox_only_tools_list(self, tmp_path):
-        """Server with sandbox only returns 5 sandbox tools, no chat tools."""
+        """The server returns exactly the 5 sandbox tools."""
         from starlette.testclient import TestClient
 
         from operator_core.mcp.server import MCPServer
@@ -1307,33 +1307,6 @@ class TestMCPServerSandboxIntegration:
             "sandbox_list",
             "sandbox_patch",
         }
-        # No chat tools
-        assert "ask_model" not in names
-
-    def test_both_runtime_and_sandbox_tools_list(self, tmp_path):
-        """Server with both returns all 8 tools."""
-        from unittest.mock import MagicMock
-
-        from starlette.testclient import TestClient
-
-        from operator_core.chat.runtime import ChatRuntime
-        from operator_core.mcp.server import MCPServer
-
-        runtime = MagicMock(spec=ChatRuntime)
-        sandbox = self._make_sandbox_mock(tmp_path)
-        server = MCPServer(runtime=runtime, sandbox=sandbox, bearer_token=None)
-        client = TestClient(server.create_app())
-
-        response = client.post(
-            "/mcp",
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-        )
-        assert response.status_code == 200
-        tools = response.json()["result"]["tools"]
-        names = {t["name"] for t in tools}
-        assert "ask_model" in names
-        assert "sandbox_exec" in names
-        assert len(names) == 8
 
     def test_sandbox_tool_dispatch(self, tmp_path):
         """sandbox_read routed to sandbox handler via MCPServer."""
@@ -1365,7 +1338,7 @@ class TestMCPServerSandboxIntegration:
         assert result["data"]["lines_returned"] == 1
 
     def test_unknown_tool_with_sandbox_only(self, tmp_path):
-        """Unknown tool should return error even when sandbox-only."""
+        """Unknown tool (including the removed chat tools) should return an error."""
         from starlette.testclient import TestClient
 
         from operator_core.mcp.server import MCPServer
@@ -1385,10 +1358,3 @@ class TestMCPServerSandboxIntegration:
         )
         assert response.status_code == 200
         assert response.json()["error"]["code"] == -32602
-
-    def test_requires_at_least_one_backend(self):
-        """Server with neither runtime nor sandbox should raise."""
-        from operator_core.mcp.server import MCPServer
-
-        with pytest.raises(ValueError, match="At least one"):
-            MCPServer(runtime=None, sandbox=None)

@@ -6,8 +6,8 @@ Operator runs an untrusted LLM agent against a project (files + commands) and ha
 It prioritizes defense-in-depth, auditability, and correctness under adversarial conditions.
 
 The core is the run loop: engine, policy, runners, done-checks, isolated patch export and the run log.
-The MCP server and chat runtime are optional components layered on top; they are documented
-in `docs/` and are not required for a run.
+The MCP sandbox server is an optional component layered on top; it is documented
+in `docs/` and is not required for a run.
 
 It supports:
 
@@ -16,7 +16,7 @@ It supports:
 - Deterministic agent behavior
 - CI-grade safety guarantees
 - Long-running agent executions without context collapse
-- MCP integration for external clients (e.g., Claude Code)
+- An MCP sandbox server for external clients (e.g., Claude Code)
 
 ---
 
@@ -67,7 +67,7 @@ AgentEngine (state machine)
 Separately:
 
 ```
-Claude Code (subscription credits)
+Claude Code
         |
         v
 MCP Client
@@ -75,7 +75,6 @@ MCP Client
         v
 Operator MCP Server
         |
-        +-- ChatRuntime (ask_model, chat_reset, model_status)
         +-- SandboxManager (sandbox_exec, sandbox_read, sandbox_write, sandbox_list, sandbox_patch)
 ```
 
@@ -116,6 +115,10 @@ and a feedback loop causes runaway steps.
 - Pure, testable logic
 
 ### Implementation (`operator_core/engine/compaction.py`)
+
+The token estimators (`estimate_messages_tokens`, `estimate_tool_schemas_tokens`) and
+`ContextOverflowError` live in `operator_core/engine/context.py`; the engine and
+compaction both import them from there.
 
 #### WorkspaceIndex
 
@@ -247,8 +250,9 @@ See `docs/isolated-runs.md` for behavior and limits.
 
 ### Purpose
 
-Expose Operator capabilities to external clients (e.g., Claude Code) over MCP
-(Model Context Protocol, JSON-RPC over HTTP).
+Expose a sandboxed workspace to external clients (e.g., Claude Code) over MCP
+(Model Context Protocol, JSON-RPC over HTTP). The server serves only the five sandbox
+tools and requires `--sandbox-workspace`; it does not proxy model calls.
 
 ### Security
 
@@ -256,31 +260,7 @@ Expose Operator capabilities to external clients (e.g., Claude Code) over MCP
 - Per-client rate limiting (token bucket, keyed by token[:16] or client IP)
 - Request size caps
 - JSON-RPC envelope validation
-- No filesystem or command access unless sandbox explicitly enabled
-
-### Server Modes
-
-| Mode | Chat Tools | Sandbox Tools | Use Case |
-|------|-----------|--------------|----------|
-| Chat only | `ask_model`, `chat_reset`, `model_status` | -- | LLM proxy |
-| Sandbox only | -- | `sandbox_exec`, `sandbox_read`, `sandbox_write`, `sandbox_list`, `sandbox_patch` | Claude Code workspace |
-| Both | All 8 tools | All 8 tools | Full integration |
-
----
-
-## Chat Runtime (MCP Chat Only)
-
-Separate from AgentEngine. Provides multi-session, multi-provider chat with budgets.
-
-### Features
-
-- In-memory sessions with per-session locking
-- Context pruning (deterministic message trimming)
-- Token estimation
-- Multi-layer budgets: per request, per session, per provider
-- Session TTL (24h) + LRU eviction (max 200 sessions)
-
----
+- Every tool operates on the sandbox workspace only (path-jailed, commands in Docker)
 
 ## Sandbox Tools (MCP, Claude Code Integration)
 
@@ -365,6 +345,7 @@ Deterministic test harness for validating provider tool-calling conformance. Tes
 
 - Operator does **not** use ChatGPT web scraping (ToS violation)
 - Subscription chat credits cannot be proxied
+- Operator is not an LLM proxy: the MCP server exposes sandbox tools only
 - Context summaries are not model-generated
 - Not a "personal AI OS" (PAI concepts intentionally kept separate)
 - Atomic writes are rename-atomic but not crash-durable (no fsync)

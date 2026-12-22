@@ -262,7 +262,7 @@ async def test_check_error_code_is_bounded_in_feedback(ws, log):
 
 @pytest.mark.asyncio
 async def test_check_feedback_survives_emergency_compaction(ws, log):
-    from operator_core.chat.context import estimate_tool_schemas_tokens
+    from operator_core.engine.context import estimate_tool_schemas_tokens
 
     provider = Scripted([
         _resp(_call("finish", {"message": "x" * 6000}, "a")),
@@ -282,7 +282,7 @@ async def test_check_feedback_survives_emergency_compaction(ws, log):
 
 @pytest.mark.asyncio
 async def test_noisy_check_feedback_can_fit_during_emergency_compaction(ws, log):
-    from operator_core.chat.context import estimate_tool_schemas_tokens
+    from operator_core.engine.context import estimate_tool_schemas_tokens
 
     class NoisyCheck(FileCheckRunner):
         def run_cmd(self, cmd, workspace_root, **kw):

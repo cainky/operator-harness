@@ -13,7 +13,7 @@ Run `uv run ruff check .` and `uv run pytest -m "not integration"` before openin
 
 ## Repository layout
 
-- `operator_core/` - the package. Core run loop: `engine/`, `policy/`, `runners/`, `tools/`, `provider/`, `isolated_workspace.py`, `tiers.py`, `run_log.py`/`chain.py`/`verify.py`. Optional components: `mcp/`, `chat/`.
+- `operator_core/` - the package. Core run loop: `engine/`, `policy/`, `runners/`, `tools/`, `provider/`, `isolated_workspace.py`, `tiers.py`, `run_log.py`/`chain.py`/`verify.py`. Optional component: `mcp/` (sandbox-only MCP server).
 - `tests/` - unit and integration tests; `tests/adversarial/` holds the security suites; `tests/runners/` covers runners.
 - `docs/` - user docs (`usage.md`, `isolated-runs.md`, `runners.md`, `run-logs.md`, `mcp.md`) and `docs/archive/` for historical plans and security review notes. `docs/index.html` is the GitHub Pages landing page.
 - `README.md` (overview), `ARCHITECTURE.md` (design), `SECURITY.md` (threat model).

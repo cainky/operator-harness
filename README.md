@@ -28,7 +28,7 @@ The product is the **run loop**: engine, policy, runners, done-checks, isolated 
 | Done-checks, tiers, isolated runs, patch export | [docs/isolated-runs.md](docs/isolated-runs.md) |
 | Runners (native, WSL, Docker) and troubleshooting | [docs/runners.md](docs/runners.md) |
 | Run logs, replay, tamper-evident hash chain | [docs/run-logs.md](docs/run-logs.md) |
-| MCP server (sandbox tools and model proxy for Claude Code) | [docs/mcp.md](docs/mcp.md) |
+| MCP server (sandbox tools for Claude Code) | [docs/mcp.md](docs/mcp.md) |
 | Recipes | [docs/usage.md](docs/usage.md) |
 | Design | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Threat model | [SECURITY.md](SECURITY.md) |
@@ -60,7 +60,7 @@ operator-harness run "run tests and fix failures" --ci --json
 
 `--ci` uses the Docker runner unless you pass `--runner` explicitly, plus safe mode, JSON output and tight budgets. For the recommended review-first workflow, see [docs/isolated-runs.md](docs/isolated-runs.md).
 
-Requirements: Python 3.11+, a model provider (Ollama, OpenAI-compatible, or Anthropic), Docker for container isolation. The MCP server needs `pip install "operator-harness[mcp]"`.
+Requirements: Python 3.11+, a model provider (Ollama, OpenAI-compatible, or Anthropic), Docker for container isolation. The optional MCP sandbox server needs `pip install "operator-harness[mcp]"` and Docker.
 
 ## Safety model
 
@@ -99,7 +99,7 @@ A run is non-interactive when `--json` or `--ci` is used (there is no TTY check)
 | `config` | Show defaults |
 | `doctor [--verbose]` | Environment diagnostics |
 | `provider-validate --provider P --model M` | Check a provider's tool-calling conformance |
-| `mcp-serve` | Start the MCP server ([docs/mcp.md](docs/mcp.md)) |
+| `mcp-serve` | Start the MCP sandbox server; requires `--sandbox-workspace` ([docs/mcp.md](docs/mcp.md)) |
 | `--version` | Print version |
 
 `report` marks each file or command attempt `success: true`/`false` when a result was recorded and `null` when it is unavailable; a failed operation may still have had partial effects. Configured completion checks are reported as `passed`, `failed`, `not_run`, or `interrupted`. Older logs without a check outcome do not establish whether checks were configured. For isolated runs, reports show the source workspace separately from the disposable workspace.
@@ -162,6 +162,7 @@ Operator intentionally does **not**:
 - Auto-retry failed runs with different strategies
 - Implement agent memory across runs
 - Scrape or proxy subscription chat credits
+- Proxy model calls for other agents (the MCP server serves sandbox tools only)
 
 ## License
 

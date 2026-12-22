@@ -582,7 +582,7 @@ async def test_cancellation_waits_for_runner_cleanup_retry(temp_workspace, run_l
 
 @pytest.mark.asyncio
 async def test_noisy_failed_command_preserves_diagnostics_within_context(temp_workspace, run_log, policy):
-    from operator_core.chat.context import estimate_tool_schemas_tokens
+    from operator_core.engine.context import estimate_tool_schemas_tokens
     from operator_core.tools.command import CmdResult
 
     class NoisyRunner:
@@ -610,7 +610,7 @@ async def test_noisy_failed_command_preserves_diagnostics_within_context(temp_wo
 
 @pytest.mark.asyncio
 async def test_noisy_runner_error_preserves_diagnostics_within_context(temp_workspace, run_log, policy):
-    from operator_core.chat.context import estimate_tool_schemas_tokens
+    from operator_core.engine.context import estimate_tool_schemas_tokens
     from operator_core.tools.command import CmdResult
 
     class NoisyErrorRunner:
@@ -1167,7 +1167,7 @@ async def test_tool_schemas_can_exhaust_context_before_provider_call(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("output_cap", [64, 4096])
 async def test_engine_reserves_context_for_provider_output(temp_workspace, run_log, policy, output_cap):
-    from operator_core.chat.context import estimate_messages_tokens, estimate_tool_schemas_tokens
+    from operator_core.engine.context import estimate_messages_tokens, estimate_tool_schemas_tokens
 
     class RecordingProvider(MockProvider):
         requests = None

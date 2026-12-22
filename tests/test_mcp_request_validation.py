@@ -11,9 +11,9 @@ from operator_core.mcp.server import MCPServer
 
 @pytest.fixture
 def probe():
-    server = MCPServer(runtime=MagicMock())
+    server = MCPServer(sandbox=MagicMock())
     handler = AsyncMock(return_value={"content": [{"type": "text", "text": "done"}]})
-    server._chat_handlers = {"probe": handler}
+    server._sandbox_handlers = {"probe": handler}
     return TestClient(server.create_app(), raise_server_exceptions=False), handler
 
 

@@ -15,38 +15,40 @@ import pytest
 from starlette.testclient import TestClient
 from typer.testing import CliRunner
 
-from operator_core.chat.runtime import AskResult, ChatRuntime
 from operator_core.cli import app
 from operator_core.mcp.server import LOOPBACK_HOSTS, MCPServer, _host_name
 
 CALL = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "ask_model", "arguments": {"prompt": "hi"}}}
+        "params": {"name": "sandbox_list", "arguments": {"path": "."}}}
 
 
-def _runtime():
-    rt = MagicMock(spec=ChatRuntime)
-    rt.ask = AsyncMock(return_value=AskResult(
-        text="ok", session_id="s", model="m", provider="ollama",
-        prompt_tokens=1, completion_tokens=1, latency_ms=1))
-    return rt
+def _handler():
+    """A tool handler that records whether any tool actually ran."""
+    return AsyncMock(return_value={"content": [{"type": "text", "text": "ok"}]})
+
+
+def _server(handler, **kw):
+    server = MCPServer(sandbox=MagicMock(), **kw)
+    server._sandbox_handlers = {"sandbox_list": handler}
+    return server
 
 
 def _client(rt, **kw):
-    server = MCPServer(runtime=rt, **kw)
+    server = _server(rt, **kw)
     return TestClient(server.create_app(), base_url="http://127.0.0.1:8741")
 
 
 def test_foreign_origin_refused_before_any_tool_runs():
-    rt = _runtime()
+    rt = _handler()
     r = _client(rt).post("/mcp", json=CALL, headers={"Origin": "https://evil.example"})
     assert r.status_code == 403
-    rt.ask.assert_not_called()
+    rt.assert_not_called()
 
 
 def test_browser_denials_are_also_rate_limited_by_client_ip():
-    rt = _runtime()
-    server = MCPServer(
-        runtime=rt,
+    rt = _handler()
+    server = _server(
+        rt,
         rate_limit_rps=0.0,
         rate_limit_burst=1,
     )
@@ -57,37 +59,37 @@ def test_browser_denials_are_also_rate_limited_by_client_ip():
 
     assert first.status_code == 403
     assert second.status_code == 429
-    rt.ask.assert_not_called()
+    rt.assert_not_called()
 
 
 def test_text_plain_simple_request_refused():
     # The no-preflight CSRF shape: a form/fetch with text/plain and a JSON body.
-    rt = _runtime()
+    rt = _handler()
     r = _client(rt).post("/mcp", content=json.dumps(CALL),
                          headers={"Content-Type": "text/plain"})
     assert r.status_code == 415
-    rt.ask.assert_not_called()
+    rt.assert_not_called()
 
 
 def test_dns_rebinding_host_refused():
-    rt = _runtime()
+    rt = _handler()
     c = _client(rt, allowed_hosts=LOOPBACK_HOSTS)
     r = c.post("/mcp", json=CALL, headers={"Host": "rebind.evil.example:8741"})
     assert r.status_code == 403
-    rt.ask.assert_not_called()
+    rt.assert_not_called()
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1:8741", "localhost:8741", "[::1]:8741", "LOCALHOST"])
 def test_loopback_hosts_allowed(host):
-    rt = _runtime()
+    rt = _handler()
     c = _client(rt, allowed_hosts=LOOPBACK_HOSTS)
     r = c.post("/mcp", json=CALL, headers={"Host": host})
     assert r.status_code == 200, r.text
-    rt.ask.assert_called_once()
+    rt.assert_called_once()
 
 
 def test_allowed_origin_passes_and_non_browser_clients_unaffected():
-    rt = _runtime()
+    rt = _handler()
     c = _client(rt, allowed_origins={"http://localhost:5173/"})
     assert c.post("/mcp", json=CALL, headers={"Origin": "http://localhost:5173"}).status_code == 200
     assert c.post("/mcp", json=CALL).status_code == 200  # no Origin header: CLI/SDK client
@@ -115,18 +117,25 @@ def test_host_name_parsing():
 
 @pytest.mark.parametrize("host", ["[localhost]attacker.example", "[::1]junk"])
 def test_malformed_allowlisted_host_is_refused(host):
-    rt = _runtime()
+    rt = _handler()
     c = _client(rt, allowed_hosts=LOOPBACK_HOSTS)
     r = c.post("/mcp", json=CALL, headers={"Host": host})
     assert r.status_code == 403
-    rt.ask.assert_not_called()
+    rt.assert_not_called()
 
 
 # --- CLI ---------------------------------------------------------------------
 
 def _serve(args, env=None):
-    with patch("uvicorn.run") as run:
-        result = CliRunner().invoke(app, ["mcp-serve", "--model", "ollama/x", *args], env=env)
+    sandbox = MagicMock()
+    sandbox.close.return_value = True
+    with (
+        patch("uvicorn.run") as run,
+        patch("operator_core.mcp.sandbox.SandboxManager", return_value=sandbox),
+    ):
+        result = CliRunner().invoke(
+            app, ["mcp-serve", "--sandbox-workspace", ".", *args], env=env
+        )
     return result, run
 
 

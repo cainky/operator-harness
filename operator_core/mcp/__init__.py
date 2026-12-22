@@ -1,1 +1,1 @@
-"""MCP server for Operator — exposes chat completions as MCP tools."""
+"""MCP server for Operator — exposes sandbox tools over MCP."""

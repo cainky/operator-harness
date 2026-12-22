@@ -1,29 +1,17 @@
 # MCP server
 
 
-Operator includes an MCP (Model Context Protocol) server that exposes chat completions and/or sandbox tools, allowing other AI agents (like Claude Code) to use your local LLMs and get a sandboxed workspace.
+Operator includes an MCP (Model Context Protocol) server that exposes a sandboxed workspace, allowing other AI agents (like Claude Code) to read, write, patch and run commands in a Docker-isolated directory. It serves five sandbox tools and nothing else; it does not proxy model calls.
 
 The server listens on 127.0.0.1 by default. Binding any other address (`--host 0.0.0.0`) requires a bearer token of at least 32 bytes; generate it with a cryptographically secure random source and pass it in `OPERATOR_HARNESS_MCP_TOKEN` rather than `--token`, because command lines are visible to other local users. MCP serves plain HTTP, so expose a non-loopback server only over an encrypted private network (such as Tailscale) or through a TLS-terminating proxy. Requests with a browser `Origin` header (unless allowed with `--allow-origin`) or a non-JSON content type are refused, so a web page cannot drive the server.
 
-## Chat mode (LLM proxy)
+## Start the server
+
+`--sandbox-workspace` is required; `mcp-serve` exits with an error without it.
 
 ```bash
 export OPERATOR_HARNESS_MCP_TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(32))")
-operator-harness mcp-serve --model ollama/qwen2.5-coder:14b
-```
-
-## Sandbox mode (Claude Code workspace)
-
-```bash
 operator-harness mcp-serve --sandbox-workspace /opt/operator/sandbox
-```
-
-## Both (chat + sandbox)
-
-```bash
-operator-harness mcp-serve \
-  --model ollama/qwen2.5-coder:14b \
-  --sandbox-workspace /opt/operator/sandbox
 ```
 
 ## Connect from Claude Code
@@ -52,16 +40,6 @@ See `docs/usage.md` for a full deployment walkthrough.
 
 ## Tools exposed
 
-**Chat tools** (when `--model` is set):
-
-| Tool | Description |
-|------|-------------|
-| `ask_model` | Send a prompt to any configured provider, with session continuity |
-| `chat_reset` | Clear a conversation session |
-| `model_status` | Get provider status, usage, and session info |
-
-**Sandbox tools** (when `--sandbox-workspace` is set):
-
 | Tool | Description |
 |------|-------------|
 | `sandbox_exec` | Run an allowlisted command in Docker; dangerous, unknown, and hard-denied commands are refused because MCP cannot prompt |
@@ -79,26 +57,11 @@ file before retrying.
 - **Loopback by default**; any other bind address requires a bearer token
 - **Remote token length floor**: non-loopback binds reject bearer tokens shorter than 32 bytes; configure a cryptographically random value
 - **Bearer token auth** (`OPERATOR_HARNESS_MCP_TOKEN` or `--token`), compared in constant time
-- **Model pinning**: clients get the operator's `--model` (plus any `--allow-model`), never a provider of their choosing, so they cannot spend an API key found in the server's environment
 - **Browser guard**: foreign `Origin`, non-JSON `Content-Type` and (tokenless loopback) foreign `Host` headers are refused, which blocks cross-site requests and DNS rebinding
 - **Per-client rate limiting** (token bucket, keyed by client)
 - **Bounded HTTP requests** (64 active at once; 30-second body deadline; overflow or stalled uploads are rejected)
-- **Three-layer budget enforcement**: per-request (byte cap), per-session (token + turn caps), per-provider (cumulative token cap with a planned-usage pre-check)
-- **Context management**: deterministic message pruning (keeps system + most recent N messages), token budget trimming
-- **Session bounds**: max 200 sessions, 24h TTL, LRU eviction with deterministic tie-breaking
 - **Sandbox serialization**: asyncio.Lock prevents interleaved writes and race conditions
 - **Workspace safety**: symlink rejection; roots, system folders and your home folder (or anything above it) are refused as workspaces
-
-The session token budget limits the requested response after estimating the prompt.
-Actual usage can exceed that estimate if the provider counts more prompt tokens or
-returns more than requested; that usage is recorded and blocks later calls. If a
-provider request fails or is cancelled without returning usage, the estimated
-prompt and requested response allowance are charged because the provider may
-have processed the request. This conservative estimate can exceed actual usage.
-By default, each provider has a 2,000,000-token cap shared across its models and
-sessions since the server started. Usage counters reset when the server restarts.
-Use `--provider-token-limit` to set a different cap; a warning starts at 75%.
-Python integrations that supply their own `BudgetPolicy` control provider caps explicitly.
 
 ## Server options
 
@@ -107,38 +70,21 @@ Python integrations that supply their own `BudgetPolicy` control provider caps e
 --host              Bind address (default: 127.0.0.1; anything else needs a token)
 --token             Bearer token (env: OPERATOR_HARNESS_MCP_TOKEN, preferred)
 --allow-origin      Browser origin allowed to call the server (repeatable)
---model             Default model (enables chat tools)
---base-url          Override provider base URL
---api-key           API key for provider
---allow-model       Extra provider/model clients may request (repeatable; default: only --model)
---provider-token-limit  Cumulative token cap per provider (default: 2000000)
 --rate-limit        Requests per second limit (default: 10)
---max-context-messages  Max conversation messages to send (default: 12)
---log-prompts       Log raw prompt content (debug only)
---sandbox-workspace Enable sandbox tools with this workspace directory
+--sandbox-workspace Workspace directory served by the sandbox tools (required)
 --sandbox-image     Docker image for sandbox (default: python:3.11-slim)
 --sandbox-network   Docker network for sandbox (default: none)
 --sandbox-memory    Memory limit for sandbox (default: 512m)
 --sandbox-cpus      CPU limit for sandbox (default: 1)
+--allow-sensitive   Allow sandbox file tools to access sensitive files (.env, *.pem, etc.)
+--redact-artifacts  Scrub credentials from sandbox command output
 ```
 
 ## Operating notes
 
-### Use with a different provider
-
-```bash
-# OpenAI
-export OPENAI_API_KEY="..."
-operator-harness mcp-serve --model openai/gpt-4o
-
-# Anthropic
-export ANTHROPIC_API_KEY="..."
-operator-harness mcp-serve --model anthropic/claude-3-5-sonnet
-```
-
 ### Using the tools
 
-Use `ask_model` to query your configured model. Use `sandbox_read`, `sandbox_write`, and related tools for workspace operations. `sandbox_exec` runs commands in Docker with the command classifier. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED`. MCP has no confirmation channel, so use an interactive Operator session for commands that need approval.
+Use `sandbox_read`, `sandbox_write`, and related tools for workspace operations. `sandbox_exec` runs commands in Docker with the command classifier. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED`. MCP has no confirmation channel, so use an interactive Operator session for commands that need approval.
 
 The container can read every file in its mounted workspace. Keep credentials outside that directory; the file-tool denylist does not constrain code run with `sandbox_exec`.
 
@@ -147,26 +93,6 @@ blocks further commands and workspace access because cleanup cannot be confirmed
 Before restarting the server, verify that any affected command and container have
 stopped. If container removal is the only unconfirmed cleanup, a workspace
 request can retry it and resume access once removal is confirmed.
-
-### Monitor usage
-
-The `model_status` tool returns live stats:
-
-- Active sessions and capacity (max_sessions, session_ttl_s)
-- Per-provider token usage (prompt, completion, total)
-- Eviction counter for debugging disappeared sessions
-
-### Session management
-
-Sessions persist across calls using `session_id`. Omit it to start a new session;
-when supplied, it must be a nonempty Unicode string of at most 256 characters.
-To clear a session:
-
-Use the `chat_reset` tool with the session ID.
-
-Idle sessions expire after 24 hours of inactivity and are removed when accessed or
-during later cleanup. At the 200-session cap, the oldest idle session is evicted
-first. Sessions in use are not evicted.
 
 ## Deploying MCP server on a homelab
 

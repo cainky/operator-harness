@@ -103,7 +103,6 @@ Partial PEM blocks (truncated output containing `-----BEGIN` without `-----END`)
 | WSLRunner | Windows local dev | Same-user access to `/mnt/c`; no Linux jail, resource quota, or cgroup-backed process cleanup. | Supported |
 | DockerRunner | CI, sandboxing, untrusted code | Network isolation, read-only root, dropped caps, resource limits. | **Recommended** |
 | `--ci` preset | CI pipelines | DockerRunner + Safe mode + strict budgets. | **Recommended** |
-| MCP Chat Runtime | Claude Code chat only | No filesystem or command access. | Supported |
 | MCP Sandbox Tools | Claude Code execution | Docker isolation, path jail, and non-interactive command policy. | Supported |
 
 **Operator does not guarantee host safety when executing untrusted code outside the Docker runner.**
@@ -144,8 +143,6 @@ The Docker runner defaults to `--network none`, which blocks all network access 
 
 MCP `sandbox_exec` applies the command classifier in non-interactive Normal mode before starting a container. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED` because MCP cannot ask for confirmation. This command-level policy is not a destination allowlist or a substitute for Docker isolation. An allowlisted interpreter can still run project code, so keep the default Docker network disabled for untrusted work.
 
-Chat token usage reported by providers is untrusted. The runtime floors reported counts at local size estimates and falls back to estimates for malformed values, so zero or negative usage cannot bypass session and provider budgets.
-
 ## Known limitations
 
 Found in review and deliberately left as documented limits rather than hidden:
@@ -158,7 +155,6 @@ Found in review and deliberately left as documented limits rather than hidden:
 - **Redaction is per output chunk.** A secret split across two separate command outputs is not reassembled.
 - **Loop detection** catches the same step three times in a row and a 2-step cycle (A B A B A B) repeated three times, with identical arguments. Longer cycles are stopped by the failure and step budgets instead.
 - **Wall-time budget** is checked between steps, and each command's timeout is capped at the time left in the run, so a single command cannot carry the run past `--timeout`.
-- **`ask_model` without a `session_id`** starts a fresh session each call, so per-session budgets do not limit it; the per-provider cap does.
 
 ## Docker runner security defaults
 
@@ -254,7 +250,7 @@ Operator records run events and tool artifacts for reproducibility and debugging
 
 ## MCP server security
 
-The MCP server (`operator-harness mcp-serve`) exposes chat completion and/or sandbox tools over HTTP. Security considerations:
+The MCP server (`operator-harness mcp-serve`) exposes the sandbox tools over HTTP; `--sandbox-workspace` is required. Security considerations:
 
 ### Authentication
 
@@ -264,10 +260,6 @@ The MCP server (`operator-harness mcp-serve`) exposes chat completion and/or san
 - The MCP endpoint uses plain HTTP. Use loopback, an encrypted private network (such as Tailscale), or a TLS-terminating proxy; do not expose the bearer token over unencrypted networks.
 - Without a token (loopback only), any local process can call the server, and the server prints a notice saying so.
 - Tokens are compared in constant time with `hmac.compare_digest`.
-
-### Model choice
-
-`ask_model` accepts `provider` and `model` arguments, but the server answers only with the model given by `--model` and any listed with `--allow-model`; anything else is refused with `MODEL_NOT_ALLOWED` before a provider client is built. Without this, a client could pick a paid provider whose API key the server would read from its environment, or have the server send `--api-key` to another vendor.
 
 ### Browser requests
 
@@ -293,25 +285,11 @@ A web page can send a POST to a local server: a `text/plain` body needs no CORS 
 - Untrusted method and request ID fields are escaped and truncated in logs; unknown method/tool errors cap reflected names.
 - Unexpected tool exceptions return and log only their type, without exception text or traceback. Denied commands log policy reasons and argument count, not command contents.
 - JSON parse errors return proper JSON-RPC error codes, not 500s
-- Non-finite numbers (including exponent overflow), unpaired Unicode surrogates, and invalid JSON-RPC envelopes are rejected before a tool runs. A malformed request ID cannot cause a write or model call followed by a response-serialization failure.
-
-### Budget enforcement
-
-- **Per-request**: byte cap on total message content (default 100KB)
-- **Per-session**: token cap (default 500K) and turn cap (default 100)
-- **Per-provider**: rolling token cap with planned-spend pre-check (rejects calls that would overshoot the cap)
-- Budget checks happen **before** any session state mutation
-
-### Session management
-
-- Sessions bounded: max 200 (default), 24h TTL
-- LRU eviction with deterministic tie-breaking prevents memory exhaustion
-- Malicious clients creating many session IDs are bounded by max_sessions
-- Session reset waits for active and queued chat requests before removing the session state.
+- Non-finite numbers (including exponent overflow), unpaired Unicode surrogates, and invalid JSON-RPC envelopes are rejected before a tool runs. A malformed request ID cannot cause a write or tool call followed by a response-serialization failure.
 
 ### Sandbox isolation
 
-When `--sandbox-workspace` is enabled:
+The server serves only the sandbox workspace given by `--sandbox-workspace`:
 
 - All file operations are path-jailed to the workspace root
 - Symlinks are rejected before resolution (prevents escape)

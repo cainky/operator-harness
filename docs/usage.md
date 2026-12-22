@@ -196,4 +196,4 @@ operator-harness replay 20261210_143022_a1b2c3
 3. **Set appropriate timeouts**: Long-running tests need `--timeout 600` or more
 4. **Review run logs**: Check `tool_result` events in `run.jsonl` when commands fail
 5. **Use JSON output in scripts**: `--json` gives machine-parseable output
-6. **MCP server auth**: The server is loopback-only unless you set `OPERATOR_HARNESS_MCP_TOKEN` and `--host`
+6. **MCP server**: `mcp-serve` needs `--sandbox-workspace` and serves sandbox tools only; it is loopback-only unless you set `OPERATOR_HARNESS_MCP_TOKEN` and `--host`

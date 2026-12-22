@@ -362,7 +362,7 @@ class TestCompactionEdgeCases:
 
     @pytest.mark.asyncio
     async def test_emergency_compaction_keeps_latest_command_diagnostic(self, temp_workspace, run_log, policy):
-        from operator_core.chat.context import estimate_tool_schemas_tokens
+        from operator_core.engine.context import estimate_tool_schemas_tokens
         from operator_core.tools.command import CmdResult
 
         class Runner:
@@ -390,7 +390,7 @@ class TestCompactionEdgeCases:
 
     @pytest.mark.asyncio
     async def test_large_workspace_index_does_not_end_run_prematurely(self, temp_workspace, run_log, policy):
-        from operator_core.chat.context import estimate_tool_schemas_tokens
+        from operator_core.engine.context import estimate_tool_schemas_tokens
 
         responses = []
         for step in range(24):
@@ -407,7 +407,7 @@ class TestCompactionEdgeCases:
 
     @pytest.mark.asyncio
     async def test_protocol_correction_survives_emergency_compaction(self, temp_workspace, run_log, policy):
-        from operator_core.chat.context import estimate_tool_schemas_tokens
+        from operator_core.engine.context import estimate_tool_schemas_tokens
 
         provider = MockProvider([
             make_response(

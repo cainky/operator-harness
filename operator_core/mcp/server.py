@@ -1,7 +1,7 @@
 """MCP HTTP server with bearer auth and per-client rate limiting.
 
 Implements MCP streamable-http transport (JSON-RPC over HTTP POST).
-Exposes chat tools (if runtime provided) and/or sandbox tools (if sandbox provided).
+Exposes the sandbox tools (sandbox_exec/read/write/list/patch).
 """
 
 from __future__ import annotations
@@ -28,10 +28,9 @@ from operator_core._async_cleanup import await_cleanup
 from operator_core._json_values import validate_json_values
 from operator_core.version import CORE_API_VERSION, PACKAGE_VERSION
 
-from .tools import TOOL_HANDLERS, TOOL_SCHEMAS
+from .sandbox import SANDBOX_TOOL_HANDLERS, SANDBOX_TOOL_SCHEMAS
 
 if TYPE_CHECKING:
-    from operator_core.chat.runtime import ChatRuntime
     from operator_core.mcp.sandbox import SandboxManager
 
 logger = logging.getLogger(__name__)
@@ -272,21 +271,18 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class MCPServer:
-    """MCP server with optional ChatRuntime and/or SandboxManager.
+    """MCP server exposing the sandbox tools of a SandboxManager.
 
     Handles JSON-RPC requests at /mcp:
     - initialize
     - tools/list
     - tools/call
     - ping
-
-    At least one of runtime or sandbox must be provided.
     """
 
     def __init__(
         self,
-        runtime: ChatRuntime | None = None,
-        sandbox: SandboxManager | None = None,
+        sandbox: SandboxManager,
         bearer_token: str | None = None,
         rate_limit_rps: float = 10.0,
         rate_limit_burst: int = 20,
@@ -296,8 +292,6 @@ class MCPServer:
         allowed_hosts: frozenset[str] | set[str] | None = None,
         allowed_origins: frozenset[str] | set[str] = frozenset(),
     ) -> None:
-        if runtime is None and sandbox is None:
-            raise ValueError("At least one of runtime or sandbox must be provided")
         if (
             isinstance(rate_limit_rps, bool)
             or not isinstance(rate_limit_rps, (int, float))
@@ -323,7 +317,6 @@ class MCPServer:
             # An empty token would silently disable auth.
             raise ValueError("bearer_token must be non-empty (or None to disable auth)")
 
-        self.runtime = runtime
         self.sandbox = sandbox
         self.bearer_token = bearer_token
         # Authenticated calls are limited by both source IP and token prefix;
@@ -349,23 +342,8 @@ class MCPServer:
         )
         self._allowed_origins = frozenset(o.rstrip("/").lower() for o in allowed_origins)
 
-        # Build merged tool schemas and handler routing
-        self._tool_schemas: list[dict] = []
-        self._chat_handlers: dict = {}
-        self._sandbox_handlers: dict = {}
-
-        if runtime is not None:
-            self._tool_schemas.extend(TOOL_SCHEMAS)
-            self._chat_handlers = TOOL_HANDLERS
-
-        if sandbox is not None:
-            from operator_core.mcp.sandbox import (
-                SANDBOX_TOOL_HANDLERS,
-                SANDBOX_TOOL_SCHEMAS,
-            )
-
-            self._tool_schemas.extend(SANDBOX_TOOL_SCHEMAS)
-            self._sandbox_handlers = SANDBOX_TOOL_HANDLERS
+        self._tool_schemas: list[dict] = list(SANDBOX_TOOL_SCHEMAS)
+        self._sandbox_handlers: dict = SANDBOX_TOOL_HANDLERS
 
     def create_app(self) -> Starlette:
         """Create the Starlette ASGI application."""
@@ -381,29 +359,18 @@ class MCPServer:
             finally:
                 cleanup_error = None
                 cancelled = False
-                if self.sandbox is not None:
-                    cleanup_result, exc, was_cancelled = await await_cleanup(
-                        asyncio.to_thread(self.sandbox.close)
+                cleanup_result, exc, was_cancelled = await await_cleanup(
+                    asyncio.to_thread(self.sandbox.close)
+                )
+                cancelled |= was_cancelled
+                if exc is not None:
+                    cleanup_error = RuntimeError(
+                        f"MCP shutdown sandbox cleanup raised {type(exc).__name__}"
                     )
-                    cancelled |= was_cancelled
-                    if exc is not None:
-                        cleanup_error = RuntimeError(
-                            "MCP shutdown sandbox cleanup raised "
-                            f"{type(exc).__name__}"
-                        )
-                    elif exc is None and cleanup_result is not True:
-                        cleanup_error = RuntimeError(
-                            "MCP shutdown could not confirm sandbox container removal"
-                        )
-
-                if self.runtime is not None:
-                    _, exc, was_cancelled = await await_cleanup(self.runtime.close())
-                    cancelled |= was_cancelled
-                    if exc is not None:
-                        if cleanup_error is None:
-                            cleanup_error = RuntimeError(
-                                f"MCP shutdown runtime cleanup raised {type(exc).__name__}"
-                            )
+                elif cleanup_result is not True:
+                    cleanup_error = RuntimeError(
+                        "MCP shutdown could not confirm sandbox container removal"
+                    )
 
                 if cancelled:
                     raise asyncio.CancelledError
@@ -596,20 +563,14 @@ class MCPServer:
                 "Invalid params: name must be a string and arguments an object",
             )
 
-        # Route to sandbox or chat handler
-        if tool_name in self._sandbox_handlers:
-            handler = self._sandbox_handlers[tool_name]
-            context = self.sandbox
-        elif tool_name in self._chat_handlers:
-            handler = self._chat_handlers[tool_name]
-            context = self.runtime
-        else:
+        handler = self._sandbox_handlers.get(tool_name)
+        if handler is None:
             return self._jsonrpc_error(
                 req_id, -32602, f"Unknown tool: {tool_name[:128]!r}"
             )
 
         try:
-            result = await handler(context, arguments)
+            result = await handler(self.sandbox, arguments)
         except Exception as exc:
             logger.error(
                 "Tool call failed: name=%s error_type=%s",
