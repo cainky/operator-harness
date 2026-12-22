@@ -80,39 +80,3 @@ class TestWindowsAbsToWSL:
 
         with pytest.raises(WSLPathError):
             windows_abs_to_wsl("Z:\\NonExistent\\Path\\That\\Cannot\\Exist", None)
-
-
-class TestWSLToWindowsAbs:
-    """Test WSL to Windows path translation."""
-
-    def test_translates_linux_filesystem_path(self, wsl_available):
-        from pathlib import PureWindowsPath
-
-        from operator_core.runners.wslpath import wsl_to_windows_abs
-
-        result = wsl_to_windows_abs("/tmp")
-        assert PureWindowsPath(result).is_absolute()
-        assert result.lower().startswith("\\\\wsl")
-
-    def test_translates_mnt_path(self, wsl_available):
-        """Test translating a /mnt/c path back to Windows."""
-        from operator_core.runners.wslpath import wsl_to_windows_abs
-
-        result = wsl_to_windows_abs("/mnt/c/Windows", None)
-
-        # Should be a Windows path
-        assert len(result) >= 2 and result[1] == ":", f"Expected Windows path, got: {result}"
-        assert "Windows" in result or "windows" in result.lower()
-
-    def test_round_trip(self, wsl_available, temp_workspace):
-        """Test round-trip translation."""
-        from operator_core.runners.wslpath import windows_abs_to_wsl, wsl_to_windows_abs
-
-        original = str(temp_workspace.resolve())
-
-        # Windows -> WSL -> Windows
-        wsl_path = windows_abs_to_wsl(original, None)
-        back = wsl_to_windows_abs(wsl_path, None)
-
-        # Normalize for comparison (case-insensitive on Windows)
-        assert original.lower() == back.lower(), f"Round trip failed: {original} -> {wsl_path} -> {back}"

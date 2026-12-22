@@ -316,30 +316,6 @@ class SensitivePathChecker:
             return False  # outside the workspace: the path jail's job
         return self.is_sensitive(rel)
 
-    def filter_entries(self, names: list[str], parent_rel: str = "") -> list[str]:
-        """Filter a list of filenames, removing sensitive ones.
-
-        Used by list_dir to hide sensitive entries from directory listings.
-
-        Args:
-            names: List of entry names (just the filename, not full path).
-            parent_rel: The relative path of the parent directory
-                        (empty string for workspace root).
-
-        Returns:
-            Filtered list with sensitive entries removed.
-        """
-        result = []
-        for name in names:
-            if parent_rel:
-                full_rel = f"{parent_rel}/{name}"
-            else:
-                full_rel = name
-            if not self.is_sensitive(full_rel):
-                result.append(name)
-        return result
-
-    @property
     def patterns(self) -> list[str]:
         """Return the full list of active patterns (for diagnostics)."""
         return list(self._patterns)

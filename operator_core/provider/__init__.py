@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import json
-import logging
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
 from operator_core._json_values import validate_json_values
-
-logger = logging.getLogger(__name__)
 
 
 class FinishReason(str, Enum):
@@ -149,7 +146,7 @@ class LLMProvider(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# Provider key normalization
+# Known providers
 # ---------------------------------------------------------------------------
 
 # Canonical provider names. Aliases map to these.
@@ -179,48 +176,6 @@ _PROVIDER_ALIASES: dict[str, str] = {
     "lm-studio": "lmstudio",
     "lm_studio": "lmstudio",
 }
-
-_warned_keys: set[str] = set()
-
-
-def normalize_provider_key(spec: str, default: str = "ollama") -> str:
-    """Extract and canonicalize the provider key from a model spec.
-
-    Args:
-        spec: Model spec like "ollama/qwen2.5-coder:14b" or "gpt-4o".
-        default: Fallback when spec has no provider prefix.
-
-    Returns:
-        Canonical provider key (e.g. "ollama", "openai", "anthropic").
-    """
-    spec = spec.strip()
-    if "/" in spec:
-        raw = spec.split("/", 1)[0]
-    elif spec.lower().startswith("claude"):
-        return "anthropic"  # the factory routes bare claude* names to Anthropic
-    else:
-        return default
-
-    key = raw.strip().lower()
-
-    # Check alias table first
-    if key in _PROVIDER_ALIASES:
-        return _PROVIDER_ALIASES[key]
-
-    # Known canonical
-    if key in CANONICAL_PROVIDERS:
-        return key
-
-    # Unknown — log once at WARN, still track under this key
-    if key not in _warned_keys:
-        _warned_keys.add(key)
-        logger.warning(
-            "Unknown provider key %r from spec %r — "
-            "budget tracking will use this key as-is",
-            key,
-            spec,
-        )
-    return key
 
 
 def normalize_finish_reason(raw: str | None) -> FinishReason:
@@ -345,7 +300,6 @@ __all__ = [
     "ToolSchema",
     "Usage",
     "normalize_finish_reason",
-    "normalize_provider_key",
     "parse_legacy_function_call",
     "parse_tool_calls",
 ]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from functools import lru_cache
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import PureWindowsPath
 
 from operator_core import _subproc
 
@@ -55,27 +55,6 @@ def windows_abs_to_wsl(path_str: str, distro: str | None = None) -> str:
         raise WSLPathError("Windows path must be absolute")
     out = _translate(path_str.replace("\\", "/"), "-u", distro)
     if not out.startswith("/"):
-        raise WSLPathError(f"Unexpected wslpath output: {out}")
-    return out
-
-
-def wsl_to_windows_abs(wsl_path: str, distro: str | None = None) -> str:
-    """Convert a WSL path to Windows absolute path.
-
-    Args:
-        wsl_path: WSL absolute path (e.g., "/mnt/c/Users/foo")
-        distro: WSL distro name, or None for default
-
-    Returns:
-        Windows absolute path (e.g., "C:\\Users\\foo")
-
-    Raises:
-        WSLPathError: If translation fails
-    """
-    if not PurePosixPath(wsl_path).is_absolute():
-        raise WSLPathError("WSL path must be absolute")
-    out = _translate(wsl_path, "-w", distro)
-    if not PureWindowsPath(out).is_absolute():
         raise WSLPathError(f"Unexpected wslpath output: {out}")
     return out
 

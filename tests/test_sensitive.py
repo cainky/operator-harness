@@ -210,24 +210,6 @@ class TestOperatorignore:
         assert checker.is_sensitive("db.secret")
 
 
-class TestFilterEntries:
-    """filter_entries hides sensitive names in directory listings."""
-
-    def test_filters_sensitive(self, checker: SensitivePathChecker):
-        names = [".env", "src", "README.md", "server.pem"]
-        result = checker.filter_entries(names)
-        assert ".env" not in result
-        assert "server.pem" not in result
-        assert "src" in result
-        assert "README.md" in result
-
-    def test_filters_with_parent(self, checker: SensitivePathChecker):
-        names = ["config", "credentials"]
-        result = checker.filter_entries(names, parent_rel=".git")
-        assert "config" not in result  # .git/config is sensitive
-        assert "credentials" not in result  # .git/credentials is sensitive
-
-
 # ---------------------------------------------------------------------------
 # Integration with filesystem tools
 # ---------------------------------------------------------------------------

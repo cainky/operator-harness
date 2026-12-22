@@ -292,8 +292,6 @@ All host-side I/O is path-jailed. All responses include structured `data` alongs
 - Anthropic API (Claude)
 - Text-tool fallback for small models (strict + gated)
 
-Provider keys normalized and canonicalized.
-
 ---
 
 ## Core API Version Contract

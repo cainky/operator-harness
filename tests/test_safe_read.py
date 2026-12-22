@@ -6,15 +6,9 @@ import asyncio
 import os
 import sys
 import threading
-from pathlib import Path
 
 import pytest
 
-from operator_core.tools._safe_read import (
-    FileTooLargeError,
-    NotRegularFileError,
-    read_regular_file,
-)
 from operator_core.tools.filesystem import apply_patch, read_file
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="FIFOs/O_NOFOLLOW are POSIX")
@@ -37,44 +31,6 @@ def _run_with_deadline(fn, seconds=5.0):
     if "error" in box:
         raise box["error"]
     return box["value"]
-
-
-def test_regular_file_round_trip(tmp_path):
-    f = tmp_path / "a.txt"
-    f.write_bytes(b"hello")
-    assert read_regular_file(f, 10) == b"hello"
-
-
-def test_oversized_file_refused_from_metadata(tmp_path):
-    f = tmp_path / "big.bin"
-    with open(f, "wb") as fh:
-        fh.truncate(50 * 1024 * 1024)  # sparse: cheap to create, 50 MiB long
-    with pytest.raises(FileTooLargeError) as exc:
-        read_regular_file(f, 1024)
-    assert exc.value.size == 50 * 1024 * 1024
-
-
-def test_directory_refused(tmp_path):
-    with pytest.raises(OSError):
-        read_regular_file(tmp_path, 10)
-
-
-@posix_only
-def test_fifo_refused_without_blocking(tmp_path):
-    fifo = tmp_path / "pipe"
-    os.mkfifo(fifo)
-    with pytest.raises(NotRegularFileError):
-        _run_with_deadline(lambda: read_regular_file(fifo, 10))
-
-
-@posix_only
-def test_symlink_refused(tmp_path):
-    target = tmp_path / "real.txt"
-    target.write_text("x")
-    link = tmp_path / "link.txt"
-    link.symlink_to(target)
-    with pytest.raises(NotRegularFileError):
-        read_regular_file(link, 10)
 
 
 @posix_only
@@ -154,8 +110,3 @@ def test_sandbox_patch_on_fifo_does_not_hang(tmp_path):
     r = _run_with_deadline(lambda: asyncio.run(
         handle_sandbox_patch(sb, {"path": "pipe", "old_text": "a", "new_text": "b"})))
     assert r["isError"]
-
-
-def test_missing_file_is_oserror(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        read_regular_file(Path(tmp_path / "nope"), 10)

@@ -10,7 +10,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from operator_core.mcp.server import MCPServer
-from operator_core.provider import normalize_provider_key, parse_tool_calls
+from operator_core.provider import parse_tool_calls
 from operator_core.provider.factory import create_provider
 from operator_core.provider.openai_compat import OpenAICompatProvider
 from operator_core.provider.text_tool_fallback import parse_tool_call_from_text
@@ -67,15 +67,14 @@ class TestMcpServerEnvelope:
 
 
 class TestProviderRouting:
-    @pytest.mark.parametrize("spec,key,cls_name", [
-        ("claude-3-5-sonnet", "anthropic", "AnthropicProvider"),
-        ("claude/x", "anthropic", "AnthropicProvider"),
-        (" anthropic/x", "anthropic", "AnthropicProvider"),
-        ("qwen2.5-coder:14b", "ollama", "OpenAICompatProvider"),
+    @pytest.mark.parametrize("spec,cls_name", [
+        ("claude-3-5-sonnet", "AnthropicProvider"),
+        ("claude/x", "AnthropicProvider"),
+        (" anthropic/x", "AnthropicProvider"),
+        ("qwen2.5-coder:14b", "OpenAICompatProvider"),
     ])
-    def test_budget_key_matches_routed_provider(self, spec, key, cls_name):
+    def test_spec_routes_to_expected_provider(self, spec, cls_name):
         provider, _ = create_provider(spec)
-        assert normalize_provider_key(spec) == key
         assert type(provider).__name__ == cls_name
         assert cls_name != "OpenAICompatProvider" or isinstance(provider, OpenAICompatProvider)
 
