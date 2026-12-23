@@ -61,6 +61,8 @@ def test_hard_deny_survives_exe_suffix_and_wrappers(argv):
     ["pytest", "-k", "su"],
     ["pytest", "-x", "-q"], ["python", "script.py", "su"], ["python", "script.py"],
     ["npm", "test"], ["cargo", "build"],
+    # Letters after a value-taking option are its value, not a -c or -m switch.
+    ["python", "-Wmodule", "script.py"], ["python", "-Ximporttime", "script.py"],
 ])
 def test_ordinary_commands_stay_allowed(argv):
     assert classify_command(argv).category == C.ALLOWLISTED

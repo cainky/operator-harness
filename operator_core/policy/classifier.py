@@ -362,12 +362,38 @@ def _git_ref_listing(args: list[str], *, branch: bool) -> bool:
     return listing or not has_name
 
 
+# Subcommands that always run code a repository or remote can choose.
+_GIT_CONFIGURED_CODE = {
+    # Repository-local core.fsmonitor is an executable hook invoked by status.
+    "status": "git_status_executes_configured_fsmonitor",
+    # Repository-local diff.external and textconv drivers are executable.
+    "diff": "git_diff_executes_configured_driver",
+    # .gitattributes plus local filter.* config can execute clean/smudge filters.
+    "add": "git_add_executes_configured_filter",
+    "checkout": "git_checkout_executes_configured_filter",
+    "stash": "git_stash_executes_configured_filter",
+    # An untrusted checkout can select filters from the caller's global config.
+    "clone": "git_clone_executes_configured_filter",
+    # log.showSignature can make either command invoke the configured verifier.
+    "log": "git_log_show_may_run_configured_signature_verifier",
+    "show": "git_log_show_may_run_configured_signature_verifier",
+    # Custom merge drivers and merge hooks are repository-controlled code.
+    "merge": "git_merge_executes_configured_driver_or_hook",
+    # Pull delegates to fetch and merge/rebase, which can invoke configured helpers.
+    "pull": "git_pull_executes_configured_helper_or_hook",
+    # The configured remote URL can use ext:: or another external helper.
+    "fetch": "git_fetch_executes_configured_remote_helper",
+    # Pre-rebase and post-rewrite hooks are executable repository configuration.
+    "rebase": "git_rebase_executes_configured_hook",
+    # A repository controls core.editor and commit hooks.
+    "commit": "git_commit_executes_configured_code",
+}
+
+
 def _check_git(argv: list[str]) -> list[str]:
     """Dangerous git usage: remote writes, history rewrites, and config execution."""
     reasons: list[str] = []
     global_opts, sub, args = _split_git(argv)
-    args_lower = [a.lower() for a in args]
-    letters = "".join(_short_letters(a) for a in args)
 
     if any(g in ("-c", "--config-env") or g.startswith(("--config-env=", "--exec-path"))
            for g in global_opts):
@@ -375,137 +401,111 @@ def _check_git(argv: list[str]) -> list[str]:
     if sub and sub not in SAFE_GIT_SUBCOMMANDS:
         # Unknown subcommands may resolve to configured `!` shell aliases.
         reasons.append("git_unreviewed_subcommand")
-    if any(re.match(r"^[a-z][a-z0-9+.-]*::", arg) for arg in args_lower):
+    if any(re.match(r"^[a-z][a-z0-9+.-]*::", arg.lower()) for arg in args):
         reasons.append("git_external_remote_helper")
-
-    if sub == "status":
-        # Repository-local core.fsmonitor is an executable hook invoked by status.
-        reasons.append("git_status_executes_configured_fsmonitor")
-    if sub == "diff":
-        # Repository-local diff.external and textconv drivers are executable.
-        reasons.append("git_diff_executes_configured_driver")
-    if sub == "add":
-        # .gitattributes plus local filter.* config can execute clean filters.
-        reasons.append("git_add_executes_configured_filter")
-    if sub == "checkout":
-        # .gitattributes plus local filter.* config can execute smudge filters.
-        reasons.append("git_checkout_executes_configured_filter")
-    if sub == "clone":
-        # An untrusted checkout can select filters from the caller's global config.
-        reasons.append("git_clone_executes_configured_filter")
-    if sub in {"log", "show"}:
-        # log.showSignature can make either command invoke the configured verifier.
-        reasons.append("git_log_show_may_run_configured_signature_verifier")
-    if sub == "merge":
-        # Custom merge drivers and merge hooks are repository-controlled code.
-        reasons.append("git_merge_executes_configured_driver_or_hook")
-    if sub == "pull":
-        # Pull delegates to fetch and merge/rebase, which can invoke configured helpers.
-        reasons.append("git_pull_executes_configured_helper_or_hook")
-    if sub == "fetch":
-        # The configured remote URL can use ext:: or another external helper.
-        reasons.append("git_fetch_executes_configured_remote_helper")
-    if sub == "rebase":
-        # Pre-rebase and post-rewrite hooks are executable repository configuration.
-        reasons.append("git_rebase_executes_configured_hook")
-    if sub == "stash":
-        # Stash push/pop passes worktree content through configured clean/smudge filters.
-        reasons.append("git_stash_executes_configured_filter")
-    if sub == "tag" and any(
-        arg in {"-s", "--sign", "-u"}
-        or arg in {"-v", "--verify"}
-        or arg.startswith("--local-user=")
-        or (arg.startswith("-u") and len(arg) > 2)
-        for arg in args_lower
-    ):
-        reasons.append("git_tag_executes_configured_signer_or_verifier")
-    elif sub == "tag":
-        tag_actions = {"-a", "--annotate", "-d", "--delete", "-f", "--force", "-m", "--message", "--file"}
-        tag_mutation = any(
-            arg in tag_actions or arg.startswith(("--message=", "--file=", "-m", "-f"))
-            for arg in args_lower
-        )
-        if tag_mutation or not _git_ref_listing(args_lower, branch=False):
-            # Creation/deletion can invoke gpg.program or reference-transaction hooks.
-            reasons.append("git_tag_updates_refs_or_signs")
-    if sub in {"show", "log", "blame"} and any(
-        arg in {"--ext-diff", "--textconv"} for arg in args_lower
-    ):
-        # These options enable repository-configured external diff/textconv drivers.
-        reasons.append("git_output_executes_configured_diff_driver")
-    elif sub == "push":
-        # A non-force push still mutates a remote repository and can trigger
-        # releases/workflows. Require confirmation for every remote write.
-        reasons.append("git_push")
-        if (
-            "f" in letters
-            or "d" in letters
-            or any(a.startswith(("--force", "--delete", "--mirror", "--prune")) for a in args_lower)
-            or any(a.startswith(("+", ":")) for a in args)
-        ):
-            reasons.append("git_push_force")
-    if sub == "commit":
-        # A repository controls core.editor and commit hooks. Even a plain
-        # commit can therefore execute workspace-supplied code.
-        reasons.append("git_commit_executes_configured_code")
-    elif sub == "reset":
-        if "--hard" in args_lower:
-            reasons.append("git_reset_hard")
-    elif sub == "clean":
-        if "f" in letters or any(a.startswith("--force") for a in args_lower):
-            reasons.append("git_clean_force")
-    elif sub == "rebase":
-        if "x" in letters or any(a.startswith("--exec") for a in args_lower):
-            reasons.append("git_exec_option")
-    elif sub == "config":
-        first = next((arg for arg in args_lower if arg not in _GIT_CONFIG_DISPLAY_OPTIONS), "")
-        if first not in _GIT_READ_ONLY_CONFIG:
-            reasons.append("git_config_write")
-    elif sub in ("fetch", "pull", "clone", "ls-remote"):
-        if any(a.startswith(("--upload-pack", "--receive-pack", "--exec")) for a in args_lower):
-            reasons.append("git_exec_option")
-    elif sub == "branch":
-        if "D" in letters or any(a.startswith(("--delete", "--force")) for a in args_lower):
-            reasons.append("git_branch_delete")
-    elif sub == "checkout":
-        if "f" in letters or any(a.startswith("--force") for a in args_lower):
-            reasons.append("git_checkout_force")
-    if sub == "branch":
-        branch_actions = {"-d", "--delete", "-m", "--move", "-c", "--copy", "-f", "--force",
-                          "-u", "--set-upstream-to", "--unset-upstream", "--edit-description"}
-        branch_mutation = any(
-            arg in branch_actions or arg.startswith(("--set-upstream-to=", "-u"))
-            for arg in args_lower
-        )
-        if branch_mutation or not _git_ref_listing(args_lower, branch=True):
-            # Branch changes can update configuration or invoke reference hooks.
-            reasons.append("git_branch_updates_refs")
-    if sub == "reflog" and args_lower and args_lower[0] in {"expire", "delete", "drop"}:
-        reasons.append("git_reflog_updates_refs")
-    if sub == "remote":
-        remote_args = [arg for arg in args_lower if arg not in {"-v", "--verbose"}]
-        action = remote_args[0] if remote_args else ""
-        if action in {"add", "rename", "remove", "rm", "set-head", "set-branches", "set-url"}:
-            reasons.append("git_remote_changes_configuration")
-        elif action == "show" and "-n" not in remote_args and "--no-query" not in remote_args:
-            reasons.append("git_remote_show_queries_remote")
-        elif action == "update" or (action == "prune" and "-n" not in remote_args and "--dry-run" not in remote_args):
-            reasons.append("git_remote_updates_or_prunes_refs")
+    if sub in _GIT_CONFIGURED_CODE:
+        reasons.append(_GIT_CONFIGURED_CODE[sub])
+    if sub in {"tag", "branch", "remote", "reflog"}:
+        reasons.extend(_check_git_refs(sub, args))
+    else:
+        reasons.extend(_check_git_options(sub, args))
     return reasons
 
 
-def _check_dangerous_patterns(argv: list[str], positions: dict[int, int]) -> list[str]:
-    """Check for dangerous command patterns. Returns list of reason codes."""
-    reasons: list[str] = []
-    if len(argv) < 1:
-        return reasons
-
-    exe = _base_exe(argv[0])
-    args = argv[1:]
-    args_lower = [arg.lower() for arg in args]
+def _check_git_options(sub: str, args: list[str]) -> list[str]:
+    """Options that make a git subcommand destructive or able to run a program."""
+    args_lower = [a.lower() for a in args]
     letters = "".join(_short_letters(a) for a in args)
-    full_cmd = " ".join(argv).lower()
 
+    def has_option(*prefixes: str) -> bool:
+        return any(a.startswith(prefixes) for a in args_lower)
+
+    if sub == "push":
+        # A non-force push still mutates a remote repository and can trigger
+        # releases/workflows. Require confirmation for every remote write.
+        forced = (
+            "f" in letters
+            or "d" in letters
+            or has_option("--force", "--delete", "--mirror", "--prune")
+            or any(a.startswith(("+", ":")) for a in args)
+        )
+        return ["git_push", "git_push_force"] if forced else ["git_push"]
+    if sub == "config":
+        first = next((arg for arg in args_lower if arg not in _GIT_CONFIG_DISPLAY_OPTIONS), "")
+        return [] if first in _GIT_READ_ONLY_CONFIG else ["git_config_write"]
+    if sub in {"show", "log", "blame"} and ("--ext-diff" in args_lower or "--textconv" in args_lower):
+        # These options enable repository-configured external diff/textconv drivers.
+        return ["git_output_executes_configured_diff_driver"]
+    if sub == "reset" and "--hard" in args_lower:
+        return ["git_reset_hard"]
+    if sub == "clean" and ("f" in letters or has_option("--force")):
+        return ["git_clean_force"]
+    if sub == "checkout" and ("f" in letters or has_option("--force")):
+        return ["git_checkout_force"]
+    if sub == "rebase" and ("x" in letters or has_option("--exec")):
+        return ["git_exec_option"]
+    if sub in {"fetch", "pull", "clone", "ls-remote"} and has_option(
+        "--upload-pack", "--receive-pack", "--exec"
+    ):
+        return ["git_exec_option"]
+    return []
+
+
+def _check_git_refs(sub: str, args: list[str]) -> list[str]:
+    """Changes to tags, branches, remotes and reflogs; listing them is fine."""
+    args_lower = [a.lower() for a in args]
+    if sub == "tag":
+        if any(arg in {"-s", "--sign", "-v", "--verify"} or arg.startswith(("-u", "--local-user="))
+               for arg in args_lower):
+            return ["git_tag_executes_configured_signer_or_verifier"]
+        tag_actions = {"-a", "--annotate", "-d", "--delete", "--force", "--message", "--file"}
+        mutation = any(
+            arg in tag_actions or arg.startswith(("--message=", "--file=", "-m", "-f"))
+            for arg in args_lower
+        )
+        # Creation/deletion can invoke gpg.program or reference-transaction hooks.
+        updates = mutation or not _git_ref_listing(args_lower, branch=False)
+        return ["git_tag_updates_refs_or_signs"] if updates else []
+    if sub == "branch":
+        reasons = []
+        if "D" in "".join(_short_letters(a) for a in args) or any(
+            a.startswith(("--delete", "--force")) for a in args_lower
+        ):
+            reasons.append("git_branch_delete")
+        branch_actions = {"-d", "--delete", "-m", "--move", "-c", "--copy", "-f", "--force",
+                          "--set-upstream-to", "--unset-upstream", "--edit-description"}
+        mutation = any(
+            arg in branch_actions or arg.startswith(("--set-upstream-to=", "-u"))
+            for arg in args_lower
+        )
+        if mutation or not _git_ref_listing(args_lower, branch=True):
+            # Branch changes can update configuration or invoke reference hooks.
+            reasons.append("git_branch_updates_refs")
+        return reasons
+    if sub == "reflog":
+        updates = args_lower[:1] and args_lower[0] in {"expire", "delete", "drop"}
+        return ["git_reflog_updates_refs"] if updates else []
+
+    remote_args = [arg for arg in args_lower if arg not in {"-v", "--verbose"}]
+    action = remote_args[0] if remote_args else ""
+    if action in {"add", "rename", "remove", "rm", "set-head", "set-branches", "set-url"}:
+        return ["git_remote_changes_configuration"]
+    if action == "show" and "-n" not in remote_args and "--no-query" not in remote_args:
+        return ["git_remote_show_queries_remote"]
+    if action == "update" or (
+        action == "prune" and "-n" not in remote_args and "--dry-run" not in remote_args
+    ):
+        return ["git_remote_updates_or_prunes_refs"]
+    return []
+
+
+def _only_help(args: list[str]) -> bool:
+    return all(arg.lower() in _HELP_VERSION_ARGS for arg in args)
+
+
+def _check_language_tools(exe: str, args: list[str]) -> list[str]:
+    """Language tools that run code found in the workspace or a package."""
+    reasons: list[str] = []
     if _interpreter_key(exe) == "python":
         if any(
             arg == "-m" and index + 1 < len(args) and args[index + 1].lower() == "site"
@@ -519,14 +519,14 @@ def _check_dangerous_patterns(argv: list[str], positions: dict[int, int]) -> lis
         arg.lower().split("=", 1)[0].lstrip("-") in {
             "onload-script", "npm_config_onload_script", "npm-config-onload-script",
         } or "npm_config_onload_script" in arg.lower()
-        for arg in argv[1:]
+        for arg in args
     ):
         # CLI config outranks the forced false environment value; env wrappers can
         # also set, unset, or otherwise alter the key before starting legacy npm.
         reasons.append("npm_onload_hook_override")
 
     if exe == "mypy" and args and not all(
-        arg in {"--help", "-h", "--version"} for arg in args_lower
+        arg.lower() in {"--help", "-h", "--version"} for arg in args
     ):
         # Mypy imports repository-configured Python plugins while checking sources.
         reasons.append("mypy_configured_plugin_execution")
@@ -547,211 +547,225 @@ def _check_dangerous_patterns(argv: list[str], positions: dict[int, int]) -> lis
             for arg in cargo_install_args
         ):
             reasons.append("cargo_install_builds_package_code")
+    return reasons
 
-    # Ephemeral package runners can download and immediately execute an arbitrary
-    # package. An unfamiliar package binary is otherwise only UNKNOWN, which YOLO
-    # permits, so classify the runner itself as dangerous.
+
+def _runs_ephemeral_package(exe: str, args: list[str]) -> bool:
+    """Whether a package runner downloads and immediately executes a package.
+
+    An unfamiliar package binary is otherwise only UNKNOWN, which YOLO permits,
+    so the runner itself is classified as dangerous.
+    """
     if exe in {"npx", "uvx", "pnpx", "pnx"}:
-        if args and not all(arg.lower() in _HELP_VERSION_ARGS for arg in args):
-            reasons.append("ephemeral_package_runner_executes_package_code")
+        package_args = args
     elif exe == "pipx":
-        pipx_sub, pipx_index = _first_subcommand(args, frozenset())
-        pipx_run_args = args[pipx_index + 1:]
-        if pipx_sub == "run" and pipx_run_args and not all(
-            arg.lower() in _HELP_VERSION_ARGS for arg in pipx_run_args
-        ):
-            reasons.append("ephemeral_package_runner_executes_package_code")
+        sub, index = _first_subcommand(args, frozenset())
+        package_args = args[index + 1:] if sub == "run" else []
     elif exe == "uv":
-        uv_sub, uv_index = _first_subcommand(args, _UV_RUN_VALUE_OPTS)
-        if uv_sub == "tool" and args[uv_index + 1:uv_index + 2] == ["run"]:
-            uv_run_args = args[uv_index + 2:]
-            if uv_run_args and not all(arg.lower() in _HELP_VERSION_ARGS for arg in uv_run_args):
-                reasons.append("ephemeral_package_runner_executes_package_code")
-        elif uv_sub == "run":
-            uv_run_args = args[uv_index + 1:]
-            uv_targets = _launch_candidates(uv_run_args, _UV_RUN_VALUE_OPTS)
-            if _uv_run_reads_code_from_stdin(uv_run_args) or any(
-                target and target[0].lower().startswith(("http://", "https://"))
-                for target in uv_targets
-            ):
-                reasons.append("uv_remote_or_stdin_script_execution")
+        sub, index = _first_subcommand(args, _UV_RUN_VALUE_OPTS)
+        is_tool_run = sub == "tool" and args[index + 1:index + 2] == ["run"]
+        package_args = args[index + 2:] if is_tool_run else []
     elif exe == "npm":
-        npm_sub, npm_index = _first_subcommand(args, _NPM_SUBCOMMAND_VALUE_OPTS)
-        if npm_sub in {"exec", "x"}:
-            npm_exec_args = args[npm_index + 1:]
-            if npm_exec_args and not all(arg.lower() in _HELP_VERSION_ARGS for arg in npm_exec_args):
-                reasons.append("ephemeral_package_runner_executes_package_code")
+        sub, index = _first_subcommand(args, _NPM_SUBCOMMAND_VALUE_OPTS)
+        package_args = args[index + 1:] if sub in {"exec", "x"} else []
     elif exe in {"yarn", "pnpm"}:
         sub, index = _package_manager_subcommand(exe, args)
-        launch_args = args[index + 1:]
-        if sub in {"dlx", "exec", "create"} and launch_args and not all(
-            arg.lower() in _HELP_VERSION_ARGS for arg in launch_args
-        ):
-            reasons.append("ephemeral_package_runner_executes_package_code")
+        package_args = args[index + 1:] if sub in {"dlx", "exec", "create"} else []
+    else:
+        return False
+    return not _only_help(package_args)
+
+
+def _uv_runs_remote_or_stdin_script(args: list[str]) -> bool:
+    sub, index = _first_subcommand(args, _UV_RUN_VALUE_OPTS)
+    if sub != "run":
+        return False
+    run_args = args[index + 1:]
+    return _uv_run_reads_code_from_stdin(run_args) or any(
+        target and target[0].lower().startswith(("http://", "https://"))
+        for target in _launch_candidates(run_args, _UV_RUN_VALUE_OPTS)
+    )
+
+
+def _check_recursive_delete(argv: list[str]) -> list[str]:
+    reasons: list[str] = []
+    exe = _base_exe(argv[0])
+    args_lower = [arg.lower() for arg in argv[1:]]
+    letters = "".join(_short_letters(a) for a in argv[1:])
+    full_cmd = " ".join(argv).lower()
 
     # rm -rf, rm -fr, rm -r -f, rm --recursive ...
-    if exe == "rm":
-        recursive = "r" in letters.lower() or "--recursive" in args_lower
-        force = "f" in letters or "--force" in args_lower
-        if "--recursive" in args_lower or (recursive and force):
-            reasons.append("rm_recursive_force")
-
+    if exe == "rm" and (
+        "--recursive" in args_lower
+        or ("r" in letters.lower() and ("f" in letters or "--force" in args_lower))
+    ):
+        reasons.append("rm_recursive_force")
     # Windows del /s /q (also glued: del /s/q), rmdir /s
     win_switches = {seg for a in args_lower if a.startswith("/") for seg in a.split("/")[1:]}
     if exe == "del" and win_switches & {"s", "q"}:
         reasons.append("del_recursive")
     if exe in ("rmdir", "rd") and "s" in win_switches:
         reasons.append("rmdir_recursive")
+    if "remove-item" in full_cmd and "-recurse" in full_cmd and "-force" in full_cmd:
+        reasons.append("remove_item_recursive_force")
+    return reasons
 
-    if exe == "remove-item" or "remove-item" in full_cmd:
-        if "-recurse" in full_cmd and "-force" in full_cmd:
-            reasons.append("remove_item_recursive_force")
 
-    if exe == "git":
-        reasons.extend(_check_git(argv))
+# Tools that launch other code only when given one of these switches.
+_EXECUTION_SWITCHES = {
+    "pcalua": "-a",
+    "scriptrunner": "-appvscript",
+    "atbroker": "/start",
+    "msconfig": "-5",
+    # BITS can launch a configured program when the job completes or enters a
+    # state. Flag only the command-setting operation; queries and help stay usable.
+    "bitsadmin": "/setnotifycmdline",
+}
+# Desktop launchers and the first arguments that open a target with its handler.
+_FILE_OPEN_ACTIONS = {
+    "gio": frozenset({"open"}),
+    **dict.fromkeys(("kioclient", "kioclient5", "kioclient6", "kfmclient"),
+                    frozenset({"exec", "openurl", "newtab"})),
+}
 
-    reasons.extend(_check_cargo_external_subcommand(argv))
-    reasons.extend(_check_docker_runtime(argv))
-    reasons.extend(_check_registry_mutations(argv))
+
+def _check_execution_hosts(exe: str, args: list[str]) -> list[str]:
+    """Programs whose purpose is to launch other code, files or builds."""
+    reasons: list[str] = []
+    args_lower = [arg.lower() for arg in args]
+    first = args_lower[0] if args_lower else None
 
     regasm_regfile_only = exe == "regasm" and any(
-        arg.lower() == "/regfile" or arg.lower().startswith("/regfile:") for arg in args
+        arg == "/regfile" or arg.startswith("/regfile:") for arg in args_lower
     )
     wt_help_only = exe == "wt" and bool(args) and all(
-        arg.lower() in _HELP_VERSION_ARGS or arg.lower() == "/?" for arg in args
+        arg in _HELP_VERSION_ARGS or arg == "/?" for arg in args_lower
     )
     if exe in CODE_EXECUTION_HOSTS and not regasm_regfile_only and not wt_help_only:
         reasons.append("code_execution_host")
-    if exe == "pcalua" and any(arg.lower() == "-a" for arg in args):
+    if (
+        _EXECUTION_SWITCHES.get(exe) in args_lower
+        or (exe == "control" and any(arg.rstrip(" .").endswith(".cpl") for arg in args_lower))
+        or (exe == "xwizard" and first == "runwizard")
+    ):
         reasons.append("code_execution_host")
-    if exe == "control" and any(arg.lower().rstrip(" .").endswith(".cpl") for arg in args):
-        reasons.append("code_execution_host")
-    if exe == "gio" and args and args[0].lower() == "open":
-        reasons.append("file_association_execution")
-    if exe == "scriptrunner" and any(arg.lower() == "-appvscript" for arg in args):
-        reasons.append("code_execution_host")
-    if exe in {"kioclient", "kioclient5", "kioclient6", "kfmclient"} and args:
-        if args[0].lower() in {"exec", "openurl", "newtab"}:
-            reasons.append("file_association_execution")
-    if exe == "dex" and any(
-        arg.lower() == "-a" or arg.lower().endswith(".desktop") for arg in args
+    if first in _FILE_OPEN_ACTIONS.get(exe, ()) or (
+        exe == "dex" and any(arg == "-a" or arg.endswith(".desktop") for arg in args_lower)
     ):
         reasons.append("file_association_execution")
     if exe in PROJECT_BUILD_HOSTS:
         reasons.append("project_build_execution")
-    # forfiles executes its /C command through cmd.exe; Microsoft documents the
-    # default command as `cmd /c echo @file`, so any use crosses a shell boundary.
-    if exe == "forfiles":
-        reasons.append("shell_command_execution")
+    return reasons
 
-    # These Windows administration commands can create, reconfigure, or launch
-    # persistent code. Keep read-only query forms available to YOLO mode.
-    if exe == "schtasks" and any(
-        arg.lower().split(":", 1)[0] in _SCHTASKS_MUTATIONS for arg in args
-    ):
-        reasons.append("scheduled_task_execution")
+
+def _check_windows_administration(exe: str, args: list[str]) -> list[str]:
+    """Commands that create, reconfigure or launch persistent code.
+
+    Read-only query forms stay available to YOLO mode.
+    """
+    args_lower = [arg.lower() for arg in args]
+    switches = {arg.split(":", 1)[0] for arg in args_lower}
+    if exe == "schtasks" and switches & _SCHTASKS_MUTATIONS:
+        return ["scheduled_task_execution"]
     if exe == "sc":
-        subcommand_index = 1 if args and args[0].startswith("\\\\") else 0
-        if len(args) > subcommand_index and args[subcommand_index].lower() in _SC_SERVICE_MUTATIONS:
-            reasons.append("service_control_mutation")
-    if exe == "wmic":
-        wmic_words = {arg.lower() for arg in args}
-        if {"process", "call", "create"}.issubset(wmic_words):
-            reasons.append("process_creation")
-    if exe == "msiexec" and any(
-        arg.lower().split(":", 1)[0] in _MSI_EXECUTION_SWITCHES for arg in args
-    ):
-        reasons.append("installer_code_execution")
-    if exe == "appinstaller" and args and not all(
-        arg.lower() in {"/?", "/h", "/help", "--help"} for arg in args
-    ):
-        reasons.append("installer_code_execution")
-    if exe == "atbroker" and any(arg.lower() == "/start" for arg in args):
-        reasons.append("code_execution_host")
-    if exe == "msconfig" and any(arg.lower() == "-5" for arg in args):
-        reasons.append("code_execution_host")
-    if exe == "xwizard" and args and args[0].lower() == "runwizard":
-        reasons.append("code_execution_host")
-    # BITS can launch a configured program when the job completes or enters a
-    # state. Flag only the command-setting operation; queries and help stay usable.
-    if exe == "bitsadmin" and any(arg.lower() == "/setnotifycmdline" for arg in args):
-        reasons.append("code_execution_host")
-    if exe == "odbcconf" and args:
-        help_only = all(arg.lower() in {"/?", "/h", "/help"} for arg in args)
+        # An optional \\server operand precedes the subcommand.
+        subcommand = args_lower[1:2] if args and args[0].startswith("\\\\") else args_lower[:1]
+        if _SC_SERVICE_MUTATIONS.intersection(subcommand):
+            return ["service_control_mutation"]
+    if exe == "wmic" and {"process", "call", "create"}.issubset(args_lower):
+        return ["process_creation"]
+    if exe == "msiexec" and switches & _MSI_EXECUTION_SWITCHES:
+        return ["installer_code_execution"]
+    if exe == "appinstaller" and not {"/?", "/h", "/help", "--help"}.issuperset(args_lower):
+        return ["installer_code_execution"]
+    if exe == "odbcconf":
         has_action = any(
             action in " ".join(args).upper()
             for action in ("REGSVR", "CONFIGDRIVER", "CONFIGDSN", "CONFIGSYSDSN",
                            "INSTALLDRIVER", "INSTALLTRANSLATOR", "SETFILEDSNDIR")
         )
-        response_file = any(
-            arg.lower() == "/f" or arg.lower().startswith("/f:") for arg in args
-        )
-        if not help_only and (has_action or response_file):
-            reasons.append("odbc_driver_or_dll_execution")
+        if has_action or "/f" in switches:
+            return ["odbc_driver_or_dll_execution"]
+    return []
 
+
+def _runs_shell_command(exe: str, args: list[str]) -> bool:
+    """Whether the program passes a command line to a shell."""
+    if exe in SHELL_EXECUTABLES or exe in {
+        "watch",
+        # GNU Parallel accepts a shell command template as one argv token, which the
+        # wrapper scan cannot reliably tokenize.
+        "parallel",
+        # forfiles executes its /C command through cmd.exe; Microsoft documents the
+        # default command as `cmd /c echo @file`.
+        "forfiles",
+    }:
+        return True
+    if exe == "flock":
+        return _flock_uses_shell(args)
+    return exe in _STRING_COMMAND_WRAPPERS and any(
+        a in ("-c", "--command") or a.startswith("--command=") for a in args
+    )
+
+
+def _interpreter_runs_code(key: str, args: list[str]) -> bool:
+    """Whether interpreter arguments run inline code, a script or a module."""
+    # These interpreters take a script/module as an argument. Except for explicit
+    # help/version queries, an argument means code is being run or loaded.
+    if key in _SCRIPT_ARGUMENT_INTERPRETERS and not _only_help(args):
+        return True
+    # Deno's eval/repl are subcommands, not interpreter option flags.
+    if key == "deno" and args and args[0].lower() in {"eval", "repl"}:
+        return True
+    flag_letters, value_letters, long_flags = _INTERPRETER_RULES.get(key, ("", "", frozenset()))
+    for arg in args:
+        if arg.lower().split("=", 1)[0] in long_flags:
+            return True
+        for letter in _short_letters(arg):
+            if letter in flag_letters:
+                return True
+            if letter in value_letters:
+                break  # remaining characters are this option's value
+    return False
+
+
+def _check_dangerous_patterns(argv: list[str], positions: dict[int, int]) -> list[str]:
+    """Check for dangerous command patterns. Returns list of reason codes."""
+    if not argv:
+        return []
+    exe = _base_exe(argv[0])
+    args = argv[1:]
+
+    reasons = _check_language_tools(exe, args)
+    if _runs_ephemeral_package(exe, args):
+        reasons.append("ephemeral_package_runner_executes_package_code")
+    if exe == "uv" and _uv_runs_remote_or_stdin_script(args):
+        reasons.append("uv_remote_or_stdin_script_execution")
+    reasons.extend(_check_recursive_delete(argv))
+    if exe == "git":
+        reasons.extend(_check_git(argv))
+    reasons.extend(_check_cargo_external_subcommand(argv))
+    reasons.extend(_check_docker_runtime(argv))
+    reasons.extend(_check_registry_mutations(argv))
+    reasons.extend(_check_execution_hosts(exe, args))
+    reasons.extend(_check_windows_administration(exe, args))
     # GNU env parses its split-string operand into a command and argv. The command
     # can be hidden inside one token, so the ordinary wrapper-position scan cannot
     # inspect it reliably. Treat the feature itself as a shell payload carrier.
     if exe == "env" and any(
-        arg == "-S" or arg.startswith("-S")
-        or arg == "--split-string" or arg.startswith("--split-string=")
-        for arg in args
+        arg.startswith(("-S", "--split-string=")) or arg == "--split-string" for arg in args
     ):
         reasons.append("env_split_string")
-
-    # Any shell invocation is a payload carrier (bash -lc, cmd /k, pwsh -ec, ...).
-    if exe in SHELL_EXECUTABLES:
-        reasons.append("shell_command_execution")
-    # Tools that run a whole command line given as one string.
-    if exe == "watch" or (exe == "flock" and _flock_uses_shell(args)) or (
-        exe in _STRING_COMMAND_WRAPPERS - {"flock"} and any(
-            a in ("-c", "--command") or a.startswith("--command=") for a in args
-        )
-    ):
-        reasons.append("shell_command_execution")
-    # GNU Parallel accepts a shell command template as one argv token. The current
-    # wrapper scan cannot reliably tokenize that string, so require confirmation for
-    # every invocation instead of letting embedded shell syntax remain UNKNOWN.
-    if exe == "parallel":
+    if _runs_shell_command(exe, args):
         reasons.append("shell_command_execution")
     # A batch file is cmd.exe running a script with the arguments re-parsed by cmd.
     if any(_is_batch_file(argv[i]) for i in positions):
         reasons.append("batch_file_via_cmd")
-
     if exe in NETWORK_TOOLS:
         reasons.append("network_tool")
-
-    # Interpreter switches may execute inline code or run module initialization before
-    # a script. These payloads need confirmation even when the command is allowlisted.
     key = _interpreter_key(exe)
-    if key is not None:
-        flag_letters, value_letters, long_flags = _INTERPRETER_RULES.get(
-            key, ("", "", frozenset())
-        )
-        # These interpreters take a script/module as an argument. Except for explicit
-        # help/version queries, an argument means code is being run or loaded.
-        hit = key in _SCRIPT_ARGUMENT_INTERPRETERS and bool(args) and not all(
-            arg.lower() in _HELP_VERSION_ARGS for arg in args
-        )
-        # Deno's eval/repl are subcommands, not interpreter option flags.
-        if key == "deno" and args and args[0].lower() in {"eval", "repl"}:
-            hit = True
-        for arg in args:
-            low = arg.lower()
-            if any(low == f or low.startswith(f + "=") for f in long_flags):
-                hit = True
-            cluster = _short_letters(arg)
-            for ch in cluster:
-                if ch in flag_letters:
-                    hit = True
-                    break
-                if ch in value_letters:
-                    break
-            if hit:
-                break
-        if hit:
-            reasons.append(f"interpreter_code_execution:{exe}")
-
+    if key is not None and _interpreter_runs_code(key, args):
+        reasons.append(f"interpreter_code_execution:{exe}")
     return reasons
 
 
