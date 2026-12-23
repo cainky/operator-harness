@@ -25,14 +25,6 @@ def wsl_available():
     return True
 
 
-@pytest.fixture
-def temp_workspace(tmp_path):
-    """Create a temporary workspace."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    return workspace
-
-
 class TestWindowsAbsToWSL:
     """Test Windows to WSL path translation."""
 
@@ -60,9 +52,9 @@ class TestWindowsAbsToWSL:
 
     def test_caches_results(self, wsl_available, temp_workspace):
         """Test that path translation results are cached."""
-        from operator_core.runners.wslpath import clear_cache, windows_abs_to_wsl
+        from operator_core.runners.wslpath import windows_abs_to_wsl
 
-        clear_cache()
+        windows_abs_to_wsl.cache_clear()
 
         path_str = str(temp_workspace)
 

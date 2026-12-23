@@ -66,9 +66,16 @@ class _ContainerLease:
         self.claim_id = uuid.uuid4().hex
         self.root = lease_root(self.claim_id)
         self._claim = ContainerClaim.create(self.claim_id)
-        self.heartbeat = self.root / "heartbeat"
+        # Only this directory is mounted. The container may run as another user, or as
+        # root without CAP_DAC_OVERRIDE, so it must be readable by anyone; its 0700
+        # parent keeps it private on the host.
+        self.mount_dir = self.root / "mount"
+        self.heartbeat = self.mount_dir / "heartbeat"
         try:
+            self.mount_dir.mkdir()
+            self.mount_dir.chmod(0o755)
             self.heartbeat.write_text(uuid.uuid4().hex, encoding="ascii")
+            self.heartbeat.chmod(0o644)
             self._stop = threading.Event()
             self._thread = threading.Thread(target=self._beat, daemon=True)
             self._thread.start()
@@ -196,7 +203,6 @@ class DockerRunner:
         self.user = user
 
         self._container_id: str | None = None
-        self._workspace_root: Path | None = None
         self._pending_create = False
         self._client_cleanup_failed = False
         self._lease: _ContainerLease | None = None
@@ -217,8 +223,7 @@ class DockerRunner:
         elif getattr(self, "_lease", None) is not None and not self._cleanup_confirmed():
             raise DockerCleanupError("Could not stop the previous container lease; refusing to continue")
 
-        container_id = self._create_fresh_container(workspace_root)
-        return container_id
+        return self._create_fresh_container(workspace_root)
 
     def _create_fresh_container(self, workspace_root: Path) -> str:
         """Create and start a new container.
@@ -254,7 +259,7 @@ class DockerRunner:
         self._lease = lease
         try:
             lease_mount = (
-                f"{_format_mount_path(lease.root)}:"
+                f"{_format_mount_path(lease.mount_dir)}:"
                 f"{_LEASE_HEARTBEAT_PATH.rsplit('/', 1)[0]}:ro"
             )
             cfg = ContainerConfig(
@@ -287,7 +292,6 @@ class DockerRunner:
             if not isinstance(e, DockerCtlError) or e.may_have_created:
                 self._lease = lease
                 self._container_id = container_name
-                self._workspace_root = workspace_root
                 self._pending_create = True
                 if not self._cleanup_confirmed():
                     raise DockerCleanupError(
@@ -305,7 +309,6 @@ class DockerRunner:
         # fail after the daemon has acted, so dropping the ID here would orphan a
         # container with the workspace bind mount and bypass subsequent cleanup.
         self._container_id = cid
-        self._workspace_root = workspace_root
         self._pending_create = False
         self._lease = lease
         try:
@@ -634,7 +637,6 @@ class DockerRunner:
 
         if removed is True:
             self._container_id = None
-            self._workspace_root = None
             self._pending_create = False
             return self._stop_lease()
         # Stop renewing the lease even if daemon cleanup failed. PID 1 then exits

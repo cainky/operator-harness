@@ -16,6 +16,7 @@ from operator_core.provider import CompletionResult, FinishReason, ToolCall, Usa
 from operator_core.run_log import RunLog
 from operator_core.runners import NativeRunner
 from operator_core.tools.command import CmdResult
+from tests.docker_support import requires_docker
 
 
 def _call(name: str, args: dict[str, Any], cid: str) -> ToolCall:
@@ -1114,16 +1115,14 @@ async def test_engine_cannot_be_reused_after_its_runner_is_closed(ws, log):
         await engine.run("second")
 
 
+@requires_docker
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_engine_retries_real_docker_cleanup_without_publishing(ws, log, monkeypatch):
     import operator_core.runners.docker.runner as docker_runner
     from operator_core.runners.docker import DockerRunner
-    from operator_core.runners.docker.detect import docker_available
 
-    if not docker_available():
-        pytest.skip("Docker daemon unavailable")
-    runner = DockerRunner(allow_root=True)
+    runner = DockerRunner()
     container_id = runner._ensure_container(ws)
     remove = docker_runner.rm_container
     attempts = []
@@ -1145,6 +1144,7 @@ async def test_engine_retries_real_docker_cleanup_without_publishing(ws, log, mo
         runner.close()
 
 
+@requires_docker
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_isolated_real_docker_run_and_readonly_check(ws, log, tmp_path):
@@ -1153,10 +1153,7 @@ async def test_isolated_real_docker_run_and_readonly_check(ws, log, tmp_path):
 
     from operator_core.isolated_workspace import IsolatedWorkspace
     from operator_core.runners.docker import DockerRunner
-    from operator_core.runners.docker.detect import docker_available
 
-    if not docker_available():
-        pytest.skip("Docker daemon unavailable")
     (ws / "original.txt").write_text("original")
     user = "65534:65534" if sys.platform == "win32" or os.getuid() == 0 else None
     edit = "from pathlib import Path; Path('created.txt').write_text('done')"

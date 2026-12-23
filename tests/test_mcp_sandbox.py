@@ -26,6 +26,7 @@ from operator_core.mcp.sandbox import (
 from operator_core.sensitive import SensitivePathChecker
 from operator_core.tools.command import CmdResult
 from operator_core.tools.filesystem import list_dir
+from tests.docker_support import requires_docker
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -827,17 +828,8 @@ class TestSandboxPatch:
 # ---------------------------------------------------------------------------
 
 
-def _docker_available() -> bool:
-    try:
-        from operator_core.runners.docker.detect import docker_available
-
-        return docker_available()
-    except Exception:
-        return False
-
-
 @pytest.mark.integration
-@pytest.mark.skipif(not _docker_available(), reason="Docker not available")
+@requires_docker
 class TestSandboxExecDocker:
     """These tests create real Docker containers."""
 

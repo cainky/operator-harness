@@ -5,7 +5,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from operator_core.provider import CompletionResult, FinishReason, ToolCall, Usage
+from operator_core.provider import (
+    CompletionResult,
+    FinishReason,
+    Message,
+    ToolCall,
+    ToolSchema,
+    Usage,
+)
 from operator_core.run_log import RunLog
 
 
@@ -45,3 +52,72 @@ def events(run_log: RunLog, kind: str) -> list[dict[str, Any]]:
         if ev["event"] == kind:
             out.append(ev)
     return out
+
+
+class MockProvider:
+    """Mock LLM provider for testing."""
+
+    def __init__(self, responses: list[CompletionResult] | None = None):
+        """Initialize with optional list of responses to return in sequence."""
+        self.responses = responses or []
+        self.call_count = 0
+        self.messages_received: list[list[Message]] = []
+
+    async def chat_completion(
+        self,
+        messages: list[Message],
+        tools: list[ToolSchema] | None = None,
+        model: str = "",
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+    ) -> CompletionResult:
+        """Return mocked completion result."""
+        self.messages_received.append(list(messages))  # Copy messages
+
+        if self.call_count < len(self.responses):
+            response = self.responses[self.call_count]
+            self.call_count += 1
+            return response
+
+        # Default response if no more responses configured
+        return CompletionResult(
+            content="I don't know what to do.",
+            tool_calls=[
+                ToolCall(
+                    id="tc_finish",
+                    name="finish",
+                    arguments={"message": "Task completed"},
+                    arguments_raw='{"message": "Task completed"}',
+                )
+            ],
+            finish_reason=FinishReason.TOOL_CALLS,
+            usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+        )
+
+    async def close(self) -> None:
+        """Close the provider."""
+
+
+def make_tool_call(name: str, args: dict[str, Any], call_id: str = "tc_1") -> ToolCall:
+    """Helper to create a ToolCall."""
+    return ToolCall(
+        id=call_id,
+        name=name,
+        arguments=args,
+        arguments_raw=json.dumps(args),
+    )
+
+
+def make_response(
+    tool_calls: list[ToolCall] | None = None,
+    content: str | None = None,
+    finish_reason: FinishReason = FinishReason.TOOL_CALLS,
+) -> CompletionResult:
+    """Helper to create a CompletionResult."""
+    return CompletionResult(
+        content=content,
+        tool_calls=tool_calls or [],
+        finish_reason=finish_reason,
+        usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+    )

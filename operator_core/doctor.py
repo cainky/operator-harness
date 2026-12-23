@@ -328,8 +328,8 @@ def check_docker() -> CheckResult:
             return CheckResult(
                 "Docker",
                 CheckStatus.SKIP,
-                "CLI found; Docker not reachable (optional)",
-                "Start Docker Desktop or Docker Engine, or check the CLI and connection settings",
+                "CLI found; no Linux container daemon reachable (optional)",
+                "Start Docker in Linux-container mode, or check the CLI and connection settings",
             )
         return CheckResult(
             "Docker",

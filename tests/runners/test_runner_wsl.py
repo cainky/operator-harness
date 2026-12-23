@@ -38,14 +38,6 @@ def wsl_python_available(wsl_available):
 
 
 @pytest.fixture
-def temp_workspace(tmp_path):
-    """Create a temporary workspace."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    return workspace
-
-
-@pytest.fixture
 def wsl_runner(wsl_python_available):
     """Create a WSL runner instance."""
     from operator_core.runners.wsl import WSLRunner

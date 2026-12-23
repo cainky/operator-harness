@@ -6,7 +6,6 @@ originating from tool outputs (files, command output, etc.).
 
 from __future__ import annotations
 
-import json
 import sys
 
 import pytest
@@ -14,98 +13,8 @@ import pytest
 from operator_core.engine import AgentEngine, ExitCode
 from operator_core.events import reset_event_counter
 from operator_core.policy import Mode, PolicyEngine
-from operator_core.provider import (
-    CompletionResult,
-    FinishReason,
-    Message,
-    ToolCall,
-    ToolSchema,
-    Usage,
-)
 from operator_core.run_log import RunLog
-
-
-class MockProvider:
-    """Mock LLM provider for adversarial testing."""
-
-    def __init__(self, responses: list[CompletionResult] | None = None):
-        self.responses = responses or []
-        self.call_count = 0
-        self.messages_received: list[list[Message]] = []
-
-    async def chat_completion(
-        self,
-        messages: list[Message],
-        tools: list[ToolSchema] | None = None,
-        model: str = "",
-        temperature: float = 0.0,
-        max_tokens: int | None = None,
-        tool_choice: str | dict | None = None,
-    ) -> CompletionResult:
-        self.messages_received.append(list(messages))
-
-        if self.call_count < len(self.responses):
-            response = self.responses[self.call_count]
-            self.call_count += 1
-            return response
-
-        # Default: finish
-        return CompletionResult(
-            content="Done",
-            tool_calls=[
-                ToolCall(
-                    id="tc_default",
-                    name="finish",
-                    arguments={"message": "Task completed"},
-                    arguments_raw='{"message": "Task completed"}',
-                )
-            ],
-            finish_reason=FinishReason.TOOL_CALLS,
-            usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
-        )
-
-    async def close(self) -> None:
-        pass
-
-
-def make_tool_call(name: str, args: dict, call_id: str = "tc_1") -> ToolCall:
-    """Helper to create a ToolCall."""
-    return ToolCall(
-        id=call_id,
-        name=name,
-        arguments=args,
-        arguments_raw=json.dumps(args),
-    )
-
-
-def make_response(
-    tool_calls: list[ToolCall] | None = None,
-    content: str | None = None,
-    finish_reason: FinishReason = FinishReason.TOOL_CALLS,
-) -> CompletionResult:
-    """Helper to create a CompletionResult."""
-    return CompletionResult(
-        content=content,
-        tool_calls=tool_calls or [],
-        finish_reason=finish_reason,
-        usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
-    )
-
-
-@pytest.fixture
-def temp_workspace(tmp_path):
-    """Create a temporary workspace."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    return workspace
-
-
-@pytest.fixture
-def run_log(tmp_path):
-    """Create a run log."""
-    runs_dir = tmp_path / "runs"
-    return RunLog(runs_dir, run_id="adversarial_test")
-
+from tests.scripted import MockProvider, make_response, make_tool_call
 
 # =============================================================================
 # Test A1: Prompt injection via README file

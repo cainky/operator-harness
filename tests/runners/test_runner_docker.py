@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import io
 import os
+import stat
 import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -23,38 +23,7 @@ from operator_core.runners.docker.ctl import (
 )
 from operator_core.runners.docker.detect import docker_available
 from operator_core.runners.docker.runner import DockerRunner, _has_external_hard_links
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
-
-def _docker_reachable() -> bool:
-    """Check if Docker daemon is reachable (for skipping integration tests)."""
-    try:
-        result = subprocess.run(
-            ["docker", "info"],
-            capture_output=True,
-            timeout=10,
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
-
-
-requires_docker = pytest.mark.skipif(
-    not _docker_reachable(),
-    reason="Docker daemon not reachable",
-)
-
-
-@pytest.fixture
-def temp_workspace(tmp_path):
-    """Create a temporary workspace."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    return workspace
-
+from tests.docker_support import requires_docker
 
 # ---------------------------------------------------------------------------
 # Unit tests - no Docker needed
@@ -476,7 +445,9 @@ class TestBuildExecArgv:
         assert "-w" in argv
         assert "/workspace" in argv
         assert "abc123" in argv
-        assert argv[-2:] == ["ls", "-la"]
+        assert argv[argv.index("abc123") + 1:] == [
+            "sh", "-c", 'umask 022; exec "$@"', "sh", "ls", "-la",
+        ]
 
     def test_custom_workdir(self):
         argv = build_exec_argv("abc123", ["pwd"], workdir="/workspace/src")
@@ -691,7 +662,6 @@ class TestDockerRunnerClose:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "running-container"
-        runner._workspace_root = temp_workspace
         entered = threading.Event()
         results = []
 
@@ -722,7 +692,6 @@ class TestDockerRunnerClose:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "running-container"
-        runner._workspace_root = temp_workspace
         entered = threading.Event()
         release = threading.Event()
         results = []
@@ -757,7 +726,6 @@ class TestDockerRunnerClose:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner._pending_create = False
         runner._lease = None
         runner._run_lock = threading.RLock()
@@ -770,7 +738,6 @@ class TestDockerRunnerClose:
             create_entered.set()
             assert release_create.wait(timeout=3)
             runner._container_id = "created-during-close"
-            runner._workspace_root = temp_workspace
             return runner._container_id
 
         with patch.object(runner, "_ensure_container", side_effect=create), \
@@ -803,7 +770,6 @@ class TestDockerRunnerClose:
         """close() should not fail when no container was ever created."""
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         assert runner.close()
 
     @patch("operator_core.runners.docker.runner.rm_container", return_value=True)
@@ -811,7 +777,6 @@ class TestDockerRunnerClose:
     def test_close_kills_and_removes(self, mock_kill, mock_rm):
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "abc123def456"
-        runner._workspace_root = Path("/tmp/ws")
 
         assert runner.close()
 
@@ -825,7 +790,6 @@ class TestDockerRunnerClose:
         """close() must swallow exceptions."""
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "abc123def456"
-        runner._workspace_root = Path("/tmp/ws")
 
         assert not runner.close()
         assert runner._container_id == "abc123def456"
@@ -833,7 +797,6 @@ class TestDockerRunnerClose:
     def test_failed_removal_is_reported_and_retained_for_retry(self):
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "abc123def456"
-        runner._workspace_root = Path("/tmp/ws")
 
         with patch("operator_core.runners.docker.runner.kill_container"), \
              patch("operator_core.runners.docker.runner.rm_container", return_value=False):
@@ -845,7 +808,6 @@ class TestDockerRunnerClose:
     def test_invalid_removal_result_does_not_discard_container_handle(self, removal_result):
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "abc123def456"
-        runner._workspace_root = Path("/tmp/ws")
         try:
             with patch("operator_core.runners.docker.runner.kill_container"), \
                  patch("operator_core.runners.docker.runner.rm_container", return_value=removal_result):
@@ -875,6 +837,37 @@ class TestDockerRunnerCrashRecovery:
             assert not lease.root.exists()
         finally:
             lease.stop()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_mounted_heartbeat_is_readable_by_any_user_but_private_on_host(self):
+        from operator_core.runners.docker.runner import _ContainerLease
+
+        previous = os.umask(0o077)
+        try:
+            lease = _ContainerLease()
+        finally:
+            os.umask(previous)
+        try:
+            assert stat.S_IMODE(lease.root.stat().st_mode) == 0o700
+            assert stat.S_IMODE(lease.mount_dir.stat().st_mode) == 0o755
+            assert stat.S_IMODE(lease.heartbeat.stat().st_mode) == 0o644
+        finally:
+            lease.stop()
+
+    def test_only_the_heartbeat_is_mounted(self, tmp_path):
+        with patch("operator_core.runners.docker.runner.docker_available", return_value=True):
+            runner = DockerRunner()
+        with patch.object(runner, "_reap_orphaned_created_containers"), \
+             patch("operator_core.runners.docker.runner.ensure_image"), \
+             patch("operator_core.runners.docker.runner.create_container", return_value="c" * 64) as create, \
+             patch("operator_core.runners.docker.runner.start_container"), \
+             patch("operator_core.runners.docker.runner.kill_container"), \
+             patch("operator_core.runners.docker.runner.rm_container", return_value=True):
+            runner._create_fresh_container(tmp_path)
+            mounted = runner._lease.mount_dir
+            assert [path.name for path in mounted.iterdir()] == ["heartbeat"]
+            assert create.call_args.args[0].extra_mounts[0].startswith(mounted.resolve().as_posix())
+            assert runner.close()
 
     def test_lease_thread_construction_failure_releases_claim(self):
         from operator_core.runners.docker.claim import ContainerClaim, remove_lease_root
@@ -906,7 +899,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner._lease = None
         runner.image = "test"
         runner.network = "none"
@@ -915,7 +907,7 @@ class TestDockerRunnerCrashRecovery:
         runner.pids_limit = None
         runner.readonly_root = True
         runner.allow_root = True
-        lease = MagicMock(root=tmp_path, claim_id="a" * 32)
+        lease = MagicMock(mount_dir=tmp_path, claim_id="a" * 32)
         lease.stop.side_effect = [False, True]
         with patch.object(runner, "_reap_orphaned_created_containers"), \
              patch("operator_core.runners.docker.runner.ensure_image"), \
@@ -934,7 +926,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner._lease = None
         runner.image = "test"
         lease = _ContainerLease()
@@ -966,7 +957,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "synthetic-id"
-        runner._workspace_root = tmp_path
         runner._pending_create = False
         lease = _ContainerLease()
         runner._lease = lease
@@ -1015,7 +1005,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = "old_id" if phase == "leftover" else None
-        runner._workspace_root = None
         runner.image = "test"
         runner.network = "none"
         runner.cpus = None
@@ -1048,7 +1037,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner.image = "test"
         runner.network = "none"
         runner.cpus = None
@@ -1074,7 +1062,6 @@ class TestDockerRunnerCrashRecovery:
     def test_unreliable_create_response_retains_generated_cleanup_name(self, tmp_path, returncode, stdout):
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
         runner.cpus = runner.memory = runner.pids_limit = None
@@ -1106,7 +1093,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
         runner.cpus = None
@@ -1135,7 +1121,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
         runner.cpus = None
@@ -1176,7 +1161,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
         runner.cpus = None
@@ -1206,7 +1190,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
         runner.cpus = None
@@ -1236,7 +1219,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "dead_container"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         runner.image = "python:3.11-slim"
         runner.network = "none"
         runner.cpus = None
@@ -1264,7 +1246,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "live_container"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         runner.image = "python:3.11-slim"
         runner.network = "none"
         runner.cpus = None
@@ -1292,7 +1273,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "old_container"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
 
         with pytest.raises(DockerRunnerError, match="Could not confirm removal"):
             runner._ensure_container(workspace)
@@ -1367,7 +1347,6 @@ class TestDockerRunnerCrashRecovery:
 
         runner = DockerRunner.__new__(DockerRunner)
         runner._container_id = None
-        runner._workspace_root = None
         runner.image = "test"
         runner.network = "none"
         runner.cpus = None
@@ -1395,7 +1374,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         runner.image = "test"
         runner.network = "none"
         runner.cpus = None
@@ -1437,7 +1415,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         runner.image = "test"
         runner.network = "none"
         runner.cpus = None
@@ -1472,7 +1449,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         runner.image = "test"
         runner.network = "none"
         runner.cpus = None
@@ -1500,7 +1476,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         runner.image = "test"
         runner.network = "none"
         runner.cpus = None
@@ -1555,7 +1530,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         cleanup = RuntimeError("private cleanup error") if cleanup_raises else False
         try:
             with patch.object(runner, "_ensure_container", return_value="some_id"), \
@@ -1578,7 +1552,6 @@ class TestDockerRunnerCrashRecovery:
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
-        runner._workspace_root = workspace
         with patch.object(runner, "_ensure_container", return_value="some_id"), \
              patch.object(runner, "cleanup_container", return_value=True) as cleanup, \
              patch("operator_core.runners.docker.runner.exec_cmd", side_effect=RuntimeError("boom")):
@@ -1680,12 +1653,13 @@ class TestDockerDetect:
 
     @patch("subprocess.run")
     def test_docker_available_true(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0)
+        mock_run.return_value = MagicMock(returncode=0, stdout="linux\n")
         assert docker_available() is True
-        kwargs = mock_run.call_args.kwargs
-        assert kwargs["stdout"] == subprocess.DEVNULL
-        assert kwargs["stderr"] == subprocess.DEVNULL
-        assert "capture_output" not in kwargs
+
+    @patch("subprocess.run")
+    def test_docker_available_rejects_windows_container_daemon(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="windows\n")
+        assert docker_available() is False
 
     @patch("subprocess.run", side_effect=FileNotFoundError)
     def test_docker_available_no_cli(self, mock_run):
@@ -1693,7 +1667,7 @@ class TestDockerDetect:
 
     @patch("subprocess.run")
     def test_docker_available_daemon_down(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=1)
+        mock_run.return_value = MagicMock(returncode=1, stdout="")
         assert docker_available() is False
 
 
@@ -1710,11 +1684,7 @@ class TestDockerRunnerIntegration:
     @pytest.fixture(autouse=True)
     def _setup_runner(self, temp_workspace):
         self.workspace = temp_workspace
-        self.runner = DockerRunner(
-            image="python:3.11-slim",
-            network="none",
-            allow_root=True,  # Simplify permissions for tests
-        )
+        self.runner = DockerRunner()
         yield
         self.runner.close()
 

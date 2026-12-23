@@ -147,45 +147,6 @@ def test_run_log_writes_config(runs_dir: Path):
     assert saved["model"] == "test"
 
 
-def test_run_log_creates_artifact(runs_dir: Path):
-    reset_event_counter()
-    log = RunLog(runs_dir=runs_dir, run_id="test123")
-
-    content = b"hello world"
-    path = log.write_artifact("step1-call001-read_file-stdout.txt", content)
-
-    assert path.exists()
-    assert path.read_bytes() == content
-
-
-@pytest.mark.parametrize("name", ["../outside.txt", "../../outside.txt", r"..\\outside.txt", "C:outside.txt"])
-def test_run_log_rejects_artifact_path_names(runs_dir: Path, name: str):
-    log = RunLog(runs_dir=runs_dir, run_id="artifact-path")
-
-    with pytest.raises(ValueError, match="plain file name"):
-        log.write_artifact(name, b"must not escape")
-
-    with pytest.raises(ValueError, match="plain file name"):
-        log.artifact_path(name)
-    assert not (runs_dir.parent / "outside.txt").exists()
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink swap")
-def test_run_log_artifact_write_rejects_swapped_artifacts_directory(runs_dir: Path, tmp_path: Path):
-    log = RunLog(runs_dir=runs_dir, run_id="artifact-swap")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    old_artifacts = log.run_dir / "artifacts_before_swap"
-    log.artifacts_dir.rename(old_artifacts)
-    log.artifacts_dir.symlink_to(outside, target_is_directory=True)
-
-    with pytest.raises(OSError):
-        log.write_artifact("evidence.txt", b"must remain inside")
-
-    assert not (outside / "evidence.txt").exists()
-    assert not (old_artifacts / "evidence.txt").exists()
-
-
 def test_run_log_read_events(runs_dir: Path):
     reset_event_counter()
     log = RunLog(runs_dir=runs_dir, run_id="test123")

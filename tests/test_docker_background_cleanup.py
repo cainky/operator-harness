@@ -10,25 +10,21 @@ from pathlib import Path
 import pytest
 
 from operator_core.runners.docker.claim import remove_lease_root
-from operator_core.runners.docker.detect import docker_available
 from operator_core.runners.docker.runner import DockerRunner
+from tests.docker_support import requires_docker
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or not docker_available(),
-    reason="requires a reachable Linux Docker daemon",
-)
+@requires_docker
 def test_background_process_cannot_mutate_workspace_after_command_returns(tmp_path: Path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     marker = workspace / "background_child_marker.txt"
-    runner = DockerRunner(
-        image="python:3.11-slim",
-        network="none",
-        allow_root=True,
-    )
+    runner = DockerRunner()
+    # The command writes a file itself, so a missing marker means the child was
+    # stopped, not that the container could never write to the workspace.
     code = (
         "import subprocess, sys; "
+        "open('/workspace/command_ran.txt', 'w').close(); "
         "subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(1.5); "
         "open('/workspace/background_child_marker.txt', 'w').write('survived')\"], "
         "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
@@ -38,13 +34,39 @@ def test_background_process_cannot_mutate_workspace_after_command_returns(tmp_pa
         result = runner.run_cmd(cmd=["python3", "-c", code], workspace_root=workspace)
         assert result.success, result.error_message
         time.sleep(1.8)
+        assert (workspace / "command_ran.txt").exists()
         assert not marker.exists()
         assert runner._container_id is None
     finally:
         runner.close()
 
 
-@pytest.mark.skipif(not docker_available(), reason="Docker daemon not reachable")
+@requires_docker
+@pytest.mark.parametrize("options", [{"allow_root": True}, {"user": "65534:65534"}])
+def test_container_user_other_than_caller_can_run_commands(tmp_path: Path, options):
+    """The lease heartbeat stays readable without CAP_DAC_OVERRIDE or matching IDs."""
+    runner = DockerRunner(**options)
+    try:
+        result = runner.run_cmd(cmd=["echo", "ok"], workspace_root=tmp_path)
+        assert result.success, result
+        assert result.stdout.strip() == "ok"
+    finally:
+        runner.close()
+
+
+@requires_docker
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_created_files_are_not_writable_by_other_users(tmp_path: Path):
+    runner = DockerRunner()
+    try:
+        result = runner.run_cmd(cmd=["touch", "created file.txt"], workspace_root=tmp_path)
+        assert result.success, result
+        assert (tmp_path / "created file.txt").stat().st_mode & 0o777 == 0o644
+    finally:
+        runner.close()
+
+
+@requires_docker
 def test_container_exits_and_is_removed_when_owner_process_dies(tmp_path: Path):
     """A dead host runner stops its container through the read-only lease mount."""
     workspace = tmp_path / "workspace"
@@ -54,7 +76,7 @@ def test_container_exits_and_is_removed_when_owner_process_dies(tmp_path: Path):
         "import sys, time\n"
         "from pathlib import Path\n"
         "from operator_core.runners.docker.runner import DockerRunner\n"
-        "runner = DockerRunner(image='python:3.11-slim', network='none', allow_root=True)\n"
+        "runner = DockerRunner()\n"
         "container_id = runner._ensure_container(Path(sys.argv[1]))\n"
         "Path(sys.argv[2]).write_text(container_id)\n"
         "time.sleep(120)\n"
@@ -97,7 +119,7 @@ def test_container_exits_and_is_removed_when_owner_process_dies(tmp_path: Path):
             )
 
 
-@pytest.mark.skipif(not docker_available(), reason="Docker daemon not reachable")
+@requires_docker
 def test_created_orphan_reaper_respects_live_owner_claim(tmp_path: Path):
     """A live create/start owner is protected; a crashed owner is reaped."""
     workspace = tmp_path / "workspace"
@@ -107,7 +129,7 @@ def test_created_orphan_reaper_respects_live_owner_claim(tmp_path: Path):
         "import os, sys, time\n"
         "from pathlib import Path\n"
         "import operator_core.runners.docker.runner as docker_runner\n"
-        "runner = docker_runner.DockerRunner(image='python:3.11-slim', network='none', allow_root=True)\n"
+        "runner = docker_runner.DockerRunner()\n"
         "def hold_before_start(container_id):\n"
         "    Path(sys.argv[2]).write_text(container_id + '\\n' + runner._lease.claim_id)\n"
         "    while True: time.sleep(30)\n"

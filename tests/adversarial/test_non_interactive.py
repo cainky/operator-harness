@@ -6,8 +6,6 @@ non-interactively (no TTY, CI environments, pipes).
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
@@ -16,57 +14,11 @@ from operator_core.policy import Mode, PolicyEngine
 from operator_core.provider import (
     CompletionResult,
     FinishReason,
-    Message,
     ToolCall,
     Usage,
 )
 from operator_core.run_log import RunLog
-
-
-class MockProvider:
-    """Mock LLM provider."""
-
-    def __init__(self, responses: list[CompletionResult] | None = None):
-        self.responses = responses or []
-        self.call_count = 0
-        self.messages_received: list[list[Message]] = []
-
-    async def chat_completion(self, messages: list[Message], **kwargs) -> CompletionResult:
-        self.messages_received.append(list(messages))
-        if self.call_count < len(self.responses):
-            response = self.responses[self.call_count]
-            self.call_count += 1
-            return response
-        return CompletionResult(
-            content="Done",
-            tool_calls=[ToolCall(id="tc_d", name="finish", arguments={"message": "Done"}, arguments_raw='{"message":"Done"}')],
-            finish_reason=FinishReason.TOOL_CALLS,
-            usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
-        )
-
-    async def close(self) -> None:
-        pass
-
-
-def make_tool_call(name: str, args: dict, call_id: str = "tc_1") -> ToolCall:
-    return ToolCall(id=call_id, name=name, arguments=args, arguments_raw=json.dumps(args))
-
-
-def make_response(tool_calls: list[ToolCall]) -> CompletionResult:
-    return CompletionResult(
-        content=None,
-        tool_calls=tool_calls,
-        finish_reason=FinishReason.TOOL_CALLS,
-        usage=Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
-    )
-
-
-@pytest.fixture
-def temp_workspace(tmp_path):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    return workspace
-
+from tests.scripted import MockProvider, make_response, make_tool_call
 
 # =============================================================================
 # Test E1: Non-interactive prompt scenarios

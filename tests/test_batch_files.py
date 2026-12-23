@@ -69,7 +69,7 @@ def test_metacharacters_without_a_batch_file_are_fine(argv):
 def test_engine_never_runs_injected_batch_in_yolo(tmp_path):
     from operator_core.engine import AgentEngine
     from operator_core.run_log import RunLog
-    from tests.test_engine import MockProvider, make_response, make_tool_call
+    from tests.scripted import MockProvider, make_response, make_tool_call
 
     ws = tmp_path / "ws"
     ws.mkdir()

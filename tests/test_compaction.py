@@ -147,7 +147,7 @@ class TestWorkspaceIndex:
 
     def test_record_patch(self):
         idx = WorkspaceIndex()
-        idx.record_patch("file.py", "old", "new", 3)
+        idx.record_patch("file.py", "new", 3)
         assert idx.files["file.py"].status == FileStatus.MODIFIED
         assert idx.files["file.py"].hash == "new"
 

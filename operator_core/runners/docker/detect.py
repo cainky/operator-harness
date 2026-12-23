@@ -2,31 +2,23 @@
 
 from __future__ import annotations
 
-import subprocess
-
 from operator_core import _subproc
 
 
 def docker_available() -> bool:
-    """Check if docker CLI is available and daemon is reachable.
+    """Return whether a reachable daemon can run Linux containers.
 
-    Returns:
-        True if 'docker info' succeeds (CLI exists + daemon responds).
+    A Windows daemon in Windows-container mode responds normally but cannot run
+    any image or command this package uses.
     """
     try:
         result = _subproc.run(
-            ["docker", "info"],
-            # Reachability is determined only from the exit status; the daemon's
-            # host inventory and plugin details are unnecessary to retain.
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            ["docker", "info", "--format", "{{.OSType}}"],
+            capture_output=True,
+            text=True,
             timeout=10,
         )
-        return result.returncode == 0
-    except FileNotFoundError:
-        return False
-    except subprocess.TimeoutExpired:
-        return False
+        return result.returncode == 0 and result.stdout.strip() == "linux"
     except Exception:
         return False
 

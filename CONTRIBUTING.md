@@ -9,7 +9,7 @@ that the maintainer may relicense it (including commercially). Add this line to 
 and state in your pull request: "I agree my contribution may be relicensed by the maintainer."
 Pull requests without it can't be merged.
 
-Run `uv run ruff check .` and `uv run pytest -m "not integration"` before opening a PR.
+Run `uv run ruff check .` and `uv run pytest -n auto` before opening a PR. Tests that need Docker or WSL skip themselves when it is unavailable; CI runs the Docker ones on Linux.
 
 ## Repository layout
 

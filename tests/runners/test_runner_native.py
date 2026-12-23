@@ -15,14 +15,6 @@ from tests.process_utils import wait_dead
 
 
 @pytest.fixture
-def temp_workspace(tmp_path):
-    """Create a temporary workspace."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    return workspace
-
-
-@pytest.fixture
 def runner():
     """Create a native runner instance."""
     return NativeRunner()

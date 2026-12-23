@@ -18,7 +18,7 @@ from rich.console import Console
 from operator_core.engine import AgentEngine
 from operator_core.policy import Mode, PolicyEngine
 from operator_core.policy.display import content_preview, show_command, visible
-from tests.test_engine import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call
 
 
 def _run_one(tmp_path, run_log, tool, args, mode=Mode.SAFE):

@@ -357,9 +357,9 @@ def build_exec_argv(
         for key, value in sorted(env.items()):
             argv += ["-e", f"{key}={value}"]
 
-    argv.append(container_id)
-    argv.extend(cmd)
-
+    # Unlike `docker run`, `docker exec` can start with umask 0, which would make every
+    # file a command creates in the workspace world-writable on the host.
+    argv += [container_id, "sh", "-c", 'umask 022; exec "$@"', "sh", *cmd]
     return argv
 
 
@@ -388,8 +388,6 @@ def exec_cmd(
     Returns:
         CmdResult with execution results.
     """
-    import time
-
     start_time = time.monotonic()
     argv = build_exec_argv(container_id, cmd, workdir, env)
     log.debug("docker exec: %s", " ".join(argv))

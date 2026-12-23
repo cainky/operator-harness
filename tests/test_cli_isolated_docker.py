@@ -9,14 +9,13 @@ from typer.testing import CliRunner
 from operator_core.cli import app
 from operator_core.provider import CompletionResult, FinishReason, ToolCall
 from operator_core.report import generate_report
-from operator_core.runners.docker.detect import docker_available
+from tests.docker_support import requires_docker
 
 
+@requires_docker
 @pytest.mark.integration
 @pytest.mark.parametrize("scenario", ["pass", "fail", "quoted-fail", "retry"])
 def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenario):
-    if not docker_available():
-        pytest.skip("Docker daemon unavailable")
 
     source = tmp_path / "project"
     source.mkdir()
@@ -113,6 +112,7 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
         assert (source / "result.txt").read_text(encoding="utf-8") == "after"
 
 
+@requires_docker
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_startup_failure_retries_real_docker_cleanup(tmp_path, monkeypatch):
@@ -121,11 +121,9 @@ async def test_startup_failure_retries_real_docker_cleanup(tmp_path, monkeypatch
     from operator_core.policy import Mode
     from operator_core.runners.docker import DockerRunner
 
-    if not docker_available():
-        pytest.skip("Docker daemon unavailable")
     workspace = tmp_path / "project"
     workspace.mkdir()
-    runner = DockerRunner(allow_root=True)
+    runner = DockerRunner()
     container_id = runner._ensure_container(workspace)
     remove = docker_runner.rm_container
     attempts = []
