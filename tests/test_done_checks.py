@@ -1179,3 +1179,18 @@ async def test_isolated_real_docker_run_and_readonly_check(ws, log, tmp_path):
         assert await engine.run("create a file") == ExitCode.SUCCESS
     assert not (ws / "created.txt").exists()
     assert b"created.txt" in (tmp_path / "result.patch").read_bytes()
+
+
+async def test_rejected_finish_message_is_not_reported_as_the_outcome(ws, log):
+    class FailingRunner:
+        def run_cmd(self, cmd, **kwargs):
+            return CmdResult(success=False, exit_code=1, error_code="COMMAND_FAILED")
+
+        def close(self):
+            return True
+
+    provider = Scripted([_resp(_call("finish", {"message": "all fixed"}, "f"))])
+    engine = _engine(provider, ws, log, FailingRunner(), [["check"]])
+    engine.budget.max_steps = 1
+    assert await engine.run("task") == ExitCode.BUDGET_EXCEEDED
+    assert "final_message" not in _end_event(log)

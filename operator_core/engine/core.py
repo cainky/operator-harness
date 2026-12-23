@@ -118,6 +118,7 @@ from operator_core.tools.filesystem import (
     read_file,
     write_file,
 )
+from operator_core.version import CORE_API_VERSION
 
 _DEADLINE_NOT_STARTED = object()
 
@@ -224,7 +225,11 @@ class AgentEngine:
         self._workspace_index = WorkspaceIndex()
         self._objective: str = ""
         self._last_compaction_step: int = 0
+        self._tools: list[ToolSchema] = []
         self._tool_validators: dict[str, Draft202012Validator] = {}
+        self._used_tool_ids: set[str] = set()
+        self._output_tokens = 0  # most the provider may generate per step
+        self._reserved_tokens = 0  # context taken by tool schemas and that output
 
     def _default_system_prompt(self) -> str:
         """Return the default system prompt."""
@@ -304,6 +309,27 @@ class AgentEngine:
                                error_message="Run wall-time budget expired")
         return result
 
+    def _stop(
+        self, exit_code: ExitCode, budget_reason: str | None = None,
+        *, state: EngineState = EngineState.ERROR,
+    ) -> None:
+        """Set the outcome that ends the run loop."""
+        self._exit_code = exit_code
+        self._state = state
+        if budget_reason is not None:
+            self._budget_reason = budget_reason
+
+    def _log_error(self, error_type: str, message: str, *, recoverable: bool = False) -> None:
+        self.run_log.write(
+            ErrorEvent(
+                run_id=self.run_log.run_id,
+                step_id=self._step_id,
+                error_type=error_type,
+                error_message=message,
+                recoverable=recoverable,
+            )
+        )
+
     def _wall_time_expired(self) -> bool:
         if time.monotonic() - self._stats.start_time < self.budget.max_wall_time_s:
             return False
@@ -311,9 +337,7 @@ class AgentEngine:
         return True
 
     def _mark_wall_time_expired(self) -> None:
-        self._exit_code = ExitCode.BUDGET_EXCEEDED
-        self._budget_reason = "max_wall_time_s"
-        self._state = EngineState.ERROR
+        self._stop(ExitCode.BUDGET_EXCEEDED, "max_wall_time_s")
         self._final_message = "Run exceeded its wall-time budget"
 
     def _check_budgets(self) -> tuple[ExitCode, str] | None:
@@ -358,24 +382,22 @@ class AgentEngine:
         )
         self._messages.append(Message(role="user", content=message))
 
-    def _reject_protocol(self, message: str) -> bool:
-        """Count an invalid batch; return whether the violation budget is exhausted."""
+    def _protocol_violation(self) -> bool:
+        """Count a violation; return whether it exhausted the budget and ended the run."""
         self._stats.protocol_violations += 1
-        if self._stats.protocol_violations >= self.budget.max_protocol_violations:
-            self._exit_code = ExitCode.PROTOCOL_VIOLATION
-            self._state = EngineState.ERROR
-            return True
-        self._reject_tool_calls(message)
-        return False
+        if self._stats.protocol_violations < self.budget.max_protocol_violations:
+            return False
+        self._stop(ExitCode.PROTOCOL_VIOLATION)
+        return True
+
+    def _reject_protocol(self, message: str) -> None:
+        """Reject an invalid batch and ask for a retry while the budget allows one."""
+        if not self._protocol_violation():
+            self._reject_tool_calls(message)
 
     def _fail_provider_response(self, message: str, *, error_type: str = "invalid_provider_response") -> None:
-        self.run_log.write(
-            ErrorEvent(run_id=self.run_log.run_id, step_id=self._step_id,
-                       error_type=error_type, error_message=message,
-                       recoverable=False)
-        )
-        self._exit_code = ExitCode.ERROR
-        self._state = EngineState.ERROR
+        self._log_error(error_type, message)
+        self._stop(ExitCode.ERROR)
         self._final_message = message
 
     async def _execute_tool(self, tool_call: ToolCall) -> ToolResult:
@@ -633,15 +655,7 @@ class AgentEngine:
                 tool_validators=self._tool_validators,
             )
         except ContextOverflowError as exc:
-            self.run_log.write(
-                ErrorEvent(
-                    run_id=self.run_log.run_id,
-                    step_id=self._step_id,
-                    error_type="context_overflow",
-                    error_message=str(exc),
-                    recoverable=False,
-                )
-            )
+            self._log_error("context_overflow", str(exc))
             self._exit_code = ExitCode.ERROR
             self._state = EngineState.ERROR
             return True
@@ -741,15 +755,7 @@ class AgentEngine:
             if was_successful or not self._final_message:
                 self._final_message = "Run cancelled"
             try:
-                self.run_log.write(
-                    ErrorEvent(
-                        run_id=self.run_log.run_id,
-                        step_id=self._step_id,
-                        error_type="run_cancelled",
-                        error_message="Run cancelled by caller",
-                        recoverable=False,
-                    )
-                )
+                self._log_error("run_cancelled", "Run cancelled by caller")
             except Exception:
                 pass
             _, cleanup_error, _ = await await_cleanup(
@@ -767,15 +773,7 @@ class AgentEngine:
                 ):
                     self._final_message = "Run cancelled; command cleanup was not confirmed"
                     try:
-                        self.run_log.write(
-                            ErrorEvent(
-                                run_id=self.run_log.run_id,
-                                step_id=self._step_id,
-                                error_type="kill_failed",
-                                error_message="Cancelled command cleanup was not confirmed",
-                                recoverable=False,
-                            )
-                        )
+                        self._log_error("kill_failed", "Cancelled command cleanup was not confirmed")
                     except Exception:
                         pass
             if cleanup_error is not None:
@@ -802,15 +800,21 @@ class AgentEngine:
             raise
 
     async def _run_loop(self, task: str) -> ExitCode:
-        """Run the agent loop until completion or budget exceeded.
+        """Run steps until one of them, or a budget, sets the exit code."""
+        self._start_run(task)
+        while self._exit_code is None:
+            self._state = EngineState.CHECK_BUDGETS
+            exceeded = self._check_budgets()
+            if exceeded is None:
+                await self._run_step()
+            elif exceeded[1] == "max_wall_time_s":
+                self._mark_wall_time_expired()
+            else:
+                self._stop(*exceeded)
+        await self._finish_run()
+        return self._exit_code
 
-        Args:
-            task: The task description to execute.
-
-        Returns:
-            ExitCode indicating how the run completed.
-        """
-        # Initialize
+    def _start_run(self, task: str) -> None:
         self._state = EngineState.INIT
         self._stats = EngineStats(start_time=time.monotonic())
         self._messages = [
@@ -818,15 +822,13 @@ class AgentEngine:
             Message(role="user", content=task),
         ]
         self._recent_tool_hashes = []
+        self._used_tool_ids = set()
         self._exit_code = None
         self._final_message = None
         self._step_id = 0
         self._objective = extract_objective(task)
         self._workspace_index = WorkspaceIndex()
         self._last_compaction_step = 0
-
-        # Log run start
-        from operator_core.version import CORE_API_VERSION
 
         self.run_log.write(
             RunStartEvent(
@@ -841,434 +843,309 @@ class AgentEngine:
         )
 
         self._state = EngineState.READY
-        tools = self._get_tool_schemas()
+        self._tools = self._get_tool_schemas()
         self._tool_validators = {
-            tool.name: Draft202012Validator(tool.parameters) for tool in tools
+            tool.name: Draft202012Validator(tool.parameters) for tool in self._tools
         }
-        tool_tokens = estimate_tool_schemas_tokens(tools)
+        tool_tokens = estimate_tool_schemas_tokens(self._tools)
         # Leave the bulk of a small context for instructions and tool schemas,
         # while bounding provider output by the remaining context estimate.
-        output_tokens = min(
+        self._output_tokens = min(
             self.budget.max_output_tokens,
             max(1, (self.budget.max_context_tokens - tool_tokens) // 4),
         )
-        used_tool_ids: set[str] = set()
+        self._reserved_tokens = tool_tokens + self._output_tokens
 
-        # Main loop
-        while True:
-            # Check budgets before each step
-            self._state = EngineState.CHECK_BUDGETS
-            budget_result = self._check_budgets()
-            if budget_result:
-                if budget_result[1] == "max_wall_time_s":
-                    self._mark_wall_time_expired()
-                else:
-                    self._exit_code, self._budget_reason = budget_result
-                    self._state = EngineState.ERROR
-                break
+    async def _run_step(self) -> None:
+        """Ask the model for its next action and carry it out."""
+        self._state = EngineState.THINKING
+        self._step_id += 1
+        self._stats.steps += 1
+        if self._maybe_compact(self._reserved_tokens):
+            return  # context overflow
 
-            # Thinking - call the LLM
-            self._state = EngineState.THINKING
-            self._step_id += 1
-            self._stats.steps += 1
-
-            # Context compaction check
-            if self._maybe_compact(tool_tokens + output_tokens):
-                break  # ContextOverflowError — abort
-
-            # Log model request
-            self.run_log.write(
-                ModelRequestEvent(
-                    run_id=self.run_log.run_id,
-                    step_id=self._step_id,
-                    model=self.model,
-                    provider=_provider_name(self.provider),
-                    message_count=len(self._messages),
-                    context_bytes=sum(len(m.content or "") for m in self._messages),
-                    tools_provided=len(tools),
-                )
+        response = await self._request_completion()
+        if response is None:
+            return
+        self._messages.append(
+            Message(
+                role="assistant",
+                content=response.content,
+                tool_calls=response.tool_calls or None,
             )
+        )
+        if not response.tool_calls and not self._recover_text_tool_call(response):
+            return
+        self._state = EngineState.DISPATCH
+        if not self._accept_tool_calls(response.tool_calls):
+            return
 
-            remaining = max(0.0, self.budget.max_wall_time_s -
-                            (time.monotonic() - self._stats.start_time))
-            deadline = asyncio.timeout(remaining)
-            request_started = time.monotonic()
-            try:
-                async with deadline:
-                    request_messages, request_tools = copy.deepcopy((self._messages, tools))
-                    response = await self.provider.chat_completion(
-                        messages=request_messages,
-                        tools=request_tools,
-                        model=self.model,
-                        max_tokens=output_tokens,
-                    )
-                    # Providers may retain their response objects. Detach before
-                    # recording history or allowing any callback to yield control.
-                    response = copy.deepcopy(response)
-            except Exception as e:
-                if (deadline.expired() or
-                        time.monotonic() - self._stats.start_time >= self.budget.max_wall_time_s):
-                    self._mark_wall_time_expired()
-                    break
-                detail = provider_error_detail(e)
-                self.run_log.write(
-                    ErrorEvent(
-                        run_id=self.run_log.run_id,
-                        step_id=self._step_id,
-                        error_type="provider_error",
-                        error_message=detail or "Provider request failed",
-                        recoverable=False,
-                    )
-                )
-                self._exit_code = ExitCode.ERROR
-                self._state = EngineState.ERROR
-                self._final_message = "Provider request failed"
-                break
-
-            # A provider may block the event loop or suppress cancellation.
-            # Never accept its response as success after the deadline.
-            if self._wall_time_expired():
-                break
-
-            # Provider metadata is untrusted, including from custom adapters.
-            usage = _normalize_usage(_read_provider_field(response, "usage"))
-            if usage:
-                self._stats.total_tokens += usage.total_tokens
-
-            if not isinstance(response, CompletionResult):
-                self._fail_provider_response("Provider returned an invalid response object")
-                break
-            finish_reason = _read_provider_field(response, "finish_reason")
-            if not isinstance(finish_reason, FinishReason):
-                self._fail_provider_response("Provider returned an invalid finish reason")
-                break
-
-            try:
-                # Snapshot provider-owned objects once so validation and dispatch
-                # use the same fields, even for custom provider implementations.
-                response = snapshot_provider_response(response, finish_reason, usage)
-            except Exception:
-                self._fail_provider_response("Provider returned invalid response text or tool calls")
-                break
-
-            try:
-                validate_provider_response(response)
-            except (UnicodeEncodeError, ValueError, TypeError, RecursionError, OverflowError):
-                self._fail_provider_response("Provider returned invalid response text or tool calls")
-                break
-
-            # Log model response
-            latency = (float(response.latency_ms) if _finite_nonnegative(response.latency_ms)
-                       else (time.monotonic() - request_started) * 1000)
-            self.run_log.write(
-                ModelResponseEvent(
-                    run_id=self.run_log.run_id,
-                    step_id=self._step_id,
-                    finish_reason=response.finish_reason.value,
-                    provider_finish_reason=response.finish_reason_raw,
-                    tool_calls=len(response.tool_calls),
-                    content_length=len(response.content or ""),
-                    usage_prompt_tokens=usage.prompt_tokens if usage else None,
-                    usage_completion_tokens=usage.completion_tokens if usage else None,
-                    latency_ms=latency,
-                )
+        self._state = EngineState.EXECUTING
+        # Approval callbacks can yield control; keep the validated batch
+        # separate from mutable conversation history during execution.
+        had_failure = await self._run_tool_calls(copy.deepcopy(response.tool_calls))
+        if self._exit_code is None:
+            self._stats.consecutive_failures = (
+                self._stats.consecutive_failures + 1 if had_failure else 0
             )
-
-            # A failed or truncated response is not safe to dispatch, even if
-            # it happens to contain tool calls.
-            if response.finish_reason in (FinishReason.LENGTH, FinishReason.ERROR):
-                truncated = response.finish_reason == FinishReason.LENGTH
-                self._fail_provider_response(
-                    "Provider response was truncated before completion" if truncated
-                    else "Provider reported a failed response",
-                    error_type="provider_response_truncated" if truncated else "provider_response_failed",
-                )
-                break
-
-            # Add assistant message to history
-            self._messages.append(
-                Message(
-                    role="assistant",
-                    content=response.content,
-                    tool_calls=response.tool_calls if response.tool_calls else None,
-                )
-            )
-
-            # No tool calls - attempt fallback parsing or handle as protocol violation
-            if not response.tool_calls:
-                fallback_used = False
-                fallback_error: str | None = None
-
-                # Attempt text tool fallback if enabled
-                if (
-                    self.text_tool_fallback != "off"
-                    and response.content
-                    and response.finish_reason == FinishReason.STOP
-                ):
-                    fallback_tool_call, fallback_error = fallback_tool_call_from_text(
-                        response.content, tools
-                    )
-                    if fallback_tool_call is not None:
-                        response.tool_calls.append(fallback_tool_call)
-                        fallback_used = True
-                        self._messages[-1] = Message(
-                            role="assistant", content=response.content, tool_calls=[fallback_tool_call],
-                        )
-
-                # If fallback was used successfully, continue to dispatch
-                if fallback_used:
-                    pass  # Fall through to dispatch section
-                elif response.finish_reason in (FinishReason.STOP, FinishReason.TOOL_CALLS):
-                    # Model finished without explicit finish tool
-                    # This is a protocol violation
-                    self._stats.protocol_violations += 1
-
-                    # Check if we've exceeded protocol violations budget
-                    if self._stats.protocol_violations >= self.budget.max_protocol_violations:
-                        self._exit_code = ExitCode.PROTOCOL_VIOLATION
-                        self._state = EngineState.ERROR
-                        break
-
-                    # Add message asking model to use finish tool
-                    # Include fallback error if one occurred
-                    error_hint = ""
-                    if fallback_error:
-                        error_hint = f" (Note: {fallback_error})"
-                    self._messages.append(
-                        Message(
-                            role="user",
-                            content=f"Please use the finish tool to complete the task with a summary.{error_hint}",
-                        )
-                    )
-                    continue
-            # Dispatch tool calls
-            self._state = EngineState.DISPATCH
-
-            # Validate stop tools
-            stop_error = self._validate_stop_tool(response.tool_calls)
-            if stop_error:
-                if self._reject_protocol(f"Error: {stop_error}. Please try again."):
-                    break
-                continue
-
-            # Check for malformed tool call arguments
-            malformed_calls = [
-                tc for tc in response.tool_calls if tc.arguments is None
-            ]
-            if malformed_calls:
-                # Build error message with details
-                errors = []
-                for tc in malformed_calls:
-                    errors.append(f"- {tc.name}: {tc.arguments_error}")
-                if self._reject_protocol(
-                    "Error: Invalid tool call arguments or identifiers.\n"
-                    + "\n".join(errors)
-                    + "\n\nPlease correct the tool calls and try again."
-                ):
-                    break
-                continue
-
-            # Tool results are paired by ID; ambiguous identifiers make the
-            # entire batch invalid, so reject it before any call can run.
-            ids = collect_tool_call_ids(response.tool_calls)
-            if ids is None:
-                if self._reject_protocol(
-                    "Error: Tool call IDs must be non-empty, valid UTF-8 and unique in each response."
-                ):
-                    break
-                continue
-
-            # Check tool calls per step limit
-            if len(response.tool_calls) > self.budget.max_tool_calls_per_step:
-                if self._reject_protocol(
-                    f"Error: Too many tool calls ({len(response.tool_calls)}). "
-                    f"Maximum is {self.budget.max_tool_calls_per_step} per step."
-                ):
-                    break
-                continue
-
-            # Keep IDs bounded, portable and unambiguous across the run; avoid
-            # persisting credential-shaped IDs in logs or reports.
-            assign_unique_tool_call_ids(response.tool_calls, used_tool_ids, ids, self._step_id)
-
-            # Failed completion checks have their own bounded retry count.
-            # Repeated finish calls must reach that limit instead of being
-            # reported as a generic tool loop.
-            checking_finish = (
-                bool(self.done_checks)
-                and len(response.tool_calls) == 1
-                and response.tool_calls[0].name == "finish"
-            )
-            if not checking_finish and self._detect_loop(response.tool_calls):
-                self._exit_code = ExitCode.LOOP_DETECTED
-                self._state = EngineState.ERROR
-                break
-
-            # Execute tool calls
-            self._state = EngineState.EXECUTING
-            step_had_failure = False
-
-            # Approval callbacks can yield control; keep the validated batch
-            # separate from mutable conversation history during execution.
-            for tool_call in copy.deepcopy(response.tool_calls):
-                if self._wall_time_expired():
-                    break
-                if self._stats.total_failures >= self.budget.max_total_failures:
-                    self._exit_code = ExitCode.BUDGET_EXCEEDED
-                    self._budget_reason = "max_total_failures"
-                    self._state = EngineState.ERROR
-                    break
-                # Check tool calls budget before counting: a call that is refused
-                # must not be counted, and the stop reason must be recorded.
-                if self._stats.tool_calls >= self.budget.max_tool_calls:
-                    self._exit_code = ExitCode.BUDGET_EXCEEDED
-                    self._budget_reason = "max_tool_calls"
-                    self._state = EngineState.ERROR
-                    break
-                self._stats.tool_calls += 1
-
-                # Stop tools share dispatch and failure handling; only a
-                # successfully executed stop may change the terminal state.
-                if tool_call.name in STOP_TOOLS:
-                    result = await self._execute_tool(tool_call)
-                    if self._wall_time_expired():
-                        break
-                    if not result.success:
-                        self._messages.append(
-                            Message(
-                                role="tool",
-                                content=_result_to_content(result),
-                                tool_call_id=tool_call.id,
-                                name=tool_call.name,
-                            )
-                        )
-                        self._stats.total_failures += 1
-                        step_had_failure = True
-                        break
-
-                if tool_call.name == "finish":
-                    check_failure = await self._run_done_checks()
-                    if self._exit_code is not None:
-                        self._final_message = check_failure
-                        break
-                    if check_failure is None:
-                        self._exit_code = ExitCode.SUCCESS
-                        self._state = EngineState.DONE
-                        break
-                    if self._check_rounds >= self.max_check_rounds:
-                        self._exit_code = ExitCode.CHECK_FAILED
-                        self._state = EngineState.ERROR
-                        self._final_message = check_failure
-                        break
-                    # Bounce: the model is not done. Answer the finish call with the
-                    # failure output and let the loop continue.
-                    self._check_rounds += 1
-                    self._final_message = None
-                    self._messages.append(
-                        Message(
-                            role="tool",
-                            content=(
-                                f"{CHECK_FAILURE_PREFIX} the operator's checks failed. Fix the problem "
-                                "and call finish again.\n" + check_failure
-                            ),
-                            tool_call_id=tool_call.id,
-                            name=tool_call.name,
-                        )
-                    )
-                    break
-
-                if tool_call.name == "need_input":
-                    self._exit_code = ExitCode.NEEDS_INPUT
-                    self._state = EngineState.NEEDS_INPUT
-                    break
-
-                if tool_call.name == "abort":
-                    self._exit_code = ExitCode.MODEL_ABORT
-                    self._state = EngineState.ERROR
-                    break
-
-                # Execute regular tool
-                result = await self._execute_tool(tool_call)
-
-                # A malformed result cannot establish process cleanup either.
-                if result.error_code in (KILL_FAILED, "INVALID_RUNNER_RESULT"):
-                    invalid_result = result.error_code == "INVALID_RUNNER_RESULT"
-                    self.run_log.write(
-                        ErrorEvent(
-                            run_id=self.run_log.run_id,
-                            step_id=self._step_id,
-                            error_type="invalid_runner_result" if invalid_result else "kill_failed",
-                            error_message=(
-                                "Process-tree cleanup was not confirmed; descendants may still be "
-                                "running. Terminating for safety."
-                            ),
-                            recoverable=False,
-                        )
-                    )
-                    self._exit_code = ExitCode.ERROR
-                    self._state = EngineState.ERROR
-                    self._final_message = (
-                        "Runner returned an invalid result; cleanup was not confirmed"
-                        if invalid_result else result.error_message
-                    )
-                    break
-
-                # Update workspace index
-                self._update_workspace_index(tool_call, result)
-
-                # Track failures
-                if not result.success:
-                    step_had_failure = True
-                    self._stats.total_failures += 1
-
-                # Add tool result to messages
-                self._messages.append(
-                    Message(
-                        role="tool",
-                        content=_result_to_content(
-                            result,
-                            max_command_bytes=max(
-                                128,
-                                min(4096, (self.budget.max_context_tokens - tool_tokens - output_tokens) // 4),
-                            ),
-                        ),
-                        tool_call_id=tool_call.id,
-                        name=tool_call.name,
-                    )
-                )
-                if self._wall_time_expired():
-                    break
-
-            # Check if we should exit
-            if self._exit_code is not None:
-                break
-
-            # Update consecutive failures
-            if step_had_failure:
-                self._stats.consecutive_failures += 1
-            else:
-                self._stats.consecutive_failures = 0
-
-            # Continue to next step
             self._state = EngineState.READY
 
+    async def _request_completion(self) -> CompletionResult | None:
+        """Return a validated, complete response; None means the run has stopped."""
+        self.run_log.write(
+            ModelRequestEvent(
+                run_id=self.run_log.run_id,
+                step_id=self._step_id,
+                model=self.model,
+                provider=_provider_name(self.provider),
+                message_count=len(self._messages),
+                context_bytes=sum(len(m.content or "") for m in self._messages),
+                tools_provided=len(self._tools),
+            )
+        )
+        request_started = time.monotonic()
+        response = await self._call_provider()
+        # A provider may block the event loop or suppress cancellation.
+        # Never accept its response as success after the deadline.
+        if self._exit_code is not None or self._wall_time_expired():
+            return None
+
+        # Provider metadata is untrusted, including from custom adapters.
+        usage = _normalize_usage(_read_provider_field(response, "usage"))
+        if usage:
+            self._stats.total_tokens += usage.total_tokens
+        if not isinstance(response, CompletionResult):
+            self._fail_provider_response("Provider returned an invalid response object")
+            return None
+        finish_reason = _read_provider_field(response, "finish_reason")
+        if not isinstance(finish_reason, FinishReason):
+            self._fail_provider_response("Provider returned an invalid finish reason")
+            return None
+        try:
+            # Snapshot provider-owned objects once so validation and dispatch
+            # use the same fields, even for custom provider implementations.
+            response = snapshot_provider_response(response, finish_reason, usage)
+            validate_provider_response(response)
+        except Exception:
+            self._fail_provider_response("Provider returned invalid response text or tool calls")
+            return None
+
+        latency = (float(response.latency_ms) if _finite_nonnegative(response.latency_ms)
+                   else (time.monotonic() - request_started) * 1000)
+        self.run_log.write(
+            ModelResponseEvent(
+                run_id=self.run_log.run_id,
+                step_id=self._step_id,
+                finish_reason=response.finish_reason.value,
+                provider_finish_reason=response.finish_reason_raw,
+                tool_calls=len(response.tool_calls),
+                content_length=len(response.content or ""),
+                usage_prompt_tokens=usage.prompt_tokens if usage else None,
+                usage_completion_tokens=usage.completion_tokens if usage else None,
+                latency_ms=latency,
+            )
+        )
+        # A failed or truncated response is not safe to dispatch, even if
+        # it happens to contain tool calls.
+        if response.finish_reason == FinishReason.LENGTH:
+            self._fail_provider_response("Provider response was truncated before completion",
+                                         error_type="provider_response_truncated")
+            return None
+        if response.finish_reason == FinishReason.ERROR:
+            self._fail_provider_response("Provider reported a failed response",
+                                         error_type="provider_response_failed")
+            return None
+        return response
+
+    async def _call_provider(self) -> object:
+        """Return the provider's raw response, or stop the run if the call fails."""
+        deadline = asyncio.timeout(max(0.0, self._wall_time_left()))
+        try:
+            async with deadline:
+                messages, tools = copy.deepcopy((self._messages, self._tools))
+                response = await self.provider.chat_completion(
+                    messages=messages,
+                    tools=tools,
+                    model=self.model,
+                    max_tokens=self._output_tokens,
+                )
+                # Providers may retain their response objects. Detach before
+                # recording history or allowing any callback to yield control.
+                return copy.deepcopy(response)
+        except Exception as exc:
+            if deadline.expired():
+                self._mark_wall_time_expired()
+            elif not self._wall_time_expired():
+                self._log_error("provider_error",
+                                provider_error_detail(exc) or "Provider request failed")
+                self._stop(ExitCode.ERROR)
+                self._final_message = "Provider request failed"
+            return None
+
+    def _recover_text_tool_call(self, response: CompletionResult) -> bool:
+        """Parse a tool call from response text, or ask the model to use a tool."""
+        hint = ""
+        if (
+            self.text_tool_fallback != "off"
+            and response.content
+            and response.finish_reason == FinishReason.STOP
+        ):
+            tool_call, error = fallback_tool_call_from_text(response.content, self._tools)
+            if tool_call is not None:
+                response.tool_calls.append(tool_call)
+                self._messages[-1] = Message(
+                    role="assistant", content=response.content, tool_calls=[tool_call],
+                )
+                return True
+            hint = f" (Note: {error})"
+        # Ending without an explicit finish tool is a protocol violation.
+        if not self._protocol_violation():
+            self._messages.append(
+                Message(
+                    role="user",
+                    content=f"Please use the finish tool to complete the task with a summary.{hint}",
+                )
+            )
+        return False
+
+    def _accept_tool_calls(self, tool_calls: list[ToolCall]) -> bool:
+        """Validate a whole batch before any call in it can run."""
+        # Tool results are paired by ID, so ambiguous identifiers invalidate the batch.
+        ids = collect_tool_call_ids(tool_calls)
+        problem = None
+        if stop_error := self._validate_stop_tool(tool_calls):
+            problem = f"Error: {stop_error}. Please try again."
+        elif malformed := [tc for tc in tool_calls if tc.arguments is None]:
+            problem = (
+                "Error: Invalid tool call arguments or identifiers.\n"
+                + "\n".join(f"- {tc.name}: {tc.arguments_error}" for tc in malformed)
+                + "\n\nPlease correct the tool calls and try again."
+            )
+        elif ids is None:
+            problem = "Error: Tool call IDs must be non-empty, valid UTF-8 and unique in each response."
+        elif len(tool_calls) > self.budget.max_tool_calls_per_step:
+            problem = (
+                f"Error: Too many tool calls ({len(tool_calls)}). "
+                f"Maximum is {self.budget.max_tool_calls_per_step} per step."
+            )
+        if problem is not None:
+            self._reject_protocol(problem)
+            return False
+
+        # Keep IDs bounded, portable and unambiguous across the run; avoid
+        # persisting credential-shaped IDs in logs or reports.
+        assign_unique_tool_call_ids(tool_calls, self._used_tool_ids, ids, self._step_id)
+
+        # Failed completion checks have their own bounded retry count.
+        # Repeated finish calls must reach that limit instead of being
+        # reported as a generic tool loop.
+        checking_finish = bool(self.done_checks) and tool_calls[0].name == "finish"
+        if not checking_finish and self._detect_loop(tool_calls):
+            self._stop(ExitCode.LOOP_DETECTED)
+            return False
+        return True
+
+    async def _run_tool_calls(self, tool_calls: list[ToolCall]) -> bool:
+        """Execute a validated batch; return whether any call failed."""
+        had_failure = False
+        for tool_call in tool_calls:
+            if self._wall_time_expired():
+                break
+            if self._stats.total_failures >= self.budget.max_total_failures:
+                self._stop(ExitCode.BUDGET_EXCEEDED, "max_total_failures")
+                break
+            # Check tool calls budget before counting: a call that is refused
+            # must not be counted, and the stop reason must be recorded.
+            if self._stats.tool_calls >= self.budget.max_tool_calls:
+                self._stop(ExitCode.BUDGET_EXCEEDED, "max_tool_calls")
+                break
+            self._stats.tool_calls += 1
+
+            result = await self._execute_tool(tool_call)
+            if tool_call.name in STOP_TOOLS:
+                if self._wall_time_expired():
+                    break
+                if result.success:
+                    await self._handle_stop_tool(tool_call)
+                    break
+            elif result.error_code in (KILL_FAILED, "INVALID_RUNNER_RESULT"):
+                self._stop_for_unconfirmed_cleanup(result)
+                break
+            else:
+                self._update_workspace_index(tool_call, result)
+
+            if not result.success:
+                had_failure = True
+                self._stats.total_failures += 1
+            command_bytes = (self.budget.max_context_tokens - self._reserved_tokens) // 4
+            self._append_tool_result(
+                tool_call,
+                _result_to_content(result, max_command_bytes=max(128, min(4096, command_bytes))),
+            )
+            if self._wall_time_expired():
+                break
+        return had_failure
+
+    async def _handle_stop_tool(self, tool_call: ToolCall) -> None:
+        """Apply a successful stop tool; a finish must also pass the operator's checks."""
+        if tool_call.name == "need_input":
+            self._stop(ExitCode.NEEDS_INPUT, state=EngineState.NEEDS_INPUT)
+            return
+        if tool_call.name == "abort":
+            self._stop(ExitCode.MODEL_ABORT)
+            return
+
+        check_failure = await self._run_done_checks()
+        if self._exit_code is not None:
+            self._final_message = check_failure
+        elif check_failure is None:
+            self._stop(ExitCode.SUCCESS, state=EngineState.DONE)
+        elif self._check_rounds >= self.max_check_rounds:
+            self._stop(ExitCode.CHECK_FAILED)
+            self._final_message = check_failure
+        else:
+            # Bounce: the model is not done. Answer the finish call with the
+            # failure output and let the loop continue.
+            self._check_rounds += 1
+            self._final_message = None
+            self._append_tool_result(
+                tool_call,
+                f"{CHECK_FAILURE_PREFIX} the operator's checks failed. Fix the problem "
+                "and call finish again.\n" + check_failure,
+            )
+
+    def _stop_for_unconfirmed_cleanup(self, result: ToolResult) -> None:
+        """Stop when a command's processes may still be running.
+
+        A malformed runner result cannot establish process cleanup either.
+        """
+        invalid_result = result.error_code == "INVALID_RUNNER_RESULT"
+        self._log_error(
+            "invalid_runner_result" if invalid_result else "kill_failed",
+            "Process-tree cleanup was not confirmed; descendants may still be "
+            "running. Terminating for safety.",
+        )
+        self._stop(ExitCode.ERROR)
+        self._final_message = (
+            "Runner returned an invalid result; cleanup was not confirmed"
+            if invalid_result else result.error_message
+        )
+
+    def _append_tool_result(self, tool_call: ToolCall, content: str) -> None:
+        self._messages.append(
+            Message(role="tool", content=content, tool_call_id=tool_call.id, name=tool_call.name)
+        )
+
+    async def _finish_run(self) -> None:
+        """Release resources, publish a successful result and log the outcome."""
         await run_owned_sync(self._close_runtime_resources)
         if self._exit_code == ExitCode.SUCCESS and self.before_finalize_success is not None:
             try:
                 await self.before_finalize_success()
             except Exception as exc:
-                self._exit_code = ExitCode.ERROR
-                self._state = EngineState.ERROR
+                self._stop(ExitCode.ERROR)
                 self._final_message = f"Provider cleanup failed: {type(exc).__name__}"
-                self.run_log.write(
-                    ErrorEvent(
-                        run_id=self.run_log.run_id,
-                        step_id=self._step_id,
-                        error_type="provider_cleanup_failed",
-                        error_message=self._final_message,
-                        recoverable=False,
-                    )
-                )
+                self._log_error("provider_cleanup_failed", self._final_message)
         if self._exit_code == ExitCode.SUCCESS:
             # Cleanup is part of the run; do not publish a result after it
             # has exhausted the deadline.
@@ -1281,24 +1158,14 @@ class AgentEngine:
                 if published is _DEADLINE_NOT_STARTED:
                     self._wall_time_expired()
             except Exception as exc:
-                self._exit_code = ExitCode.ERROR
-                self._state = EngineState.ERROR
+                self._stop(ExitCode.ERROR)
                 self._final_message = (
                     str(exc) if isinstance(exc, (UnrepresentableDirectoryError,
                                                   UnrepresentablePermissionsError))
                     else f"Run finalization failed: {type(exc).__name__}"
                 )
-                self.run_log.write(
-                    ErrorEvent(
-                        run_id=self.run_log.run_id,
-                        step_id=self._step_id,
-                        error_type="run_finalization_failed",
-                        error_message=self._final_message,
-                        recoverable=False,
-                    )
-                )
+                self._log_error("run_finalization_failed", self._final_message)
         self._write_run_end()
-        return self._exit_code if self._exit_code is not None else ExitCode.ERROR
 
     def _done_check_budget_expired(self) -> bool:
         if not self._wall_time_expired():
@@ -1311,15 +1178,8 @@ class AgentEngine:
         if fatal:
             self._exit_code = ExitCode.ERROR
             self._state = EngineState.ERROR
-        self.run_log.write(
-            ErrorEvent(
-                run_id=self.run_log.run_id,
-                step_id=self._step_id,
-                error_type="done_check_failed",
-                error_message=report,
-                recoverable=self._exit_code is None and self._check_rounds < self.max_check_rounds,
-            )
-        )
+        self._log_error("done_check_failed", report,
+                        recoverable=self._exit_code is None and self._check_rounds < self.max_check_rounds)
         return report
 
     async def _run_done_checks(self) -> str | None:
@@ -1376,11 +1236,7 @@ class AgentEngine:
             except asyncio.CancelledError:
                 if failures:
                     try:
-                        self.run_log.write(ErrorEvent(
-                            run_id=self.run_log.run_id, step_id=self._step_id,
-                            error_type="done_check_interrupted", error_message=failures.render(),
-                            recoverable=False,
-                        ))
+                        self._log_error("done_check_interrupted", failures.render())
                     except Exception:
                         pass  # Logging must not prevent cancellation cleanup.
                 raise
@@ -1419,15 +1275,7 @@ class AgentEngine:
                 self._final_message = "Run resource cleanup failed"
             for failure in failures:
                 try:
-                    self.run_log.write(
-                        ErrorEvent(
-                            run_id=self.run_log.run_id,
-                            step_id=self._step_id,
-                            error_type="resource_cleanup_failed",
-                            error_message=failure,
-                            recoverable=False,
-                        )
-                    )
+                    self._log_error("resource_cleanup_failed", failure)
                 except Exception:
                     pass
 

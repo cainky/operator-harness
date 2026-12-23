@@ -8,6 +8,7 @@ import pytest
 
 from operator_core.engine import (
     AgentEngine,
+    BudgetConfig,
     ExitCode,
 )
 from operator_core.engine.core import _summarize_args, _validate_run_cmd_args
@@ -297,3 +298,23 @@ async def test_noisy_runner_error_preserves_diagnostics_within_context(temp_work
     feedback = next(m.content for m in provider.messages_received[1] if m.role == "tool")
     assert "EXECUTION_ERROR" in feedback and "ERROR_TAIL" in feedback and "ERR_TAIL" in feedback
     assert "error message truncated" in feedback.lower()
+
+
+async def test_command_feedback_stays_capped_in_a_large_context(temp_workspace, run_log, policy):
+    from operator_core.tools.command import CmdResult
+
+    class NoisyRunner:
+        def run_cmd(self, cmd, **kwargs):
+            return CmdResult(success=True, exit_code=0, stdout="x" * 50_000)
+
+        def close(self):
+            return True
+
+    provider = MockProvider([make_response(tool_calls=[make_tool_call("run_cmd", {"cmd": ["pytest"]})])])
+    engine = AgentEngine(
+        provider=provider, workspace=temp_workspace, run_log=run_log, policy=policy,
+        runner=NoisyRunner(), budget=BudgetConfig(max_context_tokens=200_000),
+    )
+    assert await engine.run("task") == ExitCode.SUCCESS
+    feedback = provider.messages_received[1][-1].content
+    assert 3_000 < feedback.count("x") <= 4096
