@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from operator_core.cli import (
@@ -51,8 +51,8 @@ def test_cli_rejects_nonpositive_context_limits_before_startup(tmp_path, option)
         result = runner.invoke(app, ["run", "task", "--workspace", str(workspace), option, "0"])
 
     assert result.exit_code != 0
-    assert option in _strip_ansi(result.output)
-    assert "range" in _strip_ansi(result.output)
+    assert option in unstyle(result.output)
+    assert "range" in unstyle(result.output)
     assert not workspace.exists()
     run.assert_not_called()
 
@@ -64,8 +64,8 @@ def test_cli_rejects_unknown_text_tool_fallback_before_startup(tmp_path, value):
         result = runner.invoke(app, ["run", "task", "--workspace", str(workspace),
                                      "--text-tool-fallback", value])
     assert result.exit_code != 0
-    assert "--text-tool-fallback" in _strip_ansi(result.output)
-    assert "off, on, or auto" in _strip_ansi(result.output)
+    assert "--text-tool-fallback" in unstyle(result.output)
+    assert "off, on, or auto" in unstyle(result.output)
     assert not workspace.exists()
     run.assert_not_called()
 
@@ -146,7 +146,7 @@ def test_cli_rejects_invalid_checks_before_startup(tmp_path, check):
         result = runner.invoke(app, ["run", "task", "--workspace", str(workspace), "--check", check])
 
     assert result.exit_code != 0
-    assert "--check" in _strip_ansi(result.output)
+    assert "--check" in unstyle(result.output)
     assert not workspace.exists()
     run.assert_not_called()
 
@@ -190,7 +190,7 @@ def test_unknown_runner_with_tier_is_rejected_before_startup(tmp_path):
                                      "--tier", "standard", "--check", "python -V",
                                      "--runner", "unknown"])
     assert result.exit_code != 0
-    assert "runner" in _strip_ansi(result.output).lower()
+    assert "runner" in unstyle(result.output).lower()
     assert not workspace.exists()
     run.assert_not_called()
 
@@ -675,13 +675,6 @@ def test_contained_rejects_weakened_boundaries(extra):
     assert result.exit_code != 0
     assert "Error:" in result.output
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-
-def _strip_ansi(text: str) -> str:
-    """Strip ANSI escape codes from text."""
-    return _ANSI_RE.sub("", text)
-
 
 class TestHelpers:
     """Test helper functions."""
@@ -772,13 +765,13 @@ class TestHelpCommand:
         """Test that --help works."""
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
-        assert "Run untrusted LLM coding agents in a guarded sandbox" in _strip_ansi(result.output)
+        assert "Run untrusted LLM coding agents in a guarded sandbox" in unstyle(result.output)
 
     def test_run_help_shows_options(self):
         """Test that run --help shows all options."""
         result = runner.invoke(app, ["run", "--help"])
         assert result.exit_code == 0
-        output = _strip_ansi(result.output)
+        output = unstyle(result.output)
         assert "--workspace" in output
         assert "--model" in output
         assert "--mode" in output
@@ -790,7 +783,7 @@ class TestHelpCommand:
 
     def test_yes_help_explains_remaining_approvals(self):
         result = runner.invoke(app, ["run", "--help"], env={"COLUMNS": "140"})
-        output = _strip_ansi(result.output)
+        output = unstyle(result.output)
         assert result.exit_code == 0
         assert "dangerous commands still prompt" in output
 
@@ -932,7 +925,7 @@ class TestListCommand:
             runs_dir = Path(tmpdir) / "nonexistent"
             result = runner.invoke(app, ["list", "--runs-dir", str(runs_dir)])
             assert result.exit_code == 0
-            assert "No runs found" in _strip_ansi(result.output)
+            assert "No runs found" in unstyle(result.output)
 
     def test_list_command_with_runs(self):
         """Test list command with existing runs."""
@@ -947,7 +940,7 @@ class TestListCommand:
 
             result = runner.invoke(app, ["list", "--runs-dir", str(runs_dir)])
             assert result.exit_code == 0
-            assert "20240101_120000" in _strip_ansi(result.output)
+            assert "20240101_120000" in unstyle(result.output)
 
     def test_list_command_does_not_read_hard_linked_config(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1140,7 +1133,7 @@ class TestCIPresetCLI:
             ])
 
         assert result.exit_code == 1
-        assert "unknown --mode" in _strip_ansi(result.output)
+        assert "unknown --mode" in unstyle(result.output)
         mock_runner.assert_not_called()
         mock_run.assert_not_called()
 
@@ -1175,7 +1168,7 @@ class TestCIPresetCLI:
             ])
 
         assert result.exit_code != 0
-        assert option in _strip_ansi(result.output)
+        assert option in unstyle(result.output)
         assert not workspace.exists()
         mock_runner.assert_not_called()
         mock_run.assert_not_called()
@@ -1196,19 +1189,19 @@ class TestCIPresetCLI:
         """--ci flag appears in run help output."""
         result = runner.invoke(app, ["run", "--help"])
         assert result.exit_code == 0
-        assert "--ci" in _strip_ansi(result.output)
+        assert "--ci" in unstyle(result.output)
 
     def test_ci_rejects_yes_via_cli(self):
         """--ci --yes exits with error via CLI."""
         result = runner.invoke(app, ["run", "test", "--ci", "--yes"])
         assert result.exit_code == 1
-        assert "contradictory" in _strip_ansi(result.output)
+        assert "contradictory" in unstyle(result.output)
 
     def test_ci_rejects_yolo_via_cli(self):
         """--ci --mode yolo exits with error via CLI."""
         result = runner.invoke(app, ["run", "test", "--ci", "--mode", "yolo"])
         assert result.exit_code == 1
-        assert "contradictory" in _strip_ansi(result.output)
+        assert "contradictory" in unstyle(result.output)
 
     def test_ci_sets_safe_mode_and_json(self):
         """--ci forces safe mode and JSON output in the operator-harness run."""
@@ -1236,7 +1229,7 @@ class TestCIPresetCLI:
 
         assert result.exit_code == 1
         # Error goes to stderr; Typer CliRunner captures both in output
-        combined = _strip_ansi(result.output)
+        combined = unstyle(result.output)
         assert "docker" in combined.lower() or "Docker" in combined
 
 
@@ -1247,7 +1240,7 @@ class TestConfigCommand:
         """Test config command shows configuration."""
         result = runner.invoke(app, ["config"])
         assert result.exit_code == 0
-        output = _strip_ansi(result.output)
+        output = unstyle(result.output)
         assert "default_model" in output
         assert "default_mode" in output
 

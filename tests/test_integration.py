@@ -265,11 +265,11 @@ while True:
     sys.stdout.flush()
 ''')
 
-        # Run with short timeout
+        # Long enough for Python to start on a loaded machine
         result = run_cmd(
             cmd=[sys.executable, str(script)],
             workspace_root=temp_workspace,
-            timeout_s=1,
+            timeout_s=5,
         )
 
         # Assert: timed out

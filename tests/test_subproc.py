@@ -18,13 +18,15 @@ def test_bare_executable_does_not_resolve_from_current_directory(tmp_path, monke
     source = system_directory / "whoami.exe"
     if not source.is_file():
         pytest.skip("whoami.exe is unavailable")
-    shutil.copy2(source, tmp_path / "docker.exe")
+    # A name no system directory can supply; some hosts have docker.exe in System32.
+    name = "operator-harness-search-probe"
+    shutil.copy2(source, tmp_path / f"{name}.exe")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", str(system_directory))
     monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
 
     with pytest.raises(FileNotFoundError):
-        _subproc.run(["docker", "/user"], capture_output=True, timeout=5)
+        _subproc.run([name, "/user"], capture_output=True, timeout=5)
 
     assert os.environ.get("NoDefaultCurrentDirectoryInExePath") == "1"

@@ -51,15 +51,17 @@ def test_mcp_serve_rejects_removed_chat_options(monkeypatch, tmp_path, option):
 
 
 def test_mcp_serve_help_lists_only_server_and_sandbox_options():
+    from click import unstyle
     from typer.testing import CliRunner
 
     from operator_core.cli import app
 
     result = CliRunner().invoke(app, ["mcp-serve", "--help"])
     assert result.exit_code == 0
-    assert "--sandbox-workspace" in result.output
+    output = unstyle(result.output)
+    assert "--sandbox-workspace" in output
     for removed in ("--model", "--allow-model", "--provider-token-limit", "--log-prompts"):
-        assert removed not in result.output
+        assert removed not in output
 
 
 def _make_sandbox_mock():
