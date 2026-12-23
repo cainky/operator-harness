@@ -12,7 +12,6 @@ from operator_core import _subproc
 class WSLPathError(Exception):
     """Error translating paths between Windows and WSL."""
 
-    pass
 
 
 def _translate(path: str, option: str, distro: str | None) -> str:
@@ -57,8 +56,3 @@ def windows_abs_to_wsl(path_str: str, distro: str | None = None) -> str:
     if not out.startswith("/"):
         raise WSLPathError(f"Unexpected wslpath output: {out}")
     return out
-
-
-def clear_cache() -> None:
-    """Clear the path translation cache."""
-    windows_abs_to_wsl.cache_clear()

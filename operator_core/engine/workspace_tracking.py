@@ -41,7 +41,7 @@ def record_tool_result(
     elif isinstance(result, ApplyPatchResult) and result.success:
         path = (tool_call.arguments or {}).get("path", "")
         index.record_patch(
-            path, result.old_hash, result.new_hash, step
+            path, result.new_hash, step
         )
 
     elif isinstance(result, DeleteResult) and result.success:

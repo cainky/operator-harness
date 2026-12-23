@@ -59,7 +59,7 @@ def create_provider(
         provider.name = provider_name or "openai_compat"
         return provider, model_name
 
-    elif provider_name == "openai":
+    if provider_name == "openai":
         provider = OpenAICompatProvider(
             base_url=base_url or "https://api.openai.com",
             # An explicit openai/ model opts the env key in, custom base URL included.
@@ -69,7 +69,7 @@ def create_provider(
         provider.name = provider_name or "openai_compat"
         return provider, model_name
 
-    elif provider_name == "ollama":
+    if provider_name == "ollama":
         provider = OpenAICompatProvider(
             base_url=base_url or "http://localhost:11434",
             api_key=api_key,
@@ -78,16 +78,15 @@ def create_provider(
         provider.name = provider_name or "openai_compat"
         return provider, model_name
 
-    else:
-        # Default: OpenAI-compatible with custom or Ollama URL
-        # This handles: runpod/, vllm/, lmstudio/, or no prefix
-        provider = OpenAICompatProvider(
-            base_url=base_url or "http://localhost:11434",
-            api_key=api_key,
-            timeout=timeout,
-        )
-        provider.name = provider_name or "openai_compat"
-        return provider, model_name
+    # Default: OpenAI-compatible with custom or Ollama URL
+    # This handles: runpod/, vllm/, lmstudio/, or no prefix
+    provider = OpenAICompatProvider(
+        base_url=base_url or "http://localhost:11434",
+        api_key=api_key,
+        timeout=timeout,
+    )
+    provider.name = provider_name or "openai_compat"
+    return provider, model_name
 
 
 # Common provider presets

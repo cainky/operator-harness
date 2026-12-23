@@ -35,19 +35,16 @@ class AnthropicError(Exception):
 class AnthropicRateLimitError(AnthropicError):
     """Rate limit exceeded."""
 
-    pass
 
 
 class AnthropicServerError(AnthropicError):
     """Server error (5xx)."""
 
-    pass
 
 
 class AnthropicTimeoutError(AnthropicError):
     """Request timeout."""
 
-    pass
 
 
 class AnthropicProvider(ProviderRetry):

@@ -14,7 +14,6 @@ if TYPE_CHECKING:
 
 class PathJailError(Exception):
     """Raised when path validation fails."""
-    pass
 
 
 class SensitivePathError(PathJailError):

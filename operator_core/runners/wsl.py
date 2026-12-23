@@ -110,7 +110,6 @@ def _extract_helper_receipt(stdout: bytes, token: str) -> tuple[bytes, bool, str
 class WSLRunnerError(Exception):
     """Error in WSL runner setup or execution."""
 
-    pass
 
 
 class WSLRunner(_RunnerLifecycle):

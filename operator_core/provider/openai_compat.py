@@ -31,25 +31,21 @@ class OpenAICompatError(Exception):
 class OpenAICompatRateLimitError(OpenAICompatError):
     """Rate limit exceeded."""
 
-    pass
 
 
 class OpenAICompatServerError(OpenAICompatError):
     """Server error (5xx)."""
 
-    pass
 
 
 class OpenAICompatTimeoutError(OpenAICompatError):
     """Request timeout."""
 
-    pass
 
 
 class OpenAICompatInvalidJSONError(OpenAICompatError):
     """Invalid JSON in response."""
 
-    pass
 
 
 class OpenAICompatProvider(OpenAICompatibleAdapter):

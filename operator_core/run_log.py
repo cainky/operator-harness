@@ -99,38 +99,6 @@ class RunLog:
         """Save the chain head as an anchor outside the workspace. Returns its path."""
         return _chain.write_anchor(self.run_id, self.chain_head, self._chained, self._log_path)
 
-    def write_artifact(self, name: str, content: bytes) -> Path:
-        """Write artifact file and return path."""
-        path = self._artifact_target(name)
-        # Artifact names may originate in tool output and the workspace can be
-        # modified by commands between events. Anchor every parent component
-        # and atomically replace the leaf so traversal, symlinks, and hard links
-        # cannot redirect this host-side write.
-        workspace = Path(os.path.abspath(self.runs_dir))
-        with anchored_path(workspace, Path(os.path.abspath(path))) as safe_path:
-            safe_path.write(content)
-        return path
-
-    def artifact_path(self, name: str) -> Path:
-        """Get path for artifact (may not exist yet)."""
-        return self._artifact_target(name)
-
-    def _artifact_target(self, name: str) -> Path:
-        """Return a safe artifact leaf path; artifact names cannot contain paths."""
-        if (
-            not isinstance(name, str)
-            or not name
-            or name in {".", ".."}
-            or "/" in name
-            or "\\" in name
-            or ":" in name
-            or "\x00" in name
-            or Path(name).name != name
-            or PureWindowsPath(name).name != name
-        ):
-            raise ValueError("Artifact name must be a plain file name")
-        return self.artifacts_dir / name
-
     def read_events(self) -> list[dict[str, Any]]:
         """Read bounded events from the anchored run log."""
         with anchored_path(self.runs_dir, self._log_path) as safe_log:

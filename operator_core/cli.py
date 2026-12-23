@@ -815,9 +815,6 @@ def provider_validate(
     stream: bool = typer.Option(
         False, "--stream", help="Include streaming tests"
     ),
-    seed: int | None = typer.Option(
-        None, "--seed", help="Deterministic seed (if provider supports)"
-    ),
 ) -> None:
     """Validate provider/model conformance for tool calling."""
     from operator_core.provider.factory import create_provider
@@ -858,7 +855,6 @@ def provider_validate(
                 timeout=timeout,
                 strict=strict,
                 stream=stream,
-                seed=seed,
             )
         )
     except Exception as exc:
@@ -877,10 +873,9 @@ def provider_validate(
     # Exit code
     if report.overall == TestStatus.FAIL:
         raise typer.Exit(code=1)
-    elif report.overall == TestStatus.WARN:
+    if report.overall == TestStatus.WARN:
         raise typer.Exit(code=2)
-    else:
-        raise typer.Exit(code=0)
+    raise typer.Exit(code=0)
 
 
 if __name__ == "__main__":

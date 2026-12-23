@@ -25,7 +25,6 @@ INVALID_ARGS = "INVALID_ARGS"
 NOT_FOUND = "NOT_FOUND"
 FILE_NOT_FOUND = "FILE_NOT_FOUND"
 PATH_ESCAPE = "PATH_ESCAPE"
-IS_BINARY = "IS_BINARY"
 IS_DIRECTORY = "IS_DIRECTORY"
 NOT_A_DIRECTORY = "NOT_A_DIRECTORY"
 TOO_LARGE = "TOO_LARGE"
@@ -79,7 +78,6 @@ class ListDirResult(ToolResult):
 class DeleteResult(ToolResult):
     """Result of delete_file operation."""
 
-    pass
 
 
 class ApplyPatchResult(ToolResult):
@@ -119,12 +117,11 @@ def _detect_line_endings(data: bytes) -> str:
 
     if has_crlf and has_lf:
         return "mixed"
-    elif has_crlf:
+    if has_crlf:
         return "CRLF"
-    elif has_lf:
+    if has_lf:
         return "LF"
-    else:
-        return "none"
+    return "none"
 
 
 def read_file(
@@ -646,6 +643,116 @@ def _parse_unified_diff(patch: str) -> list[dict]:
     return hunks
 
 
+def _patch_text(text: str, hunks: list[dict], line_sep: str) -> tuple[str, int, int]:
+    """Apply parsed hunks; return (new text, lines added, lines removed).
+
+    Raises:
+        ValueError: If a hunk does not match the text exactly.
+    """
+    # Keep each original line ending so unrelated mixed endings are not rewritten.
+    original = _split_lines(text)
+    endings = re.findall(r"\r\n|\n", text)
+    if original and not text.endswith("\n"):
+        endings.append("")
+    _check_newline_markers(text, len(original), hunks)
+
+    lines = original.copy()
+    # Work from bottom to top so earlier hunks keep their line numbers.
+    for hunk in sorted(hunks, key=lambda h: h["old_start"], reverse=True):
+        start = _hunk_index(hunk)
+        old = [content for action, content in hunk["lines"] if action in " -"]
+        new = [content for action, content in hunk["lines"] if action in " +"]
+        end = start + len(old)
+        _check_hunk_context(hunk["old_start"], start, lines, old)
+        endings[start:end] = _hunk_endings(hunk["lines"], start, endings, line_sep)
+        lines[start:end] = new
+
+    if endings:
+        endings[:-1] = [ending or line_sep for ending in endings[:-1]]
+        ends_with_newline = _ends_with_newline(text, original, lines, hunks[-1])
+        endings[-1] = (endings[-1] or line_sep) if ends_with_newline else ""
+    actions = [action for hunk in hunks for action, _ in hunk["lines"]]
+    patched = "".join(line + ending for line, ending in zip(lines, endings))
+    return patched, actions.count("+"), actions.count("-")
+
+
+def _hunk_index(hunk: dict) -> int:
+    """0-based start; a zero-length old range ("-N,0") inserts AFTER line N."""
+    return hunk["old_start"] if hunk["old_count"] == 0 else hunk["old_start"] - 1
+
+
+def _check_newline_markers(text: str, line_count: int, hunks: list[dict]) -> None:
+    for hunk in hunks:
+        at_end = hunk is hunks[-1] and _hunk_index(hunk) + hunk["old_count"] == line_count
+        if (hunk["old_no_newline"] or hunk["new_no_newline"]) and not at_end:
+            raise ValueError("No-newline marker must refer to end of file")
+        if hunk["old_no_newline"] and text.endswith("\n"):
+            raise ValueError("Old file has a trailing newline")
+
+
+def _check_hunk_context(old_start: int, start: int, lines: list[str], expected: list[str]) -> None:
+    """Require an exact match; there is no fuzzy matching."""
+    if start > len(lines):
+        raise ValueError(
+            f"Hunk at line {old_start} is past end of file (file has {len(lines)} lines)"
+        )
+    actual = lines[start:start + len(expected)]
+    if len(actual) != len(expected):
+        raise ValueError(
+            f"Hunk at line {old_start}: expected {len(expected)} lines, found {len(actual)}"
+        )
+    for offset, (got, want) in enumerate(zip(actual, expected)):
+        if got != want:
+            raise ValueError(
+                f"Hunk at line {old_start}: line {old_start + offset} does not match "
+                f"(expected: {want!r}, got: {got!r})"
+            )
+
+
+def _hunk_endings(
+    hunk_lines: list[tuple[str, str]], start: int, endings: list[str], line_sep: str
+) -> list[str]:
+    """Preserve context line endings and use nearby endings for inserted lines."""
+    result: list[str] = []
+    removed: list[str] = []
+    cursor = start
+    added_since_removal = 0
+    for action, _ in hunk_lines:
+        if action == " ":
+            result.append(endings[cursor])
+            cursor += 1
+            removed.clear()
+            added_since_removal = 0
+        elif action == "-":
+            removed.append(endings[cursor])
+            cursor += 1
+        else:
+            if removed:
+                nearby = removed[min(added_since_removal, len(removed) - 1)]
+            elif cursor < len(endings):
+                nearby = endings[cursor]
+            else:
+                nearby = endings[cursor - 1] if cursor > 0 else line_sep
+            result.append(nearby or line_sep)
+            added_since_removal += 1
+    return result
+
+
+def _ends_with_newline(text: str, original: list[str], patched: list[str], last_hunk: dict) -> bool:
+    """Decide whether the patched file ends with a newline."""
+    if last_hunk["new_no_newline"]:
+        return False
+    if last_hunk["old_no_newline"] or text.endswith("\n") or (not original and patched):
+        return True
+    if not last_hunk["old_count"] or _hunk_index(last_hunk) + last_hunk["old_count"] != len(original):
+        return False
+    # The final unterminated line was removed, so the patch supplies the new ending.
+    actions = [action for action, _ in last_hunk["lines"]]
+    last_old = next((action for action in reversed(actions) if action in " -"), None)
+    last_new = next((action for action in reversed(actions) if action in " +"), None)
+    return last_old == "-" and last_new != "+"
+
+
 def apply_patch(
     path: str,
     patch: str,
@@ -740,10 +847,6 @@ def apply_patch(
             old_hash=old_hash,
         )
 
-    # Detect original line endings
-    original_line_endings = _detect_line_endings(data)
-
-    # Try to decode as UTF-8
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -754,165 +857,24 @@ def apply_patch(
             old_hash=old_hash,
         )
 
-    # Keep each original line ending so unrelated mixed endings are not rewritten.
-    original_lines = _split_lines(text)
-    original_endings = re.findall(r"\r\n|\n", text)
-    if original_lines and not text.endswith("\n"):
-        original_endings.append("")
-    line_sep = "\r\n" if original_line_endings == "CRLF" else "\n"
+    def patch_failed(message: str) -> ApplyPatchResult:
+        return ApplyPatchResult(
+            success=False, error_code=PATCH_FAILED, error_message=message, old_hash=old_hash
+        )
 
-    # Parse the patch
     try:
         hunks = _parse_unified_diff(patch)
     except ValueError as exc:
-        return ApplyPatchResult(success=False, error_code=PATCH_FAILED,
-                                error_message=f"Invalid patch: {exc}", old_hash=old_hash)
-
+        return patch_failed(f"Invalid patch: {exc}")
     if not hunks:
-        return ApplyPatchResult(
-            success=False,
-            error_code=PATCH_FAILED,
-            error_message="No valid hunks found in patch",
-            old_hash=old_hash,
-        )
+        return patch_failed("No valid hunks found in patch")
+    line_sep = "\r\n" if _detect_line_endings(data) == "CRLF" else "\n"
+    try:
+        patched_text, lines_added, lines_removed = _patch_text(text, hunks, line_sep)
+    except ValueError as exc:
+        return patch_failed(str(exc))
 
-    # Apply hunks - work from bottom to top to avoid offset issues
-    # Sort hunks by old_start in descending order
-    hunks_sorted = sorted(hunks, key=lambda h: h["old_start"], reverse=True)
-
-    lines_added = 0
-    lines_removed = 0
-    patched_lines = original_lines.copy()
-    patched_endings = original_endings.copy()
-
-    for index, hunk in enumerate(hunks):
-        start = hunk["old_start"] if hunk["old_count"] == 0 else hunk["old_start"] - 1
-        if (hunk["old_no_newline"] or hunk["new_no_newline"]) and (
-            start + hunk["old_count"] != len(original_lines) or index != len(hunks) - 1
-        ):
-            return ApplyPatchResult(success=False, error_code=PATCH_FAILED,
-                                    error_message="No-newline marker must refer to end of file",
-                                    old_hash=old_hash)
-        if hunk["old_no_newline"] and text.endswith("\n"):
-            return ApplyPatchResult(success=False, error_code=PATCH_FAILED,
-                                    error_message="Old file has a trailing newline", old_hash=old_hash)
-
-    for hunk in hunks_sorted:
-        old_start = hunk["old_start"]
-        # Convert to 0-indexed
-        # A zero-length old range ("-N,0") inserts AFTER line N; otherwise N is the first line.
-        start_idx = old_start if hunk["old_count"] == 0 else old_start - 1
-
-        # Extract expected context/removed lines from hunk
-        expected_old_lines = []
-        new_lines = []
-
-        for action, content in hunk["lines"]:
-            if action == " ":
-                expected_old_lines.append(content)
-                new_lines.append(content)
-            elif action == "-":
-                expected_old_lines.append(content)
-                lines_removed += 1
-            elif action == "+":
-                new_lines.append(content)
-                lines_added += 1
-
-        # Verify context matches exactly (no fuzzy matching)
-        end_idx = start_idx + len(expected_old_lines)
-
-        # Handle edge case: patch at end of file
-        if start_idx > len(patched_lines):
-            return ApplyPatchResult(
-                success=False,
-                error_code=PATCH_FAILED,
-                error_message=f"Hunk at line {old_start} is past end of file (file has {len(patched_lines)} lines)",
-                old_hash=old_hash,
-            )
-
-        # Get actual lines from file
-        actual_old_lines = patched_lines[start_idx:end_idx]
-
-        # Exact match required
-        if actual_old_lines != expected_old_lines:
-            # Generate helpful error message
-            if len(actual_old_lines) != len(expected_old_lines):
-                msg = f"Hunk at line {old_start}: expected {len(expected_old_lines)} lines, found {len(actual_old_lines)}"
-            else:
-                # Find first mismatch
-                for j, (actual, expected) in enumerate(
-                    zip(actual_old_lines, expected_old_lines)
-                ):
-                    if actual != expected:
-                        msg = f"Hunk at line {old_start}: line {old_start + j} does not match (expected: {expected!r}, got: {actual!r})"
-                        break
-                else:
-                    msg = f"Hunk at line {old_start}: context mismatch"
-
-            return ApplyPatchResult(
-                success=False,
-                error_code=PATCH_FAILED,
-                error_message=msg,
-                old_hash=old_hash,
-            )
-
-        # Preserve context line endings and use nearby endings for inserted lines.
-        new_endings = []
-        cursor = start_idx
-        removed_endings: list[str] = []
-        added_since_removal = 0
-        for action, _ in hunk["lines"]:
-            if action == " ":
-                new_endings.append(patched_endings[cursor])
-                cursor += 1
-                removed_endings.clear()
-                added_since_removal = 0
-            elif action == "-":
-                removed_endings.append(patched_endings[cursor])
-                cursor += 1
-            else:
-                nearby = (removed_endings[min(added_since_removal, len(removed_endings) - 1)]
-                          if removed_endings else
-                          patched_endings[cursor] if cursor < len(patched_endings) else
-                          patched_endings[cursor - 1] if cursor > 0 else line_sep)
-                new_endings.append(nearby or line_sep)
-                added_since_removal += 1
-
-        patched_lines[start_idx:end_idx] = new_lines
-        patched_endings[start_idx:end_idx] = new_endings
-
-    # Reconstruct content with original line endings
-    # Check if original file ended with a newline
-    original_ends_with_newline = text.endswith("\n")
-    last_hunk = hunks[-1]
-    if last_hunk["new_no_newline"]:
-        original_ends_with_newline = False
-    elif last_hunk["old_no_newline"]:
-        original_ends_with_newline = True
-    elif not original_lines and patched_lines:
-        original_ends_with_newline = True
-    elif not original_ends_with_newline and last_hunk["old_count"]:
-        start = last_hunk["old_start"] - 1
-        if start + last_hunk["old_count"] == len(original_lines):
-            last_old = next((action for action, _ in reversed(last_hunk["lines"])
-                             if action in (" ", "-")), None)
-            last_new = next((action for action, _ in reversed(last_hunk["lines"])
-                             if action in (" ", "+")), None)
-            if last_old == "-" and last_new in (" ", None):
-                original_ends_with_newline = True
-
-    if patched_endings:
-        for index in range(len(patched_endings) - 1):
-            if not patched_endings[index]:
-                patched_endings[index] = line_sep
-        if not original_ends_with_newline:
-            patched_endings[-1] = ""
-        elif not patched_endings[-1]:
-            patched_endings[-1] = line_sep
-    patched_content = "".join(line + ending for line, ending in zip(patched_lines, patched_endings))
-
-    # Encode to bytes
-    patched_data = patched_content.encode("utf-8")
+    patched_data = patched_text.encode("utf-8")
     new_hash = _compute_hash(patched_data)
 
     # Atomic write

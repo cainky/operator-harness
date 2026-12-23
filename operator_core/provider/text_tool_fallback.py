@@ -185,10 +185,6 @@ def make_fallback_id(name: str, raw: str) -> str:
     return f"ttf_{h}"
 
 
-# Known tool names for validation (populated by engine)
-KNOWN_TOOLS: frozenset[str] = frozenset()
-
-
 def validate_tool_name(name: str, known_tools: frozenset[str]) -> str | None:
     """Validate that tool name exists in registry.
 

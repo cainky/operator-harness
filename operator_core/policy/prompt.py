@@ -104,14 +104,13 @@ def prompt_for_approval(
     # Parse response
     if response in ("y", "yes"):
         return PromptResponse.ALLOW
-    elif response in ("n", "no"):
+    if response in ("n", "no"):
         return PromptResponse.DENY
-    elif response in ("a", "abort"):
+    if response in ("a", "abort"):
         return PromptResponse.ABORT
-    elif response == "":
+    if response == "":
         # Empty response uses default
         return PromptResponse.ALLOW if default_allow else PromptResponse.DENY
-    else:
-        # Unknown response treated as deny for safety
-        console.print(Text(f"Unknown response '{visible(response)}', treating as deny", style="dim"))
-        return PromptResponse.DENY
+    # Unknown response treated as deny for safety
+    console.print(Text(f"Unknown response '{visible(response)}', treating as deny", style="dim"))
+    return PromptResponse.DENY

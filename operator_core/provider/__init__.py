@@ -184,12 +184,11 @@ def normalize_finish_reason(raw: str | None) -> FinishReason:
 
     if raw_lower in ("stop", "end_turn", "complete", "stop_sequence"):
         return FinishReason.STOP
-    elif raw_lower in ("tool_calls", "function_call", "tool_use"):
+    if raw_lower in ("tool_calls", "function_call", "tool_use"):
         return FinishReason.TOOL_CALLS
-    elif raw_lower in ("length", "max_tokens", "model_context_window_exceeded"):
+    if raw_lower in ("length", "max_tokens", "model_context_window_exceeded"):
         return FinishReason.LENGTH
-    else:
-        return FinishReason.ERROR
+    return FinishReason.ERROR
 
 
 def _parse_tool_arguments(

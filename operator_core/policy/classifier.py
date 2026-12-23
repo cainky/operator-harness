@@ -290,9 +290,7 @@ def _go_generate_dry_run(args: list[str]) -> bool:
             break
         name, equals, value = arg.lstrip("-").partition("=")
         if name == "n":
-            if not equals:
-                dry_run = True
-            elif value in {"1", "t", "T", "true", "TRUE", "True"}:
+            if not equals or value in {"1", "t", "T", "true", "TRUE", "True"}:
                 dry_run = True
             elif value in {"0", "f", "F", "false", "FALSE", "False"}:
                 dry_run = False

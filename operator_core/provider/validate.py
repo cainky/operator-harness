@@ -180,7 +180,6 @@ class ConformanceTest:
     tools: list[ToolSchema]
     oracle: OracleFn
     max_tokens: int | None = None
-    needs_stream: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +519,6 @@ def build_test_battery(stream: bool = False) -> list[ConformanceTest]:
                 messages=[Message(role="user", content="Call echo_text with text='hello'.")],
                 tools=CONFORMANCE_TOOLS,
                 oracle=_oracle_streaming_tool_calls,
-                needs_stream=True,
             )
         )
 
@@ -544,7 +542,6 @@ class ProviderValidator:
         trials: int = 1,
         timeout: float = 120.0,
         stream: bool = False,
-        seed: int | None = None,
     ):
         self._provider = provider
         self._model = model
@@ -553,7 +550,6 @@ class ProviderValidator:
         self._trials = max(1, trials)
         self._timeout = timeout
         self._stream = stream
-        self._seed = seed
 
     async def run(self) -> ValidationReport:
         """Execute all conformance tests and return a report."""
@@ -653,7 +649,6 @@ async def validate_provider(
     timeout: float = 120.0,
     strict: bool = False,
     stream: bool = False,
-    seed: int | None = None,
 ) -> ValidationReport:
     """Run conformance tests and return a report.
 
@@ -667,7 +662,6 @@ async def validate_provider(
         trials=trials,
         timeout=timeout,
         stream=stream,
-        seed=seed,
     )
     report = await validator.run()
     report.compute_overall(strict=strict)

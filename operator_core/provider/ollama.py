@@ -19,25 +19,21 @@ class OllamaError(Exception):
 class OllamaRateLimitError(OllamaError):
     """Rate limit exceeded."""
 
-    pass
 
 
 class OllamaServerError(OllamaError):
     """Server error (5xx)."""
 
-    pass
 
 
 class OllamaTimeoutError(OllamaError):
     """Request timeout."""
 
-    pass
 
 
 class OllamaInvalidJSONError(OllamaError):
     """Invalid JSON in response."""
 
-    pass
 
 
 class OllamaProvider(OpenAICompatibleAdapter):

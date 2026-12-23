@@ -115,7 +115,7 @@ class WorkspaceIndex:
         self.dirty = True
 
     def record_patch(
-        self, path: str, old_hash: str | None, new_hash: str | None, step_id: int
+        self, path: str, new_hash: str | None, step_id: int
     ) -> None:
         self.files[path] = TrackedFile(
             path=path, hash=new_hash, status=FileStatus.MODIFIED, last_step=step_id

@@ -149,23 +149,6 @@ class PolicyDecisionEvent(BaseEvent):
     resolved_executable: str | None = None
 
 
-class UserPromptEvent(BaseEvent):
-    """Event emitted when user input is requested."""
-
-    event: str = "user_prompt"
-    prompt_kind: str
-    tool: str | None = None
-    default_action: str
-
-
-class UserResponseEvent(BaseEvent):
-    """Event emitted when user provides a response."""
-
-    event: str = "user_response"
-    response: str
-    prompt_kind: str
-
-
 class CompactionEvent(BaseEvent):
     """Event emitted when context compaction occurs."""
 
