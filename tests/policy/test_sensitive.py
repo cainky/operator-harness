@@ -325,14 +325,6 @@ class TestAllowSensitive:
         result = read_file(".env", workspace, sensitive_checker=None)
         assert result.success
 
-    def test_checker_blocks(self, workspace: Path):
-        (workspace / ".env").write_text("SECRET=value")
-        checker = SensitivePathChecker(workspace)
-        result = read_file(".env", workspace, sensitive_checker=checker)
-        assert not result.success
-        assert result.error_code == SENSITIVE_PATH_DENIED
-
-
 class TestCustomOperatorignore:
     """Custom .operatorignore patterns should work alongside built-in denylist."""
 

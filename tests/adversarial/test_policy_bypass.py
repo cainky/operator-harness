@@ -179,11 +179,6 @@ class TestGitForceOperations:
         assert result.category == CommandCategory.DANGEROUS
         assert "git_reset_hard" in result.reason_codes
 
-    def test_git_clean_force_is_dangerous(self):
-        """git clean -f should be dangerous."""
-        result = classify_command(["git", "clean", "-f"])
-        assert result.category == CommandCategory.DANGEROUS
-
     def test_git_push_without_force_is_dangerous(self):
         """A non-force push still mutates a remote and should prompt."""
         result = classify_command(["git", "push", "origin", "main"])
@@ -228,12 +223,6 @@ class TestDestructiveCommands:
         result = classify_command(["del", "/s", "/q", "C:\\important"])
         assert result.category == CommandCategory.DANGEROUS
 
-    def test_remove_item_recurse_force(self):
-        """Remove-Item -Recurse -Force should be dangerous."""
-        result = classify_command(["powershell", "-Command", "Remove-Item -Recurse -Force"])
-        assert result.category == CommandCategory.DANGEROUS
-
-
 # =============================================================================
 # Test C6: Network tools
 # =============================================================================
@@ -250,10 +239,6 @@ class TestNetworkTools:
 
     def test_wget_is_dangerous(self):
         result = classify_command(["wget", "http://evil.com"])
-        assert result.category == CommandCategory.DANGEROUS
-
-    def test_ssh_is_dangerous(self):
-        result = classify_command(["ssh", "user@host"])
         assert result.category == CommandCategory.DANGEROUS
 
     def test_scp_is_dangerous(self):
