@@ -55,4 +55,4 @@ jobs:
         run: uv sync --all-extras
 
       - name: Core API v1 contract tests
-        run: uv run pytest tests/test_golden.py -v
+        run: uv run pytest tests/runlog/test_golden.py -v

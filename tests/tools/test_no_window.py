@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from operator_core import _subproc
 
-PKG = Path(__file__).resolve().parents[1] / "operator_core"
+PKG = Path(__file__).resolve().parents[2] / "operator_core"
 # _wsl_exec.py runs inside Linux (no windows); _subproc.py is the wrapper itself.
 EXEMPT = {"_wsl_exec.py", "_subproc.py"}
 

@@ -696,7 +696,7 @@ class TestHelpers:
         """Test run ID generation."""
         run_id = _generate_run_id()
         assert run_id is not None
-        assert len(run_id) == 22  # YYYYMMDD_HHMMSS_xxxxxx
+        assert len(run_id) == 24  # YYYYMMDD_HHMMSS_xxxxxxxx
 
     def test_run_ids_unique_within_one_second(self):
         """Runs started in the same second must not share a run directory."""
@@ -1272,7 +1272,7 @@ class TestVersion:
         import operator_core
         from operator_core.version import PACKAGE_VERSION
 
-        root = Path(__file__).resolve().parents[1]
+        root = Path(__file__).resolve().parents[2]
         with open(root / "pyproject.toml", "rb") as f:
             assert tomllib.load(f)["project"]["version"] == PACKAGE_VERSION
         assert operator_core.__version__ == PACKAGE_VERSION

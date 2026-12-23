@@ -37,16 +37,16 @@ The product is the **run loop**: engine, policy, runners, done-checks, isolated 
 
 | Claim | Where it is tested |
 |---|---|
-| Workspace path jail, symlink/junction/UNC/ADS rejection, reparse-point checks | `tests/test_path_jail.py`, `tests/adversarial/test_path_fuzzing.py` |
-| Sensitive path denylist (`.env`, keys, `.operatorignore`) | `tests/test_sensitive.py` |
-| Command classification and hard-deny, mode matrix | `tests/test_policy_classifier.py`, `tests/test_policy_engine.py`, `tests/adversarial/test_policy_bypass.py` |
+| Workspace path jail, symlink/junction/UNC/ADS rejection, reparse-point checks | `tests/tools/test_path_jail.py`, `tests/adversarial/test_path_fuzzing.py` |
+| Sensitive path denylist (`.env`, keys, `.operatorignore`) | `tests/policy/test_sensitive.py` |
+| Command classification and hard-deny, mode matrix | `tests/policy/test_policy_classifier.py`, `tests/policy/test_policy_engine.py`, `tests/adversarial/test_policy_bypass.py` |
 | Prompt injection and non-interactive safety | `tests/adversarial/test_prompt_injection.py`, `tests/adversarial/test_non_interactive.py` |
-| Credential redaction in command output | `tests/test_redaction.py` |
-| Step / tool-call / wall-time / failure budgets and loop detection | `tests/test_engine.py` |
-| Done-checks gate `finish`; tiers reject unsatisfiable combinations | `tests/test_done_checks.py`, `tests/test_tiers.py`, `tests/test_isolated_workspace.py` |
-| Deterministic run log, `CORE_API_VERSION = 1`, `replay --verify --strict` | `tests/test_verify.py`, `tests/test_golden.py`, `tests/test_events.py` |
-| Hash-chained run log: edits, deletions, reordering caught, including by the model mid-run | `tests/test_chain.py` |
-| MCP server auth, rate limits, sandbox tools | `tests/test_mcp_server.py`, `tests/test_mcp_sandbox.py` |
+| Credential redaction in command output | `tests/runlog/test_redaction.py` |
+| Step / tool-call / wall-time / failure budgets and loop detection | `tests/engine/test_engine.py` |
+| Done-checks gate `finish`; tiers reject unsatisfiable combinations | `tests/engine/test_done_checks.py`, `tests/engine/test_tiers.py`, `tests/isolated/test_isolated_workspace.py` |
+| Deterministic run log, `CORE_API_VERSION = 1`, `replay --verify --strict` | `tests/runlog/test_verify.py`, `tests/runlog/test_golden.py`, `tests/engine/test_events.py` |
+| Hash-chained run log: edits, deletions, reordering caught, including by the model mid-run | `tests/runlog/test_chain.py` |
+| MCP server auth, rate limits, sandbox tools | `tests/mcp/test_mcp_server.py`, `tests/mcp/test_mcp_sandbox.py` |
 
 ## Quick start
 

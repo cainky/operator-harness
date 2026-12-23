@@ -34,7 +34,7 @@ def _generate_run_id() -> str:
     second (parallel CI jobs, a script looping over tasks) would share a run directory
     and interleave their run.jsonl.
     """
-    return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
+    return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}"
 
 
 def _make_confirmation_callback(json_output: bool, out: Console):
