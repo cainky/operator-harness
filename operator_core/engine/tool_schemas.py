@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from operator_core.provider import ToolSchema
 
 
@@ -123,11 +121,15 @@ def build_tool_schemas() -> list[ToolSchema]:
     ]
 
 
-def default_system_prompt(workspace: Path) -> str:
-    """Return the default system prompt."""
-    return f"""You are an AI assistant with access to tools for file operations and command execution.
+def default_system_prompt() -> str:
+    """Return the default system prompt.
 
-Workspace: {workspace}
+    It names no host path: container runs see the project somewhere else, the file
+    tools refuse absolute paths, and the path would reach a remote provider.
+    """
+    return """You are an AI assistant with access to tools for file operations and command execution.
+
+Your working directory is the project workspace.
 
 Available tools:
 - read_file: Read file contents
@@ -146,4 +148,6 @@ Rules:
 3. If you need user input, call need_input.
 4. If you cannot proceed, call abort.
 5. Stop tools (finish, need_input, abort) must be the ONLY tool call when used.
+6. Paths are relative to the workspace ('.' is its root); absolute paths are refused. List a directory before guessing what is in it.
+7. A denied command stays denied, so do not retry it. If your changes are complete, call finish; the operator runs their own checks afterwards.
 """

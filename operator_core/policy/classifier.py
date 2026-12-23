@@ -216,6 +216,8 @@ _SCRIPT_ARGUMENT_INTERPRETERS = frozenset({
     "ruby", "perl", "php", "lua", "rscript", "js", "bun", "deno", "awk",
     "groovy", "julia", "r", "swift", "jshell", "kotlin", "ghci",
 })
+# `python -m pytest` starts the same program as the allowlisted `pytest`.
+_PYTHON_TOOL_MODULES = frozenset({"pytest", "unittest", "ruff", "black"})
 _HELP_VERSION_ARGS = frozenset({"--help", "-h", "-?", "--version", "-version", "-v", "-V"})
 
 
@@ -710,6 +712,8 @@ def _runs_shell_command(exe: str, args: list[str]) -> bool:
 
 def _interpreter_runs_code(key: str, args: list[str]) -> bool:
     """Whether interpreter arguments run inline code, a script or a module."""
+    if key == "python" and args[:1] == ["-m"] and args[1:2] and args[1] in _PYTHON_TOOL_MODULES:
+        return False
     # These interpreters take a script/module as an argument. Except for explicit
     # help/version queries, an argument means code is being run or loaded.
     if key in _SCRIPT_ARGUMENT_INTERPRETERS and not _only_help(args):

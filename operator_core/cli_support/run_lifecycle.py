@@ -13,13 +13,12 @@ from typing import Any
 
 import typer
 from rich.console import Console
-from rich.text import Text
 
 from operator_core._async_cleanup import retry_cleanup
 from operator_core.engine import BudgetConfig
 from operator_core.engine.checks import DEFAULT_CHECK_TIMEOUT_S
 from operator_core.policy import Mode
-from operator_core.policy.display import visible_lines
+from operator_core.policy.prompt import ApprovalAborted, PromptResponse, prompt_for_approval
 from operator_core.run_log import RunLog
 from operator_core.runners import Runner
 from operator_core.workspace_guard import dangerous_workspace_reason
@@ -52,10 +51,10 @@ def _make_confirmation_callback(json_output: bool, out: Console):
             print(json.dumps(event), flush=True)
             return False
 
-        # Plain text only: model-chosen values must not be read as Rich markup.
-        out.print(Text(visible_lines(message), style="yellow"))
-        response = typer.prompt("Allow? (y/n)", default="n")
-        return response.lower() in ("y", "yes")
+        response = prompt_for_approval(tool, message, [], console=out)
+        if response is PromptResponse.ABORT:
+            raise ApprovalAborted
+        return response is PromptResponse.ALLOW
 
     return confirmation_callback
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import time
+
 import pytest
 
 from operator_core.provider.text_tool_fallback import (
@@ -225,3 +228,43 @@ class TestValidateToolName:
         error = validate_tool_name("read_file", frozenset())
         assert error is not None
         assert "unknown_tool" in error
+
+
+CALL = '{"name": "list_dir", "arguments": {"path": "tests"}}'
+
+
+class TestCallAfterProse:
+    """qwen2.5-coder, the default model family, explains itself and then writes the call."""
+
+    def test_accepts_one_call_that_ends_the_message(self):
+        result = parse_tool_call_from_text(f"First I will look at the tests.\n\n{CALL}\n")
+        assert result.ok and result.name == "list_dir" and result.arguments == {"path": "tests"}
+
+    def test_accepts_nested_objects_and_code_in_arguments(self):
+        call = json.dumps({"name": "write_file", "arguments": {
+            "path": "a.py", "content": 'x = {"name": "finish", "arguments": {}}\n'}})
+        result = parse_tool_call_from_text("Writing it.\n" + call)
+        assert result.ok and result.name == "write_file" and result.raw == call
+
+    @pytest.mark.parametrize("text", [
+        f"For example {CALL} would list the tests.",
+        f"{CALL}\nThat lists the tests.",
+        'The config is {"debug": true}',
+        'Next step: {"name": "list_dir", "arguments": {"path": ',
+    ])
+    def test_does_not_run_examples_or_fragments(self, text):
+        assert not parse_tool_call_from_text(text).ok
+
+    def test_explains_a_call_that_is_not_json(self):
+        text = 'Writing it.\n{"name": "write_file", "arguments": {"path": "a.py", "content": """x"""}}'
+        result = parse_tool_call_from_text(text)
+        assert not result.ok and result.error.startswith("invalid_json:Expecting")
+
+    def test_rejects_two_calls(self):
+        other = CALL.replace("tests", "src")
+        assert parse_tool_call_from_text(f"Both:\n{CALL}\n{other}").error == "multiple_json_candidates:2"
+
+    def test_repeated_unfinished_calls_stay_cheap(self):
+        started = time.perf_counter()
+        assert not parse_tool_call_from_text('{"name": "' * 90_000).ok
+        assert time.perf_counter() - started < 2

@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from operator_core.cli import app
 from operator_core.doctor import (
+    DEFAULT_OLLAMA_MODEL,
     CheckResult,
     CheckStatus,
     check_docker,
@@ -18,7 +19,6 @@ from operator_core.doctor import (
     check_kill_tree,
     check_ollama,
     check_run_cmd,
-    check_telegram,
     check_workspace,
     run_all_checks,
 )
@@ -121,29 +121,35 @@ class TestCheckResult:
 class TestCheckOllama:
     """Test Ollama connectivity check."""
 
-    @pytest.mark.asyncio
-    async def test_ollama_connected(self):
-        """Test successful Ollama connection."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"version": "0.5.4"}
-
-        with patch("operator_core.doctor.httpx.AsyncClient") as mock_client:
-            mock_instance = AsyncMock()
-            mock_instance.get.return_value = mock_response
-            mock_instance.__aenter__.return_value = mock_instance
-            mock_instance.__aexit__.return_value = None
-            mock_client.return_value = mock_instance
-
+    @pytest.mark.parametrize("installed, status", [
+        ([DEFAULT_OLLAMA_MODEL], CheckStatus.OK),
+        (["llama3.2:3b"], CheckStatus.WARN),
+    ])
+    async def test_ollama_connected(self, installed, status):
+        """A reachable server without the default model cannot run the quick start."""
+        replies = {
+            "/api/version": {"version": "0.5.4"},
+            "/api/tags": {"models": [{"name": name} for name in installed]},
+        }
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=replies[request.url.path]))
+        client = httpx.AsyncClient(transport=transport)
+        with patch("operator_core.doctor.httpx.AsyncClient", return_value=client):
             result = await check_ollama()
+        assert result.status == status
+        assert "0.5.4" in result.message
+        if status == CheckStatus.WARN:
+            assert f"ollama pull {DEFAULT_OLLAMA_MODEL}" in result.details
 
-            assert result.status == CheckStatus.OK
-            assert "Connected" in result.message
-            assert "0.5.4" in result.message
+    async def test_ollama_is_optional_with_an_api_key(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+        result = await check_ollama("http://127.0.0.1:9")
+        assert result.status == CheckStatus.SKIP
 
     @pytest.mark.asyncio
-    async def test_ollama_connection_error(self):
+    async def test_ollama_connection_error(self, monkeypatch):
         """Test Ollama connection failure."""
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         with patch("operator_core.doctor.httpx.AsyncClient") as mock_client:
             mock_instance = AsyncMock()
             mock_instance.get.side_effect = httpx.ConnectError("Connection refused")
@@ -321,34 +327,6 @@ class TestCheckEnvironment:
             assert "PATH" in result.message
 
 
-class TestCheckTelegram:
-    """Test Telegram configuration check."""
-
-    def test_telegram_not_configured(self):
-        """Test Telegram not configured."""
-        with patch.dict(os.environ, {}, clear=True):
-            result = check_telegram()
-            assert result.status == CheckStatus.SKIP
-            assert "Not configured" in result.message
-
-    def test_telegram_configured(self):
-        """Test Telegram configured."""
-        with patch.dict(
-            os.environ,
-            {"TELEGRAM_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "456"},
-            clear=True,
-        ):
-            result = check_telegram()
-            assert result.status == CheckStatus.OK
-            assert "Configured" in result.message
-
-    def test_telegram_partial_config(self):
-        """Test Telegram with only token."""
-        with patch.dict(os.environ, {"TELEGRAM_TOKEN": "123:abc"}, clear=True):
-            result = check_telegram()
-            assert result.status == CheckStatus.SKIP
-
-
 class TestRunAllChecks:
     """Test running all checks."""
 
@@ -362,7 +340,7 @@ class TestRunAllChecks:
 
             results = await run_all_checks()
 
-            assert len(results) == 13  # Version + 8 original + 2 Docker + 2 MCP
+            assert len(results) == 12
             assert results[0].name == "Version"
             assert results[1].name == "Ollama"
 

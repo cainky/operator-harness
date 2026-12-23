@@ -12,6 +12,7 @@ import typer
 from operator_core.cli_support.ci_preset import CIPresetError, RunOptions, apply_ci_preset
 from operator_core.engine.checks import validate_done_checks
 from operator_core.policy import Mode
+from operator_core.tools.command import command_problem
 
 
 def _parse_mode(mode_str: str, yes_flag: bool) -> Mode:
@@ -59,6 +60,11 @@ def parse_done_checks(raw_checks: list[str], runner_type: str | None) -> list[li
             argv = validate_done_checks([_split_check_command(raw_check, runner_type=runner_type)])[0]
         except ValueError as exc:
             typer.echo(f"Error: invalid --check: {exc}", err=True)
+            raise typer.Exit(code=1)
+        # A check that cannot start can never pass; say so before the model works for minutes.
+        problem = command_problem(argv) if (runner_type or "native").lower() == "native" else None
+        if problem is not None:
+            typer.echo(f"Error: --check cannot run: {problem}", err=True)
             raise typer.Exit(code=1)
         done_checks.append(argv)
     return done_checks

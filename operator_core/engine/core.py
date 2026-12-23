@@ -88,6 +88,7 @@ from operator_core.isolated_workspace import (
 )
 from operator_core.policy.display import content_preview, show_command, visible
 from operator_core.policy.engine import PolicyDecision, PolicyEngine
+from operator_core.policy.prompt import ApprovalAborted
 from operator_core.provider import (
     CompletionResult,
     FinishReason,
@@ -161,6 +162,7 @@ class AgentEngine:
             model: Model identifier to use
             system_prompt: Optional system prompt override
             confirmation_callback: Async callback for policy prompts; only True approves.
+                Raising ApprovalAborted ends the run as USER_ABORT.
             runner: Command execution backend (default NativeRunner)
             prepare_check_workspace: Optional snapshot factory for each check round.
             text_tool_fallback: "off", "on", or "auto" (default "auto")
@@ -233,7 +235,7 @@ class AgentEngine:
 
     def _default_system_prompt(self) -> str:
         """Return the default system prompt."""
-        return default_system_prompt(self.workspace)
+        return default_system_prompt()
 
     @property
     def state(self) -> EngineState:
@@ -276,7 +278,8 @@ class AgentEngine:
         if decision == PolicyDecision.HARD_DENY:
             return ("POLICY_DENIED", f"{noun} denied by policy")
         if decision == PolicyDecision.DENY:
-            return ("POLICY_DENIED", f"{noun} denied (non-interactive)")
+            return ("POLICY_DENIED",
+                    f"{noun} denied: it needs approval and nobody is available to approve it")
         if decision == PolicyDecision.PROMPT:
             if self.confirmation_callback is None:
                 return ("POLICY_DENIED", "Confirmation required but no callback available")
@@ -285,7 +288,12 @@ class AgentEngine:
             message = policy_result.prompt_message or default_prompt
             if details:
                 message = f"{message}\n{details}"
-            allowed = await self.confirmation_callback(tool, message)
+            try:
+                allowed = await self.confirmation_callback(tool, message)
+            except ApprovalAborted:
+                self._stop(ExitCode.USER_ABORT)
+                self._final_message = "Stopped at an approval prompt"
+                return ("USER_DENIED", "Run stopped by the user")
             if allowed is not True:
                 return ("USER_DENIED", f"User denied {noun.lower()}")
         return None
@@ -984,7 +992,7 @@ class AgentEngine:
 
     def _recover_text_tool_call(self, response: CompletionResult) -> bool:
         """Parse a tool call from response text, or ask the model to use a tool."""
-        hint = ""
+        problem = "No tool was called."
         if (
             self.text_tool_fallback != "off"
             and response.content
@@ -997,13 +1005,21 @@ class AgentEngine:
                     role="assistant", content=response.content, tool_calls=[tool_call],
                 )
                 return True
-            hint = f" (Note: {error})"
+            if error and error.startswith("fallback:invalid_json"):
+                problem = (
+                    "Your tool call was NOT run because its JSON is invalid "
+                    f"({error.removeprefix('fallback:invalid_json:')}). Write each string in one pair of "
+                    "double quotes, with \\n for line breaks and \\\" for quotes; triple quotes are not JSON."
+                )
+            else:
+                problem += f" ({error})"
         # Ending without an explicit finish tool is a protocol violation.
         if not self._protocol_violation():
             self._messages.append(
                 Message(
                     role="user",
-                    content=f"Please use the finish tool to complete the task with a summary.{hint}",
+                    content=f"{problem} Call one tool to continue, or call finish with a "
+                            "summary if the task is complete.",
                 )
             )
         return False
@@ -1082,7 +1098,7 @@ class AgentEngine:
                 tool_call,
                 _result_to_content(result, max_command_bytes=max(128, min(4096, command_bytes))),
             )
-            if self._wall_time_expired():
+            if self._exit_code is not None or self._wall_time_expired():
                 break
         return had_failure
 

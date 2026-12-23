@@ -337,8 +337,9 @@ def _windows_node_shim(cmd: list[str], path: str | None) -> list[str]:
     script = _NODE_SHIMS.get(name)
     if script is None:
         return cmd
-    node = shutil.which("node", path=path)
-    if node is None:
+    # Not shutil.which: before Python 3.12 it tries the current directory first.
+    node = _windows_path_executable(["node"], path)[0]
+    if node == "node":
         return cmd
     cli = Path(node).parent / "node_modules" / "npm" / "bin" / script
     if not cli.is_file():
@@ -357,6 +358,72 @@ def _pre_start_result(
         return None
     return CmdResult(success=False, error_code=code, error_message=message,
                      duration_ms=int((time.monotonic() - start_time) * 1000))
+
+
+def _path_folders(path: str | None) -> list[str]:
+    """Absolute PATH folders in order; relative ones depend on the current directory."""
+    entries = (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
+    folders = (entry.strip().strip('"') for entry in entries)
+    return [folder for folder in folders if os.path.isabs(folder)]
+
+
+def _is_bare_name(name: object) -> bool:
+    return isinstance(name, str) and bool(name) and not any(separator in name for separator in "\\/:")
+
+
+def _batch_shim_error(cmd: list[str], path: str | None) -> str | None:
+    """Explain a bare name that PATH maps only to a batch file (pyenv-win, yarn, ...).
+
+    Starting it anyway would run a different program: for `python`, the interpreter
+    this package is installed in, without the project's packages.
+    """
+    if sys.platform != "win32" or not cmd or not _is_bare_name(cmd[0]) or os.path.splitext(cmd[0])[1]:
+        return None
+    for folder in _path_folders(path):
+        for suffix in (".bat", ".cmd"):
+            shim = os.path.join(folder, cmd[0] + suffix)
+            if os.path.isfile(shim):
+                return (f"{cmd[0]} on PATH is the batch file {shim}. Batch files are not started by bare name "
+                        "because cmd.exe re-parses their arguments. Put a real executable first on PATH, "
+                        "for example by activating the project's virtual environment")
+    return None
+
+
+def command_problem(cmd: list[str]) -> str | None:
+    """Why a native command could not start, judged by its program name alone."""
+    if not cmd or not _is_bare_name(cmd[0]):
+        return None
+    if sys.platform != "win32":
+        return None if shutil.which(cmd[0]) else f"{cmd[0]} was not found on PATH"
+    resolved = _windows_path_executable(_windows_node_shim(cmd, None), None)
+    if not _is_bare_name(resolved[0]) or os.path.splitext(cmd[0])[1].lower() in (".bat", ".cmd"):
+        return None
+    return _batch_shim_error(cmd, None) or f"{cmd[0]} was not found on PATH"
+
+
+def _windows_path_executable(cmd: list[str], path: str | None) -> list[str]:
+    """Resolve a bare program name in PATH order, as the user's shell would.
+
+    CreateProcess looks in the folder of the running program before PATH, so `python`
+    would mean the interpreter this package is installed in, not the project's.
+    Only .exe and .com files count: a .bat or .cmd shim runs through cmd.exe, which
+    re-parses the arguments. Unresolved names keep the CreateProcess behavior.
+    """
+    if sys.platform != "win32" or not cmd or not _is_bare_name(cmd[0]):
+        return cmd
+    name = cmd[0]
+    suffix = os.path.splitext(name)[1].lower()
+    if suffix in (".bat", ".cmd"):
+        return cmd
+    file_name = name if suffix in (".exe", ".com") else f"{name}.exe"
+    for folder in _path_folders(path):
+        # WindowsApps can hold a placeholder that only opens the Microsoft Store.
+        if folder.rstrip("\\/").lower().endswith("\\windowsapps"):
+            continue
+        candidate = os.path.join(folder, file_name)
+        if os.path.isfile(candidate):
+            return [candidate, *cmd[1:]]
+    return cmd
 
 
 def run_cmd(
@@ -409,7 +476,10 @@ def run_cmd(
     stdout_buf = OutputBuffer(max_output_bytes)
     stderr_buf = OutputBuffer(max_output_bytes)
 
-    cmd = _windows_node_shim(cmd, env.get("PATH"))
+    cmd = _windows_path_executable(_windows_node_shim(cmd, env.get("PATH")), env.get("PATH"))
+    shim_error = _batch_shim_error(cmd, env.get("PATH"))
+    if shim_error is not None:
+        return CmdResult(success=False, error_code=NOT_FOUND, error_message=shim_error)
 
     # Windowless, in its own group/session, and (Windows) started suspended so it can be
     # placed in a kill-on-close job before it runs any code. See _proctree.

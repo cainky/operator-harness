@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Sequence
+from pathlib import Path
 
 import typer
 
 from operator_core.runners import Runner
+from operator_core.tools.command import COMMAND_FAILED
 
 
 def docker_user_for_tier(tier: str | None) -> str | None:
@@ -77,3 +80,18 @@ def create_runner(
         typer.echo(f"Error: Unknown runner type: {runner_type}", err=True)
         raise typer.Exit(code=1)
     return runner
+
+
+def container_check_problem(
+    runner: Runner, checks: Sequence[Sequence[str]], workspace: Path, image: str
+) -> str | None:
+    """Name the first check program the image lacks, before the model works for minutes."""
+    for name in dict.fromkeys(argv[0] for argv in checks):
+        if "/" in name:
+            continue
+        probe = runner.run_cmd(["sh", "-c", 'command -v "$1"', "sh", name], workspace)
+        if probe.error_code == COMMAND_FAILED:
+            return f"{name} is not in the Docker image {image}. Pass --docker-image with your test tools"
+        if not probe.success:
+            return probe.error_message or "the container could not start"
+    return None

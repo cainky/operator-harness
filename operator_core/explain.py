@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from operator_core.policy.engine import USER_NOT_AVAILABLE
+
 # Exit code to int mapping (matches ExitCode enum)
 _EXIT_CODE_MAP = {
     "success": 0,
@@ -71,6 +73,10 @@ class ExplainReport:
     exit_code: int
     reason: str  # Human-readable reason
     budget_reason: str | None = None
+    final_message: str | None = None
+    model: str = ""
+    provider: str = ""
+    denied_operations: int = 0
 
     # Last actionable context
     last_tool: LastTool | None = None
@@ -83,7 +89,6 @@ class ExplainReport:
     total_tool_calls: int = 0
     total_tokens: int = 0
     wall_time_s: float = 0.0
-    protocol_violations: int = 0
 
     # Recommendations
     recommendations: list[str] = field(default_factory=list)
@@ -162,7 +167,6 @@ class ExplainReport:
                 f"  last policy decision: {self.last_policy.decision} "
                 f"({self.last_policy.tool})"
             )
-        lines.append(f"  protocol violations: {self.protocol_violations}")
         lines.append(
             f"  steps: {self.total_steps}  tool_calls: {self.total_tool_calls}  "
             f"wall_time: {self.wall_time_s:.1f}s"
@@ -201,23 +205,47 @@ def _budget_recommendations(budget_reason: str | None, report: ExplainReport) ->
             f"(used {report.total_tool_calls} calls)"
         )
     elif budget_reason == "max_consecutive_failures":
-        recs.append("Inspect last tool error — the same operation failed repeatedly")
+        recs.append("Inspect the last tool error: the same operation failed repeatedly")
         if report.last_tool and report.last_tool.error_code:
             recs.append(f"Last error: {report.last_tool.error_code}")
         recs.append("Try --mode safe to get prompted before risky operations")
     elif budget_reason == "max_total_failures":
-        recs.append("Too many total failures — review run log for patterns")
+        recs.append("Too many total failures; review run log for patterns")
         recs.append("Try --mode safe or use --runner docker for isolation")
     else:
-        # Unknown budget — generic advice
-        recs.append("A budget limit was exceeded — check run config")
+        recs.append("A budget limit was exceeded; check run config")
 
     recs.append("Start a new run with an updated task; review the previous run log first")
     return recs
 
 
+def _provider_recommendations(report: ExplainReport, message: str) -> list[str]:
+    """What to do when the model server could not be used."""
+    local = report.provider == "ollama"
+    if message.startswith("HTTP 404"):
+        return [f"Download the model with: ollama pull {report.model}" if local
+                else "Check the model name (--model) and --base-url",
+                "Or choose another model with --model"]
+    if message.startswith(("HTTP 401", "HTTP 403")):
+        return ["Check the API key (--api-key, OPENAI_API_KEY or ANTHROPIC_API_KEY)"]
+    if message.startswith(("HTTP", "Rate limit", "Server error")):
+        return ["The server refused the request; check its status and limits, then try again"]
+    return ["Start Ollama with: ollama serve" if local
+            else "Check that the model server is running and --base-url is right",
+            "Run operator-harness doctor to test the connection"]
+
+
 def _recommendations(report: ExplainReport) -> list[str]:
     """Build deterministic recommendation list from report state."""
+    recs = _status_recommendations(report)
+    if report.denied_operations and report.status in ("budget", "loop", "protocol_violation", "abort"):
+        noun = "command was" if report.denied_operations == 1 else "commands were"
+        recs.insert(0, f"{report.denied_operations} {noun} denied because nobody was there to approve. Run it in "
+                       "a terminal, or use --tier isolated --yes")
+    return recs
+
+
+def _status_recommendations(report: ExplainReport) -> list[str]:
     status = report.status
 
     if status == "success":
@@ -228,37 +256,30 @@ def _recommendations(report: ExplainReport) -> list[str]:
 
     if status == "protocol_violation":
         recs = [
-            "The model produced malformed tool calls repeatedly",
             "Try a different/larger model (--model)",
-            "Lower temperature if configurable",
         ]
         if report.last_error:
-            recs.insert(1, f"Last error: {report.last_error.error_message[:100]}")
+            recs.insert(0, f"Last error: {report.last_error.error_message[:100]}")
         return recs
 
     if status == "check_failed":
         return [
-            "The model said it was done but the operator checks still failed",
             "Run the same check command yourself to see the failure",
             "Try a stronger model (--model) or raise the round limit (--check-rounds)",
         ]
 
     if status == "needs_input":
-        recs = ["The agent needs user input to continue"]
-        recs.append("Re-run interactively (remove --json) to answer prompts")
-        recs.append("Or use --yes for auto-approve (YOLO mode)")
-        return recs
+        return ["Runs are not interactive: start a new run with the answer in the task"]
 
     if status == "loop":
         recs = [
-            "The agent repeated the same tool calls in a loop",
             "The task may need more specific instructions",
             "Try breaking the task into smaller steps",
         ]
         return recs
 
     if status == "user_abort":
-        return ["Run was cancelled by user"]
+        return []
 
     if status == "abort":
         recs = ["The model chose to abort the run"]
@@ -268,12 +289,14 @@ def _recommendations(report: ExplainReport) -> list[str]:
 
     if status == "error":
         recs = []
+        if report.last_error and report.last_error.error_type == "provider_error":
+            return _provider_recommendations(report, report.last_error.error_message)
         if report.last_error:
             recs.append(f"Error: {report.last_error.error_message[:120]}")
         if report.last_tool and report.last_tool.error_code == "TIMEOUT":
-            recs.append("A command timed out — increase command timeout or use --runner docker")
+            recs.append("A command timed out; increase command timeout or use --runner docker")
         elif report.last_tool and report.last_tool.error_code == "KILL_FAILED":
-            recs.append("A process could not be killed — use --runner docker for isolation")
+            recs.append("A process could not be killed; use --runner docker for isolation")
         elif report.last_tool and report.last_tool.error_code:
             recs.append(f"Last tool error: {report.last_tool.error_code}")
         recs.append("Start a new run with an updated task; review the previous run log first")
@@ -326,7 +349,8 @@ def explain_run(run_dir: Path) -> ExplainReport:
     last_successful_tool = None
     last_error = None
     last_policy = None
-    protocol_violation_count = 0
+    last_request: dict[str, Any] = {}
+    denied_operations = 0
 
     for ev in events:
         etype = ev.get("event")
@@ -339,12 +363,14 @@ def explain_run(run_dir: Path) -> ExplainReport:
             last_tool_result = ev
             if ev.get("success"):
                 last_successful_tool = ev
+        elif etype == "model_request":
+            last_request = ev
         elif etype == "error":
             last_error = ev
-            if "protocol" in ev.get("error_type", "").lower():
-                protocol_violation_count += 1
         elif etype == "policy_decision":
             last_policy = ev
+            if USER_NOT_AVAILABLE in (ev.get("reason_codes") or []):
+                denied_operations += 1
 
     # Determine run_id
     run_id = ""
@@ -361,7 +387,7 @@ def explain_run(run_dir: Path) -> ExplainReport:
             run_id=run_id,
             status="error",
             exit_code=1,
-            reason="Run log has no run_end event — run may have crashed or is still running",
+            reason="Run log has no run_end event; the run may have crashed or is still running",
         )
         report.recommendations = [
             "Check if the process is still running",
@@ -394,15 +420,17 @@ def explain_run(run_dir: Path) -> ExplainReport:
     elif stop_reason == "budget":
         reason = "Budget exceeded (specific budget not recorded)"
     elif stop_reason == "protocol_violation":
-        reason = f"Too many protocol violations ({protocol_violation_count} detected)"
+        reason = "The model kept answering without a valid tool call"
     elif stop_reason == "check_failed":
         reason = "Model called finish but the operator checks kept failing"
     elif stop_reason == "success":
         reason = "Run completed successfully"
     elif stop_reason == "needs_input":
-        reason = "Agent needs user input to continue"
+        reason = "The model needs an answer before it can continue"
+        if run_end.get("final_message"):
+            reason += f": {run_end['final_message'][:300]}"
     elif stop_reason == "loop":
-        reason = "Loop detected — agent repeated same tool calls"
+        reason = "Loop detected: the model repeated the same tool calls"
     elif stop_reason == "user_abort":
         reason = "Run cancelled by user"
     elif stop_reason == "abort":
@@ -410,9 +438,9 @@ def explain_run(run_dir: Path) -> ExplainReport:
         if run_end.get("final_message"):
             reason += f": {run_end['final_message'][:100]}"
     else:
-        reason = f"Run ended with error: {stop_reason}"
-        if run_end.get("final_message"):
-            reason += f" — {run_end['final_message'][:100]}"
+        reason = run_end.get("final_message") or "Run ended with an error"
+        if last_error and last_error.get("error_type") == "provider_error":
+            reason += f": {last_error.get('error_message', '')[:300].strip()}"
 
     report = ExplainReport(
         run_id=run_id,
@@ -424,7 +452,10 @@ def explain_run(run_dir: Path) -> ExplainReport:
         total_tool_calls=run_end.get("total_tool_calls", 0),
         total_tokens=run_end.get("total_tokens", 0),
         wall_time_s=run_end.get("wall_time_s", 0.0),
-        protocol_violations=protocol_violation_count,
+        final_message=run_end.get("final_message"),
+        model=str(last_request.get("model") or ""),
+        provider=str(last_request.get("provider") or ""),
+        denied_operations=denied_operations,
     )
 
     # Populate last tool

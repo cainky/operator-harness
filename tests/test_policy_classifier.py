@@ -982,3 +982,20 @@ class TestHardDenyNormalizationAndWrappers:
     ])
     def test_ordinary_mentions_not_hard_denied(self, argv):
         assert classify_command(argv).category != CommandCategory.HARD_DENY
+
+
+@pytest.mark.parametrize("argv", [
+    ["python", "-m", "pytest", "-q"], ["python3", "-m", "pytest"], ["python", "-m", "unittest"],
+    ["python", "-m", "ruff", "check"], ["uv", "run", "python", "-m", "pytest"],
+])
+def test_python_module_form_of_an_allowed_tool_is_allowed(argv):
+    assert classify_command(argv).category == CommandCategory.ALLOWLISTED
+
+
+@pytest.mark.parametrize("argv", [
+    ["python", "-m", "http.server"], ["python", "-m", "pip", "install", "x"], ["python", "-m"],
+    ["python", "-c", "pytest"], ["python", "-m", "pytest.evil"], ["python", "-mpytest", "x"],
+    ["python", "-c", "1", "-m", "pytest"], ["bash", "-c", "python -m pytest"],
+])
+def test_other_module_and_inline_code_still_needs_approval(argv):
+    assert classify_command(argv).category == CommandCategory.DANGEROUS

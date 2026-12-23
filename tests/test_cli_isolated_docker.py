@@ -114,6 +114,25 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
 
 @requires_docker
 @pytest.mark.integration
+def test_check_program_missing_from_the_image_stops_before_the_model(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.txt").write_text("a")
+
+    def no_provider(**kwargs):
+        raise AssertionError("the model must not be contacted")
+
+    monkeypatch.setattr("operator_core.cli.create_provider", no_provider)
+    result = CliRunner().invoke(app, [
+        "run", "task", "--tier", "isolated", "--yes", "--workspace", str(project),
+        "--check", "pytest -q", "--patch-out", str(tmp_path / "out.patch"),
+    ])
+    assert result.exit_code == 1
+    assert "pytest is not in the Docker image python:3.11-slim" in result.output
+
+
+@requires_docker
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_startup_failure_retries_real_docker_cleanup(tmp_path, monkeypatch):
     import operator_core.runners.docker.runner as docker_runner

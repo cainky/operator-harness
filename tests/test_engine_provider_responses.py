@@ -306,7 +306,7 @@ async def test_empty_tool_call_response_counts_as_protocol_violation(temp_worksp
 
     assert await engine.run("task") == ExitCode.SUCCESS
     assert engine.stats.protocol_violations == 1
-    assert "finish tool" in provider.messages_received[1][-1].content
+    assert "No tool was called" in provider.messages_received[1][-1].content
 
 
 @pytest.mark.asyncio
@@ -474,3 +474,13 @@ class TestProviderErrors:
         assert len(error["error_message"].encode("utf-8")) <= 2048
         assert "ghp_" + "A" * 36 not in error["error_message"]
         assert events[-1]["final_message"] == "Provider request failed"
+
+
+async def test_model_learns_that_its_text_call_was_invalid_json(temp_workspace, run_log, policy):
+    call = 'Now writing.\n{"name": "write_file", "arguments": {"path": "a.py", "content": """x"""}}'
+    provider = MockProvider([make_response(content=call, finish_reason=FinishReason.STOP)])
+    engine = AgentEngine(provider=provider, workspace=temp_workspace, run_log=run_log, policy=policy)
+    assert await engine.run("task") == ExitCode.SUCCESS
+    feedback = provider.messages_received[1][-1].content
+    assert "NOT run" in feedback and "triple quotes" in feedback
+    assert not (temp_workspace / "a.py").exists()

@@ -1,5 +1,7 @@
 """Tests for policy prompt UI."""
 
+import subprocess
+import sys
 from io import StringIO
 from unittest.mock import patch
 
@@ -9,6 +11,7 @@ from rich.console import Console
 from operator_core.policy.prompt import (
     PromptResponse,
     _build_panel_content,
+    _is_msys_terminal,
     prompt_for_approval,
 )
 
@@ -89,7 +92,7 @@ class TestBuildPanelContent:
 class TestPromptDisplaysOperationInfo:
     """Tests that prompt displays operation information."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=False)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=False)
     def test_prompt_displays_operation_info(self, mock_interactive):
         """Test that the prompt panel includes all operation details."""
         output = StringIO()
@@ -108,7 +111,7 @@ class TestPromptDisplaysOperationInfo:
         assert "curl" in output_text
         assert "network_tool" in output_text
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=False)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=False)
     def test_prompt_displays_multiple_reason_codes(self, mock_interactive):
         """Test that multiple reason codes are displayed."""
         output = StringIO()
@@ -130,7 +133,7 @@ class TestPromptDisplaysOperationInfo:
 class TestPromptReturnsAllowOnYes:
     """Tests that prompt returns ALLOW when user enters yes."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_allow_on_y(self, mock_interactive):
         """Test that 'y' returns ALLOW."""
         output = StringIO()
@@ -146,7 +149,7 @@ class TestPromptReturnsAllowOnYes:
 
         assert result == PromptResponse.ALLOW
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_allow_on_yes(self, mock_interactive):
         """Test that 'yes' returns ALLOW."""
         output = StringIO()
@@ -162,7 +165,7 @@ class TestPromptReturnsAllowOnYes:
 
         assert result == PromptResponse.ALLOW
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_allow_on_uppercase_y(self, mock_interactive):
         """Test that 'Y' (uppercase) returns ALLOW."""
         output = StringIO()
@@ -182,7 +185,7 @@ class TestPromptReturnsAllowOnYes:
 class TestPromptReturnsDenyOnNo:
     """Tests that prompt returns DENY when user enters no."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_deny_on_n(self, mock_interactive):
         """Test that 'n' returns DENY."""
         output = StringIO()
@@ -198,7 +201,7 @@ class TestPromptReturnsDenyOnNo:
 
         assert result == PromptResponse.DENY
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_deny_on_no(self, mock_interactive):
         """Test that 'no' returns DENY."""
         output = StringIO()
@@ -218,7 +221,7 @@ class TestPromptReturnsDenyOnNo:
 class TestPromptReturnsAbortOnA:
     """Tests that prompt returns ABORT when user enters abort."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_abort_on_a(self, mock_interactive):
         """Test that 'a' returns ABORT."""
         output = StringIO()
@@ -234,7 +237,7 @@ class TestPromptReturnsAbortOnA:
 
         assert result == PromptResponse.ABORT
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_abort_on_abort(self, mock_interactive):
         """Test that 'abort' returns ABORT."""
         output = StringIO()
@@ -250,7 +253,7 @@ class TestPromptReturnsAbortOnA:
 
         assert result == PromptResponse.ABORT
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_abort_on_keyboard_interrupt(self, mock_interactive):
         """Test that KeyboardInterrupt (Ctrl+C) returns ABORT."""
         output = StringIO()
@@ -266,7 +269,7 @@ class TestPromptReturnsAbortOnA:
 
         assert result == PromptResponse.ABORT
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_prompt_returns_abort_on_eof(self, mock_interactive):
         """Test that EOFError returns ABORT."""
         output = StringIO()
@@ -286,7 +289,7 @@ class TestPromptReturnsAbortOnA:
 class TestNonInteractiveMode:
     """Tests for non-interactive mode handling."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=False)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=False)
     def test_non_interactive_returns_deny(self, mock_interactive):
         """Test that non-interactive mode returns DENY without prompting."""
         output = StringIO()
@@ -301,7 +304,7 @@ class TestNonInteractiveMode:
 
         assert result == PromptResponse.DENY
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=False)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=False)
     def test_non_interactive_shows_message(self, mock_interactive):
         """Test that non-interactive mode shows a message."""
         output = StringIO()
@@ -321,7 +324,7 @@ class TestNonInteractiveMode:
 class TestDefaultBehavior:
     """Tests for default response handling."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_empty_input_returns_deny_by_default(self, mock_interactive):
         """Test that empty input returns DENY when default_allow is False."""
         output = StringIO()
@@ -338,7 +341,7 @@ class TestDefaultBehavior:
 
         assert result == PromptResponse.DENY
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_empty_input_returns_allow_when_default_allow_true(self, mock_interactive):
         """Test that empty input returns ALLOW when default_allow is True."""
         output = StringIO()
@@ -359,7 +362,7 @@ class TestDefaultBehavior:
 class TestUnknownInput:
     """Tests for unknown input handling."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_unknown_input_returns_deny(self, mock_interactive):
         """Test that unknown input returns DENY for safety."""
         output = StringIO()
@@ -375,7 +378,7 @@ class TestUnknownInput:
 
         assert result == PromptResponse.DENY
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_unknown_input_shows_message(self, mock_interactive):
         """Test that unknown input shows an explanatory message."""
         output = StringIO()
@@ -393,7 +396,7 @@ class TestUnknownInput:
         assert "Unknown response" in output_text
         assert "deny" in output_text.lower()
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_unknown_input_is_printed_as_escaped_text(self, mock_interactive):
         output = StringIO()
         console = Console(file=output, force_terminal=False, width=120)
@@ -407,7 +410,7 @@ class TestUnknownInput:
 class TestWhitespaceHandling:
     """Tests for input whitespace handling."""
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_whitespace_around_input_is_stripped(self, mock_interactive):
         """Test that whitespace around input is stripped."""
         output = StringIO()
@@ -423,7 +426,7 @@ class TestWhitespaceHandling:
 
         assert result == PromptResponse.ALLOW
 
-    @patch("operator_core.policy.prompt._is_interactive", return_value=True)
+    @patch("operator_core.policy.prompt.is_interactive", return_value=True)
     def test_whitespace_only_treated_as_empty(self, mock_interactive):
         """Test that whitespace-only input is treated as empty."""
         output = StringIO()
@@ -439,3 +442,24 @@ class TestWhitespaceHandling:
             )
 
         assert result == PromptResponse.DENY
+
+
+@pytest.mark.parametrize("name, expected", [
+    (r"\msys-1888ae32e00d56aa-pty0-from-master", True),
+    (r"\cygwin-e022582115c10879-pty12-from-master", True),
+    (r"\msys-1888ae32e00d56aa-pty0-to-master", False),
+    (r"\msys-1888ae32e00d56aa-pty0-from-master-x", False),
+    (r"\LOCAL\mojo.1234", False), ("", False),
+])
+def test_git_bash_terminal_pipe_names(name, expected):
+    assert _is_msys_terminal(name) is expected
+
+
+@pytest.mark.parametrize("stdin", [subprocess.DEVNULL, subprocess.PIPE])
+def test_unattended_stdin_is_not_interactive(stdin):
+    result = subprocess.run(
+        [sys.executable, "-c", "from operator_core.policy.prompt import is_interactive; print(is_interactive())"],
+        stdin=stdin, capture_output=True, text=True, timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.stdout.strip() == "False", result.stderr

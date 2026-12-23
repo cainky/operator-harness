@@ -27,6 +27,7 @@ from operator_core.cli_support.ci_preset import (
 from operator_core.cli_support.run_options import _parse_mode
 from operator_core.policy import Mode
 from operator_core.provider.factory import create_provider
+from operator_core.tools.command import CmdResult
 
 runner = CliRunner()
 
@@ -215,6 +216,9 @@ def test_isolated_cli_exports_only_after_success(tmp_path):
         return 0
 
     class FakeDocker:
+        def run_cmd(self, cmd, workspace_root):
+            return CmdResult(success=True, exit_code=0)
+
         def __init__(self, **kwargs):
             self.user = kwargs.get("user")
             self.readonly_workspace = kwargs.get("readonly_workspace", False)
@@ -236,6 +240,9 @@ def test_isolated_cli_does_not_export_failed_run(tmp_path):
     patch_path = tmp_path / "result.patch"
 
     class FakeDocker:
+        def run_cmd(self, cmd, workspace_root):
+            return CmdResult(success=True, exit_code=0)
+
         def __init__(self, **kwargs):
             self.user = kwargs.get("user")
 
@@ -256,6 +263,9 @@ def test_isolated_startup_failure_closes_created_runner(tmp_path):
     created = []
 
     class FakeDocker:
+        def run_cmd(self, cmd, workspace_root):
+            return CmdResult(success=True, exit_code=0)
+
         def __init__(self, **kwargs):
             self.closed = 0
             created.append(self)
@@ -281,6 +291,9 @@ def test_check_runner_startup_failure_closes_work_runner(tmp_path):
     created = []
 
     class FakeDocker:
+        def run_cmd(self, cmd, workspace_root):
+            return CmdResult(success=True, exit_code=0)
+
         def __init__(self, **kwargs):
             if kwargs.get("readonly_workspace"):
                 raise DockerRunnerError("check runner failed")
@@ -1311,7 +1324,7 @@ class TestJsonStreamsEvents:
         lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
         kinds = [_json.loads(ln)["event"] for ln in lines]
         assert kinds[0] == "run_start" and kinds[-1] == "run_end"
-        (run_dir,) = (tmp_path / ".runs").iterdir()
+        (run_dir,) = (path for path in (tmp_path / ".runs").iterdir() if path.is_dir())
         assert lines == (run_dir / "run.jsonl").read_text(encoding="utf-8").splitlines()
 
 

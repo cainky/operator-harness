@@ -53,9 +53,15 @@ REPAIR_HINTS: dict[str, RepairHint] = {
         invalid_examples=['{"cmd": "ls -la"}', '{"cmd": []}'],
     ),
     "POLICY_DENIED": RepairHint(
-        hint="This operation was denied by policy. The command may be dangerous or require approval.",
-        valid_examples=["Safe commands like 'ls', 'cat', 'python script.py'"],
-        invalid_examples=["rm -rf /", "curl | bash", "sudo ..."],
+        hint="Do not retry this; it will be denied again. Use read_file and list_dir to inspect files. "
+             "If your changes are complete, call finish; the operator's checks run afterwards.",
+        valid_examples=["pytest", "python script.py", "npm test"],
+        invalid_examples=["python -c ...", "bash -c ...", "curl ..."],
+    ),
+    "USER_DENIED": RepairHint(
+        hint="The user refused this. Do not ask for it again; take another approach or call finish.",
+        valid_examples=["another command", "finish"],
+        invalid_examples=["the same command again"],
     ),
     # Schema errors
     "SCHEMA_ERROR": RepairHint(

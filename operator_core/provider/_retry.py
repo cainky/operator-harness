@@ -13,6 +13,17 @@ from . import CompletionResult
 from ._http import api_endpoint, post_bounded_json
 
 
+def _error_message(body: bytes) -> str:
+    """Return the message inside a JSON error body, or the body itself."""
+    text = body.decode("utf-8", errors="replace")
+    try:
+        error = json.loads(text)["error"]
+        message = error["message"] if isinstance(error, dict) else error
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return text
+    return message if isinstance(message, str) and message else text
+
+
 class ProviderRetry:
     """Retry transport failures while adapters supply endpoint and error types."""
 
@@ -64,7 +75,7 @@ class ProviderRetry:
                 # Check for other errors
                 if status_code != 200:
                     raise self._http_error(
-                        f"HTTP {status_code}: {body.decode('utf-8', errors='replace')}",
+                        f"HTTP {status_code}: {_error_message(body)}",
                         status_code=status_code,
                     )
 

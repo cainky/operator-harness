@@ -80,7 +80,7 @@ async def test_invalid_fallback_arguments_request_retry(temp_workspace, run_log,
     engine = AgentEngine(provider=provider, workspace=temp_workspace, run_log=run_log,
                          policy=policy, text_tool_fallback="on")
     assert await engine.run("task") == ExitCode.SUCCESS
-    assert "fallback:invalid_json" in provider.messages_received[1][-1].content
+    assert "NOT run because its JSON is invalid" in provider.messages_received[1][-1].content
     assert not any(message.role == "tool" for message in provider.messages_received[1])
 
 

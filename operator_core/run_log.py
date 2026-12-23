@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
@@ -38,9 +39,12 @@ class RunLog:
         run_id: str,
         config: dict[str, Any] | None = None,
         echo: TextIO | None = None,
+        on_event: Callable[[BaseEvent], None] | None = None,
     ) -> None:
         # echo: also write every event line here (``--json`` streams events to stdout).
         self._echo = echo
+        # on_event: called after each event is on disk (progress display).
+        self._on_event = on_event
         run_id = validate_run_id(run_id)
         self.runs_dir = Path(os.path.abspath(runs_dir))
         self.run_id = run_id
@@ -54,6 +58,11 @@ class RunLog:
             safe_run_dir.mkdir()
         with anchored_path(self.runs_dir, self.artifacts_dir) as safe_artifacts_dir:
             safe_artifacts_dir.mkdir()
+        # Runs usually live inside the user's project; keep them out of its commits.
+        ignore_file = self.runs_dir / ".gitignore"
+        if not os.path.lexists(ignore_file):
+            with anchored_path(self.runs_dir, ignore_file) as safe_ignore:
+                safe_ignore.write(b"*\n")
 
         # Create the initial log through the same anchored atomic write boundary used
         # for later artifacts. The chain covers only events written by this object.
@@ -89,6 +98,8 @@ class RunLog:
         if self._echo is not None:
             self._echo.write(line + "\n")
             self._echo.flush()
+        if self._on_event is not None:
+            self._on_event(event)
 
     @property
     def chain_head(self) -> str:

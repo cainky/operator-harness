@@ -377,7 +377,7 @@ def test_cli_prints_head_and_verify_detects_tampering(tmp_path):
     assert r.exit_code == 0
     assert "log chain head" in r.stderr
     head = r.stderr.split("log chain head ")[1].split()[0]
-    (run_dir,) = (tmp_path / ".runs").iterdir()
+    (run_dir,) = (path for path in (tmp_path / ".runs").iterdir() if path.is_dir())
     runs = str(tmp_path / ".runs")
 
     ok = runner.invoke(app, ["replay", run_dir.name, "--verify", "--runs-dir", runs,

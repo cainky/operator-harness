@@ -283,3 +283,43 @@ class TestPolicyIntegration:
         event = next(e for e in run_log.read_events() if e["event"] == "policy_decision")
         assert event["decision"] == "deny"
         assert "invalid_policy_decision" in event["reason_codes"]
+
+
+async def test_aborting_at_a_prompt_stops_the_run(temp_workspace, run_log):
+    from operator_core.policy.prompt import ApprovalAborted
+
+    async def abort(tool, message):
+        raise ApprovalAborted
+
+    provider = MockProvider([make_response(tool_calls=[
+        make_tool_call("run_cmd", {"cmd": ["curl", "https://example.com"]}, "a"),
+        make_tool_call("write_file", {"path": "after.txt", "content": "x"}, "b"),
+    ])])
+    engine = AgentEngine(
+        provider=provider, workspace=temp_workspace, run_log=run_log,
+        policy=PolicyEngine(mode=Mode.NORMAL, interactive=True), confirmation_callback=abort,
+    )
+    assert await engine.run("task") == ExitCode.USER_ABORT
+    assert provider.call_count == 1
+    assert not (temp_workspace / "after.txt").exists()
+    assert run_log.read_events()[-1]["stop_reason"] == "user_abort"
+
+
+async def test_denied_command_tells_the_model_not_to_retry(temp_workspace, run_log):
+    provider = MockProvider([
+        make_response(tool_calls=[make_tool_call("run_cmd", {"cmd": ["python", "-c", "1"]})]),
+    ])
+    engine = AgentEngine(
+        provider=provider, workspace=temp_workspace, run_log=run_log,
+        policy=PolicyEngine(mode=Mode.NORMAL, interactive=False),
+    )
+    assert await engine.run("task") == ExitCode.SUCCESS
+    feedback = provider.messages_received[1][-1].content
+    assert "POLICY_DENIED" in feedback and "Do not retry" in feedback and "finish" in feedback
+
+
+def test_system_prompt_does_not_reveal_the_host_path(temp_workspace, run_log, policy):
+    engine = AgentEngine(provider=MockProvider(), workspace=temp_workspace, run_log=run_log, policy=policy)
+    assert str(temp_workspace) not in engine.system_prompt
+    assert temp_workspace.name not in engine.system_prompt.replace("project workspace", "")\
+        .replace("the workspace", "")

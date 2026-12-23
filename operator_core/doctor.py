@@ -21,6 +21,8 @@ from operator_core.runners.detect import (
     wsl_available,
 )
 
+DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:14b"
+
 
 class CheckStatus(str, Enum):
     """Status of a diagnostic check."""
@@ -55,6 +57,15 @@ async def check_ollama(base_url: str = "http://localhost:11434") -> CheckResult:
             response = await client.get(f"{base_url}/api/version")
             if response.status_code == 200:
                 version = response.json().get("version", "unknown")
+                tags = await client.get(f"{base_url}/api/tags")
+                installed = {model.get("name") for model in tags.json().get("models", [])}
+                if DEFAULT_OLLAMA_MODEL not in installed:
+                    return CheckResult(
+                        "Ollama",
+                        CheckStatus.WARN,
+                        f"Connected (v{version}); default model {DEFAULT_OLLAMA_MODEL} is not installed",
+                        f"Run: ollama pull {DEFAULT_OLLAMA_MODEL}, or pass --model",
+                    )
                 return CheckResult("Ollama", CheckStatus.OK, f"Connected (v{version})")
             return CheckResult(
                 "Ollama",
@@ -63,6 +74,8 @@ async def check_ollama(base_url: str = "http://localhost:11434") -> CheckResult:
                 "Unexpected response from Ollama server",
             )
     except httpx.ConnectError:
+        if os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY"):
+            return CheckResult("Ollama", CheckStatus.SKIP, "Not running (an API key is set, so optional)")
         return CheckResult(
             "Ollama",
             CheckStatus.FAIL,
@@ -246,20 +259,6 @@ def check_environment() -> CheckResult:
             "Required environment variables not set",
         )
     return CheckResult("Environment", CheckStatus.OK, "Required vars present")
-
-
-def check_telegram() -> CheckResult:
-    """Check Telegram configuration (optional).
-
-    Returns:
-        CheckResult with Telegram status
-    """
-    token = os.environ.get("TELEGRAM_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-
-    if not token or not chat_id:
-        return CheckResult("Telegram", CheckStatus.SKIP, "Not configured (optional)")
-    return CheckResult("Telegram", CheckStatus.OK, "Configured")
 
 
 def check_wsl() -> CheckResult:
@@ -491,7 +490,6 @@ async def run_all_checks(workspace: Path | None = None) -> list[CheckResult]:
     checks.append(check_run_cmd())
     checks.append(check_kill_tree())
     checks.append(check_environment())
-    checks.append(check_telegram())
     checks.append(check_wsl())
     checks.append(check_wsl_runner())
 

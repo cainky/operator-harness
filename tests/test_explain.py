@@ -209,14 +209,12 @@ class TestExplainProtocolViolation:
         run_dir = tmp_path / "test_run"
         _write_jsonl(run_dir, [
             _base_start(),
-            _error_event(error_type="protocol_violation", error_message="Malformed JSON"),
-            _error_event(error_type="protocol_violation", error_message="Bad tool name", event_id=56),
             _base_end(stop_reason="protocol_violation"),
         ])
         report = explain_run(run_dir)
         assert report.status == "protocol_violation"
         assert report.exit_code == 6
-        assert report.protocol_violations == 2
+        assert "valid tool call" in report.reason
         assert any("model" in r.lower() for r in report.recommendations)
 
 
@@ -261,7 +259,7 @@ class TestExplainLoop:
         report = explain_run(run_dir)
         assert report.status == "loop"
         assert report.exit_code == 3
-        assert any("loop" in r.lower() for r in report.recommendations)
+        assert "loop" in report.reason.lower() and report.recommendations
 
 
 class TestExplainCrash:

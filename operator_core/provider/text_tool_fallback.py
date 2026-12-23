@@ -17,12 +17,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from operator_core._json_values import validate_json_values
 
 _FENCE = "```"
+# Start of an unfenced tool-call object. Attempts are capped because each failed
+# decode can scan to the end of a long, hostile message.
+_BARE_CALL = re.compile(r'\{\s*"(?:name|tool|arguments)"\s*:')
+_MAX_BARE_CALL_ATTEMPTS = 16
 
 
 def validate_text_tool_fallback(value: object) -> str:
@@ -54,6 +59,37 @@ def _fenced_json_blocks(text: str) -> list[str]:
     return blocks
 
 
+def _trailing_calls(text: str) -> tuple[list[str], str | None]:
+    """Return unfenced tool-call objects if the last one ends the message.
+
+    The second value explains why the last attempt was not valid JSON, if it was not.
+
+    Models such as qwen2.5-coder explain the next step and then write the call as
+    plain JSON. An object followed by more prose is an example, not a request.
+    """
+    decoder = json.JSONDecoder()
+    found: list[str] = []
+    error = None
+    end = 0
+    for _ in range(_MAX_BARE_CALL_ATTEMPTS):
+        match = _BARE_CALL.search(text, end)
+        if match is None:
+            break
+        try:
+            _, end = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError as exc:
+            error = f"{exc.msg}:{exc.pos - match.start()}"
+            end = match.end()
+            continue
+        except (ValueError, RecursionError):
+            error = "unparseable_value"
+            end = match.end()
+            continue
+        error = None
+        found.append(text[match.start():end])
+    return (found if found and text.endswith(found[-1]) else []), error
+
+
 @dataclass
 class TextToolParseResult:
     """Result of attempting to parse a tool call from text."""
@@ -65,18 +101,21 @@ class TextToolParseResult:
     error: str | None = None
 
 
-def _extract_json_candidates(text: str) -> list[str]:
+def _extract_json_candidates(text: str) -> tuple[list[str], str | None]:
     """Extract potential JSON object candidates from text.
 
-    Returns a deduplicated list preserving discovery order.
+    Returns a deduplicated list preserving discovery order, and the JSON error of
+    a tool call that was attempted but could not be read.
     Only extracts from:
     1. Fenced ```json blocks
     2. Bare JSON if the entire text is a single object
+    3. Bare tool-call objects when one ends the message
     """
     if not text:
-        return []
+        return [], None
 
     candidates: list[str] = []
+    call_error = None
 
     # 1) Fenced json blocks
     for candidate in _fenced_json_blocks(text):
@@ -89,6 +128,10 @@ def _extract_json_candidates(text: str) -> list[str]:
         # Only add if not already found in a fence
         if stripped not in candidates:
             candidates.append(stripped)
+    else:
+        # 3) Prose, then the call
+        calls, call_error = _trailing_calls(stripped)
+        candidates.extend(calls)
 
     # Dedupe while preserving order
     seen: set[str] = set()
@@ -98,7 +141,7 @@ def _extract_json_candidates(text: str) -> list[str]:
             seen.add(c)
             result.append(c)
 
-    return result
+    return result, call_error
 
 
 def parse_tool_call_from_text(text: str) -> TextToolParseResult:
@@ -114,7 +157,10 @@ def parse_tool_call_from_text(text: str) -> TextToolParseResult:
     Returns:
         TextToolParseResult with ok=True if successful, error details otherwise
     """
-    candidates = _extract_json_candidates(text)
+    candidates, call_error = _extract_json_candidates(text)
+
+    if call_error is not None:
+        return TextToolParseResult(ok=False, error=f"invalid_json:{call_error}")
 
     if not candidates:
         return TextToolParseResult(ok=False, error="no_json_candidate")

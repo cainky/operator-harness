@@ -22,6 +22,7 @@ from operator_core.provider import (
     Message,
     ToolSchema,
 )
+from operator_core.provider.text_tool_fallback import parse_tool_call_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,13 @@ def _oracle_toolcall_basic(result: CompletionResult) -> CaseResult:
     }
 
     if not result.tool_calls:
+        parsed = parse_tool_call_from_text(result.content or "")
+        if parsed.ok and parsed.name == "echo_text":
+            return CaseResult(
+                "toolcall.basic", TestStatus.FAIL,
+                "tool call sent as text; runs still work through --text-tool-fallback auto (the default)",
+                obs,
+            )
         return CaseResult("toolcall.basic", TestStatus.FAIL, "no tool call received", obs)
 
     tc = result.tool_calls[0]

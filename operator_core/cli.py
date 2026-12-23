@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ from rich.text import Text
 from operator_core._async_cleanup import await_cleanup
 from operator_core.cli_support.formatting import describe_run_dir, format_doctor_report
 from operator_core.cli_support.mcp_options import validate_mcp_serve_options
+from operator_core.cli_support.outcome import ProgressLines, outcome_text
 from operator_core.cli_support.run_lifecycle import (
     _close_unstarted_resources,
     _create_workspace,
@@ -32,12 +34,17 @@ from operator_core.cli_support.run_options import (
     resolve_run_settings,
     validate_isolated_options,
 )
-from operator_core.cli_support.runner_factory import create_runner, docker_user_for_tier
+from operator_core.cli_support.runner_factory import (
+    container_check_problem,
+    create_runner,
+    docker_user_for_tier,
+)
 from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
-from operator_core.events import reset_event_counter
+from operator_core.events import BaseEvent, reset_event_counter
 from operator_core.isolated_workspace import IsolatedWorkspace, IsolationError, apply_isolated_patch
 from operator_core.policy import Mode, PolicyEngine
 from operator_core.policy.display import visible_lines
+from operator_core.policy.prompt import is_interactive
 from operator_core.provider.factory import create_provider
 from operator_core.provider.text_tool_fallback import validate_text_tool_fallback
 from operator_core.run_log import RunLog, validate_run_id
@@ -75,6 +82,14 @@ def _main(
     ),
 ) -> None:
     """Run untrusted LLM coding agents in a guarded sandbox"""
+    # A legacy Windows code page must not turn a model-chosen file name into a crash.
+    for stream in (sys.stdout, sys.stderr):
+        _reconfigure(stream, errors="backslashreplace")
+
+
+def _reconfigure(stream: object, **options: str) -> None:
+    if isinstance(stream, io.TextIOWrapper):
+        stream.reconfigure(**options)
 
 
 def _print_log_text(text: str) -> None:
@@ -83,7 +98,18 @@ def _print_log_text(text: str) -> None:
     Logs hold model-chosen strings; printed as Rich markup or with raw escape
     sequences they could hide or redraw lines in front of the person auditing them.
     """
-    console.print(Text(visible_lines(text)), highlight=False)
+    # Let the terminal wrap: inserted line breaks would split commands and paths.
+    console.print(Text(visible_lines(text)), highlight=False, soft_wrap=True)
+
+
+def _print_outcome(run_dir: Path, exit_code: ExitCode, *, checks_configured: bool) -> None:
+    try:
+        text = outcome_text(run_dir, checks_configured=checks_configured)
+    except (OSError, ValueError) as exc:
+        # The log can exceed read limits or be damaged by a command; the exit code stands.
+        text = f"Run ended with exit code {exit_code.value} (summary unavailable: {type(exc).__name__})"
+    console.print()
+    _print_log_text(text)
 
 
 async def _run_agent(
@@ -133,10 +159,13 @@ async def _run_agent(
             raise error
 
     try:
+        if json_output:
+            _reconfigure(sys.stdout, encoding="utf-8")
         reset_event_counter()
         run_id = _generate_run_id()
         provider, model_name = create_provider(model=model, base_url=base_url, api_key=api_key)
-        policy = PolicyEngine(mode=mode, interactive=not json_output)
+        # Without a terminal nobody can answer a prompt (piped stdin, `run -`, CI).
+        policy = PolicyEngine(mode=mode, interactive=not json_output and is_interactive())
         budget = BudgetConfig(max_steps=max_steps, max_wall_time_s=timeout,
                               max_context_tokens=max_context_tokens,
                               max_output_tokens=max_output_tokens)
@@ -150,8 +179,15 @@ async def _run_agent(
             source_workspace=source_workspace,
         )
 
+        progress = ProgressLines()
+
+        def show_progress(event: BaseEvent) -> None:
+            if line := progress.line_for(event):
+                _print_log_text(line)
+
         run_log = RunLog(runs_dir=runs_dir, run_id=run_id, config=config,
-                         echo=sys.stdout if json_output else None)
+                         echo=sys.stdout if json_output else None,
+                         on_event=None if json_output else show_progress)
 
         engine = AgentEngine(
             provider=provider, workspace=workspace, run_log=run_log, policy=policy,
@@ -175,7 +211,7 @@ async def _run_agent(
         exit_code = await engine.run(task)
 
         if not json_output:
-            console.print(f"[bold]Run completed with exit code: {exit_code.value}[/bold]")
+            _print_outcome(run_log.run_dir, exit_code, checks_configured=bool(done_checks))
 
         return exit_code.value
 
@@ -387,6 +423,12 @@ def run(
                     pids_limit=docker_pids, readonly_root=True, allow_root=False,
                     readonly_workspace=True, user=docker_user,
                 )
+            if done_checks and runner_type.lower() == "docker":
+                problem = container_check_problem(runner, done_checks, ws, docker_image)
+                if problem is not None:
+                    typer.echo(f"Error: --check cannot run: {problem}", err=True)
+                    raise typer.Exit(code=1)
+
             async def run_with_owned_runners() -> int:
                 nonlocal runner_handed_off
                 runner_handed_off = True
@@ -424,7 +466,11 @@ def run(
                 if not runner_handed_off:
                     run_coro.close()
             if isolated is not None and exit_code == 0:
-                typer.echo(f"Patch written to {patch_out}", err=True)
+                typer.echo(
+                    f"Patch written to {patch_out}\nReview it, then: operator-harness "
+                    f'apply-isolated-patch "{patch_out}" --workspace "{isolated.source}"',
+                    err=True,
+                )
     except (IsolationError, DockerRunnerError, OSError, ValueError, subprocess.SubprocessError) as exc:
         if not isolated_mode:
             raise
@@ -608,15 +654,14 @@ def list_runs(
         return
 
     # Find run directories
-    run_dirs = sorted(runs_dir.iterdir(), reverse=True)[:limit]
+    run_dirs = sorted((path for path in runs_dir.iterdir() if path.is_dir()), reverse=True)[:limit]
 
     if not run_dirs:
         typer.echo("No runs found.")
         return
 
     for run_dir in run_dirs:
-        if run_dir.is_dir():
-            _print_log_text(describe_run_dir(runs_dir, run_dir))
+        _print_log_text(describe_run_dir(runs_dir, run_dir))
 
 
 @app.command()
@@ -844,9 +889,10 @@ def provider_validate(
             console.print(Text(f"Failed to create provider: {visible_lines(str(exc))}", style="red"))
         raise typer.Exit(code=3)
 
-    try:
-        report = asyncio.run(
-            validate_provider(
+    async def validate_and_close():
+        # The HTTP client belongs to this event loop, so it must be closed in it.
+        try:
+            return await validate_provider(
                 provider=llm_provider,
                 model=model_name,
                 provider_name=provider,
@@ -856,13 +902,15 @@ def provider_validate(
                 strict=strict,
                 stream=stream,
             )
-        )
+        finally:
+            await llm_provider.close()
+
+    try:
+        report = asyncio.run(validate_and_close())
     except Exception as exc:
         if not json_output:
             console.print(Text(f"Provider unreachable: {visible_lines(str(exc))}", style="red"))
         raise typer.Exit(code=3)
-    finally:
-        asyncio.run(llm_provider.close())
 
     # Output
     if json_output:
