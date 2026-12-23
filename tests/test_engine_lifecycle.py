@@ -453,8 +453,8 @@ class TestCancellationAndCleanup:
         command_script = temp_workspace / "long-command.py"
         command_script.write_text(
             "import os, pathlib, time\n"
-            f"pathlib.Path({str(started)!r}).write_text('started')\n"
             f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            f"pathlib.Path({str(started)!r}).write_text('started')\n"
             "time.sleep(30)\n"
             f"pathlib.Path({str(finished)!r}).write_text('finished')\n",
             encoding="utf-8",
