@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
@@ -99,7 +100,13 @@ class RunLog:
             self._echo.write(line + "\n")
             self._echo.flush()
         if self._on_event is not None:
-            self._on_event(event)
+            # Progress display is cosmetic: a closed pipe or a terminal encoding error
+            # must not stop a run whose event is already safely on disk.
+            try:
+                self._on_event(event)
+            except Exception as exc:
+                self._on_event = None
+                logging.getLogger(__name__).warning("Progress display disabled: %s", type(exc).__name__)
 
     @property
     def chain_head(self) -> str:

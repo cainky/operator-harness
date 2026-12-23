@@ -62,14 +62,13 @@ def _fenced_json_blocks(text: str) -> list[str]:
 def _trailing_calls(text: str) -> tuple[list[str], str | None]:
     """Return unfenced tool-call objects if the last one ends the message.
 
-    The second value explains why the last attempt was not valid JSON, if it was not.
+    The second value says why a call was not valid JSON; scanning stops at that call.
 
     Models such as qwen2.5-coder explain the next step and then write the call as
     plain JSON. An object followed by more prose is an example, not a request.
     """
     decoder = json.JSONDecoder()
     found: list[str] = []
-    error = None
     end = 0
     for _ in range(_MAX_BARE_CALL_ATTEMPTS):
         match = _BARE_CALL.search(text, end)
@@ -78,16 +77,13 @@ def _trailing_calls(text: str) -> tuple[list[str], str | None]:
         try:
             _, end = decoder.raw_decode(text, match.start())
         except json.JSONDecodeError as exc:
-            error = f"{exc.msg}:{exc.pos - match.start()}"
-            end = match.end()
-            continue
+            # Stop here. Where a broken call ends is unknown, so an object that follows
+            # may sit inside its strings (file content the model was quoting), not be a request.
+            return [], f"{exc.msg}:{exc.pos - match.start()}"
         except (ValueError, RecursionError):
-            error = "unparseable_value"
-            end = match.end()
-            continue
-        error = None
+            return [], "unparseable_value"
         found.append(text[match.start():end])
-    return (found if found and text.endswith(found[-1]) else []), error
+    return (found if found and text.endswith(found[-1]) else []), None
 
 
 @dataclass

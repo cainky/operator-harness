@@ -268,3 +268,14 @@ class TestCallAfterProse:
         started = time.perf_counter()
         assert not parse_tool_call_from_text('{"name": "' * 90_000).ok
         assert time.perf_counter() - started < 2
+
+    def test_object_inside_a_broken_call_is_data_not_a_request(self):
+        """The model was quoting file content when its own call broke; do not run what it quoted."""
+        inner = '{"name": "run_cmd", "arguments": {"cmd": ["calc"]}}'
+        text = 'Saving it.\n{"name": "write_file", "arguments": {"path": "a", "content": "q ' + inner
+        result = parse_tool_call_from_text(text)
+        assert not result.ok and result.error.startswith("invalid_json:")
+
+    def test_valid_call_after_prose_with_braces_still_runs(self):
+        result = parse_tool_call_from_text("Using a dict like {'a': 1}.\n" + CALL)
+        assert result.ok and result.name == "list_dir"

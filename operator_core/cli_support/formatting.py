@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from rich.markup import escape
 
+from operator_core.policy.display import visible_lines
 from operator_core.run_log import validate_run_id
 
 if TYPE_CHECKING:
@@ -43,7 +44,7 @@ def format_doctor_report(checks: Sequence[CheckResult], *, verbose: bool, encodi
 
     for check in checks:
         symbol = status_symbols.get(check.status, "?")
-        line = f"  {symbol} [bold]{check.name:12}[/bold] {escape(check.message)}"
+        line = f"  {symbol} [bold]{check.name:12}[/bold] {escape(visible_lines(check.message))}"
         lines.append(line)
 
         if check.status in counts:
@@ -51,7 +52,7 @@ def format_doctor_report(checks: Sequence[CheckResult], *, verbose: bool, encodi
 
         # Show details in verbose mode
         if verbose and check.details:
-            lines.append(f"               [dim]{escape(check.details)}[/dim]")
+            lines.append(f"               [dim]{escape(visible_lines(check.details))}[/dim]")
 
     lines.append("")
     warnings = counts[CheckStatus.WARN]

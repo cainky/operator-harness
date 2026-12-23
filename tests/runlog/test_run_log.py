@@ -204,3 +204,21 @@ def test_run_log_read_events_bounds_total_json_complexity(runs_dir: Path, monkey
 
     with pytest.raises(run_log_module._chain.RunLogJsonComplexityError, match="total read limit"):
         log.read_events()
+
+
+def test_progress_callback_failure_does_not_stop_logging(runs_dir: Path):
+    """A closed pipe or terminal encoding error in the display must not stop a run."""
+    reset_event_counter()
+    seen = []
+
+    def broken_display(event):
+        seen.append(event)
+        raise BrokenPipeError("stdout closed")
+
+    log = RunLog(runs_dir=runs_dir, run_id="display", on_event=broken_display)
+    for step in range(3):
+        log.write(RunStartEvent(run_id="display", schema_version="1.0", workspace_root=f"w{step}",
+                                mode="normal", model="m"))
+
+    assert len(seen) == 1  # dropped after its first failure
+    assert len(log.read_events()) == 3

@@ -127,9 +127,10 @@ class TestRunCmd:
 
         monkeypatch.setattr(command, "ProcessTree", slow_supervision)
         monkeypatch.setattr(command, "_wait_for_process", record_wait)
-        result = run_cmd([sys.executable, "-c", "pass"], tmp_path, timeout_s=1)
+        # A generous timeout: a busy machine can take over a second to start Python.
+        result = run_cmd([sys.executable, "-c", "pass"], tmp_path, timeout_s=30)
         assert result.success
-        assert 0 < timeouts[0] < 0.98
+        assert 0 < timeouts[0] < 29.97
 
     def test_simple_command_success(self, tmp_path):
         """Should execute simple command successfully."""

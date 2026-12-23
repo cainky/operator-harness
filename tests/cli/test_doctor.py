@@ -442,3 +442,16 @@ class TestDoctorCommand:
                 mock_checks.assert_called_once()
                 call_args = mock_checks.call_args
                 assert call_args[0][0] == Path(tmpdir)
+
+
+def test_doctor_report_escapes_terminal_control_text_from_servers():
+    """A model server chooses parts of these messages; they must not redraw the terminal."""
+    from operator_core.cli_support.formatting import format_doctor_report
+    from operator_core.doctor import CheckResult, CheckStatus
+
+    hostile = "ok\x1b[2J\x1b]0;owned\x07 [red]x[/red]"
+    body, _ = format_doctor_report(
+        [CheckResult("Ollama", CheckStatus.WARN, hostile, details=hostile)], verbose=True, encoding="utf-8",
+    )
+    assert "\x1b" not in body and "\x07" not in body
+    assert "\\x1b[2J" in body
