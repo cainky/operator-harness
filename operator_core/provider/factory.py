@@ -19,8 +19,8 @@ def create_provider(
 
     Model format: [provider/]model_name
     Examples:
-        - "qwen2.5-coder:14b" -> OpenAI-compatible (Ollama default)
-        - "ollama/qwen2.5-coder:14b" -> OpenAI-compatible with Ollama URL
+        - "qwen3.5:9b" -> OpenAI-compatible (Ollama default)
+        - "ollama/qwen3.5:9b" -> OpenAI-compatible with Ollama URL
         - "anthropic/claude-3-5-sonnet" -> Anthropic
         - "claude-3-5-sonnet" -> Anthropic (auto-detected)
         - "openai/gpt-4" -> OpenAI-compatible with OpenAI URL

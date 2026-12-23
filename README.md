@@ -51,7 +51,9 @@ The product is the **run loop**: engine, policy, runners, done-checks, isolated 
 ## Quick start
 
 ```bash
+git clone https://github.com/cainky/operator-harness && cd operator-harness
 pipx install .          # or: uv tool install .
+ollama pull qwen3.5:9b  # the default model
 operator-harness doctor # verify Python, Docker, WSL, provider connectivity
 operator-harness run "create a hello world Python script"
 operator-harness run "add a /hello endpoint and run tests" --workspace ./my-repo
@@ -60,7 +62,7 @@ operator-harness run "run tests and fix failures" --ci --json
 
 `--ci` uses the Docker runner unless you pass `--runner` explicitly, plus safe mode, JSON output and tight budgets. For the recommended review-first workflow, see [docs/isolated-runs.md](docs/isolated-runs.md).
 
-Requirements: Python 3.11+, a model provider (Ollama, OpenAI-compatible, or Anthropic), Docker for container isolation. The optional MCP sandbox server needs `pip install "operator-harness[mcp]"` and Docker.
+Requirements: Python 3.11+, a model provider (Ollama, OpenAI-compatible, or Anthropic), Docker for container isolation. The optional MCP sandbox server needs `pipx install ".[mcp]"` (from the checkout) and Docker. The package is not on PyPI; install from the repository.
 
 ## Safety model
 
@@ -126,7 +128,7 @@ Configuration comes from CLI flags, then defaults. Environment variables are not
 
 | Setting | CLI flag | Default |
 |---------|----------|---------|
-| Model | `--model` | `ollama/qwen2.5-coder:14b` |
+| Model | `--model` | `ollama/qwen3.5:9b` |
 | Mode | `--mode` | `normal` |
 | Max steps | `--max-steps` | `50` |
 | Timeout | `--timeout` | `600` (seconds) |

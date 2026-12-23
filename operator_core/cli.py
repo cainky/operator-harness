@@ -248,7 +248,7 @@ def run(
         None, "--workspace", "-w", help="Workspace directory"
     ),
     model: str = typer.Option(
-        "ollama/qwen2.5-coder:14b", "--model", "-m", help="Model to use"
+        "ollama/qwen3.5:9b", "--model", "-m", help="Model to use"
     ),
     mode: str = typer.Option(
         "normal", "--mode", help="Execution mode: normal, safe, or yolo (yolo also needs --yes)"
@@ -668,7 +668,7 @@ def list_runs(
 def config() -> None:
     """Show configuration."""
     config_data = {
-        "default_model": "ollama/qwen2.5-coder:14b",
+        "default_model": "ollama/qwen3.5:9b",
         "default_mode": "normal",
         "default_max_steps": 50,
         "default_timeout": 600,
@@ -752,7 +752,7 @@ def mcp_serve(
         from operator_core.mcp.server import LOOPBACK_HOSTS, MCPServer
     except ImportError as e:
         typer.echo(
-            f"Error: MCP dependencies not installed. Run: pip install 'operator-harness[mcp]'\n{e}",
+            f"Error: MCP dependencies not installed. From a checkout, run: pipx install '.[mcp]'  (or: uv tool install '.[mcp]')\n{e}",
             err=True,
         )
         raise typer.Exit(code=1)

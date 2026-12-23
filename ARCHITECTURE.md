@@ -327,7 +327,7 @@ Deterministic, zero-LLM summary of a completed run. Reads only from the JSONL ev
 
 ### Artifact Redaction (`operator_core/redaction.py`)
 
-Pattern-based credential scrubbing for command output. Applied in-memory before disk writes. Covers AWS keys, GitHub tokens, JWTs, PEM blocks, connection strings, and more. Includes partial-PEM and binary-output warnings.
+Pattern-based credential scrubbing for command output. Opt-in with `--redact-artifacts`; when enabled it is applied in memory before disk writes. Covers AWS keys, GitHub tokens, JWTs, PEM blocks, connection strings, and more. Includes partial-PEM and binary-output warnings.
 
 ### Run Verification (`operator_core/verify.py`)
 

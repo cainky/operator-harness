@@ -21,7 +21,7 @@ from operator_core.runners.detect import (
     wsl_available,
 )
 
-DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:14b"
+DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
 
 
 class CheckStatus(str, Enum):
@@ -412,7 +412,7 @@ def check_mcp_deps() -> CheckResult:
             "MCP Deps",
             CheckStatus.SKIP,
             "Not installed (optional)",
-            "Install with: pip install 'operator-harness[mcp]'",
+            "From a checkout, install with: pipx install '.[mcp]'",
         )
 
 

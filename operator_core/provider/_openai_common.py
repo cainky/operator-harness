@@ -16,7 +16,7 @@ class OpenAICompatibleAdapter(OpenAIWireFormat, ProviderRetry):
         self,
         messages: list[Message],
         tools: list[ToolSchema] | None = None,
-        model: str = "qwen2.5-coder:14b",
+        model: str = "qwen3.5:9b",
         temperature: float = 0.0,
         max_tokens: int | None = None,
         tool_choice: str | dict[str, Any] | None = None,

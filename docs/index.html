@@ -51,16 +51,20 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 <div class="card"><h3>Touching secrets</h3><p>.env files, keys and credential files are blocked, and you can add your own rules in a .operatorignore file.</p></div>
 <div class="card"><h3>Dangerous commands</h3><p>Each command is classed safe, dangerous or hard-deny. Hard-deny always blocks. Dangerous ones prompt, or fail when nobody is there to answer.</p></div>
 <div class="card"><h3>Runaway runs</h3><p>Hard caps on steps, tool calls, wall time, and failures, plus loop detection.</p></div>
-<div class="card"><h3>Leaked credentials</h3><p>Output is scrubbed of cloud keys, tokens, JWTs, PEM blocks and connection strings before it is logged and before the model sees it.</p></div>
+<div class="card"><h3>Leaked credentials</h3><p>With <code>--redact-artifacts</code>, command output is scrubbed of cloud keys, tokens, JWTs, PEM blocks and connection strings before it is logged and before the model sees it. It is off by default.</p></div>
 <div class="card"><h3>Edited history</h3><p>The run log is hash-chained. Edits, deletions and reordering are caught, including by the model mid-run.</p></div>
 </div>
 </section>
 
 <section id="install">
 <h2>Install and run</h2>
-<pre>uv tool install .
+<pre>git clone https://github.com/cainky/operator-harness &amp;&amp; cd operator-harness
+uv tool install .
 operator-harness doctor
 operator-harness run "add a /hello endpoint and run tests" --workspace ./my-repo</pre>
+<p>To review a change before it touches your project, run it isolated and apply the patch yourself:</p>
+<pre>operator-harness run "fix the failing tests" --tier isolated --workspace ./my-repo \
+  --patch-out ./result.patch --check "python -m pytest" --yes</pre>
 <p>For CI, <code>--ci</code> uses the Docker runner, safe mode, JSON output and tight budgets. Replay and verify any run later:</p>
 <pre>operator-harness replay &lt;run_id&gt; --verify --strict
 operator-harness report &lt;run_id&gt;</pre>
