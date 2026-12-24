@@ -10,13 +10,13 @@ from operator_core.engine import AgentEngine, ExitCode
 from operator_core.policy.engine import Mode, PolicyEngine
 from operator_core.provider import FinishReason, Message, ToolCall, ToolSchema
 from operator_core.provider.anthropic import AnthropicError, AnthropicProvider
-from operator_core.provider.ollama import OllamaProvider
 from operator_core.provider.openai_compat import OpenAICompatProvider
 from operator_core.run_log import RunLog
+from tests.scripted import read_events
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider_class", [OllamaProvider, OpenAICompatProvider, AnthropicProvider])
+@pytest.mark.parametrize("provider_class", [OpenAICompatProvider, AnthropicProvider])
 @pytest.mark.parametrize(("base_path", "expected_prefix"), [
     ("", "/v1"), ("/v1", "/v1"), ("/gateway", "/gateway/v1"), ("/gateway/v1/", "/gateway/v1"),
 ])
@@ -45,7 +45,7 @@ async def test_provider_base_url_version_is_added_once(provider_class, base_path
     assert seen == [expected_prefix + ("/messages" if anthropic else "/chat/completions")]
 
 
-@pytest.mark.parametrize("provider", [OllamaProvider(), OpenAICompatProvider()])
+@pytest.mark.parametrize("provider", [OpenAICompatProvider()])
 def test_openai_wire_tool_call_round_trip(provider):
     call = ToolCall(id="c1", name="read_file", arguments={"path": "a"},
                     arguments_raw='{"path":"a"}')
@@ -180,7 +180,7 @@ async def test_engine_sends_portable_paired_ids_to_anthropic(tmp_path, original_
                          policy=PolicyEngine(mode=Mode.YOLO, interactive=False))
     try:
         outcome = await engine.run("list the workspace")
-        assert outcome == ExitCode.SUCCESS, [e.get("error_message") for e in engine.run_log.read_events() if e["event"] == "error"]
+        assert outcome == ExitCode.SUCCESS, [e.get("error_message") for e in read_events(engine.run_log) if e["event"] == "error"]
         assert len(captured) == 2
     finally:
         await provider.close()
@@ -249,7 +249,7 @@ def test_anthropic_stop_reason_mapping(raw, expected):
 
 
 @pytest.mark.parametrize("reason", ["pause_turn", "future_reason", None, ""])
-@pytest.mark.parametrize("provider", [OllamaProvider(), OpenAICompatProvider()])
+@pytest.mark.parametrize("provider", [OpenAICompatProvider()])
 def test_openai_compatible_ambiguous_finish_does_not_authorize_tools(provider, reason):
     parsed = provider._parse_response({"choices": [{
         "message": {"tool_calls": [{"id": "c1", "function": {
@@ -270,7 +270,7 @@ def test_anthropic_missing_or_contradictory_finish_does_not_authorize_tools(reas
 
 
 @pytest.mark.parametrize("value", [[], {}, 42, "\ud800"])
-@pytest.mark.parametrize("provider", [OllamaProvider(), OpenAICompatProvider()])
+@pytest.mark.parametrize("provider", [OpenAICompatProvider()])
 def test_openai_rejects_malformed_response_text(provider, value):
     with pytest.raises(provider._http_error, match="Invalid provider response"):
         provider._parse_response({"choices": [{"message": {"content": value}}]}, 0)
@@ -284,7 +284,7 @@ def test_anthropic_rejects_malformed_response_text(value):
         )
 
 
-@pytest.mark.parametrize("provider", [OllamaProvider(), OpenAICompatProvider()])
+@pytest.mark.parametrize("provider", [OpenAICompatProvider()])
 @pytest.mark.parametrize("body", [[], {"choices": {}}, {"choices": [1]},
                                   {"choices": [{"message": []}]},
                                   {"choices": [{"finish_reason": []}]},
@@ -301,7 +301,7 @@ def test_anthropic_rejects_malformed_response_envelopes(body):
         AnthropicProvider(api_key="test")._parse_response(body, 0)
 
 
-@pytest.mark.parametrize("provider", [OllamaProvider(), OpenAICompatProvider()])
+@pytest.mark.parametrize("provider", [OpenAICompatProvider()])
 def test_openai_usage_keeps_valid_fields_and_repairs_total(provider):
     parsed = provider._parse_response({
         "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -312,7 +312,7 @@ def test_openai_usage_keeps_valid_fields_and_repairs_total(provider):
     assert parsed.usage.total_tokens == 42
 
 
-@pytest.mark.parametrize("provider", [OllamaProvider(), OpenAICompatProvider()])
+@pytest.mark.parametrize("provider", [OpenAICompatProvider()])
 def test_openai_usage_total_cannot_understate_its_components(provider):
     parsed = provider._parse_response({
         "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
@@ -339,7 +339,7 @@ def test_non_object_usage_is_ignored(provider, data):
     assert provider._parse_response(data, 0).usage is None
 
 
-@pytest.mark.parametrize("provider", [OllamaProvider(), OpenAICompatProvider()])
+@pytest.mark.parametrize("provider", [OpenAICompatProvider()])
 def test_openai_wire_rejects_non_string_tool_name_and_id(provider):
     parsed = provider._parse_response({
         "choices": [{"message": {"tool_calls": [

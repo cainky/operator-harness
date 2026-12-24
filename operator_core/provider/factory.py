@@ -8,6 +8,17 @@ from . import _PROVIDER_ALIASES, LLMProvider
 from .anthropic import AnthropicProvider
 from .openai_compat import OpenAICompatProvider
 
+DEFAULT_MODEL = "ollama/qwen3.5:9b"
+
+# Where a provider is reached when no base URL is given. Any other name means Ollama's address.
+PROVIDER_URLS = {
+    "ollama": "http://localhost:11434",
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com",
+    "together": "https://api.together.xyz",
+    "lambda": "https://api.lambdalabs.com",
+}
+
 
 def create_provider(
     model: str,
@@ -45,80 +56,17 @@ def create_provider(
         provider_name = _PROVIDER_ALIASES.get(provider_name, provider_name)
         model_name = parts[1]
 
-    # Auto-detect Anthropic from model name
     if provider_name is None and model_name.startswith("claude"):
         provider_name = "anthropic"
+    base_url = base_url or PROVIDER_URLS.get(provider_name or "", PROVIDER_URLS["ollama"])
 
-    # Route to appropriate provider
+    provider: LLMProvider
     if provider_name == "anthropic":
-        provider = AnthropicProvider(
-            api_key=api_key,
-            base_url=base_url or "https://api.anthropic.com",
-            timeout=timeout,
-        )
-        provider.name = provider_name or "openai_compat"
-        return provider, model_name
-
-    if provider_name == "openai":
-        provider = OpenAICompatProvider(
-            base_url=base_url or "https://api.openai.com",
+        provider = AnthropicProvider(api_key=api_key, base_url=base_url, timeout=timeout)
+    else:
+        if provider_name == "openai":
             # An explicit openai/ model opts the env key in, custom base URL included.
-            api_key=api_key or os.environ.get("OPENAI_API_KEY"),
-            timeout=timeout,
-        )
-        provider.name = provider_name or "openai_compat"
-        return provider, model_name
-
-    if provider_name == "ollama":
-        provider = OpenAICompatProvider(
-            base_url=base_url or "http://localhost:11434",
-            api_key=api_key,
-            timeout=timeout,
-        )
-        provider.name = provider_name or "openai_compat"
-        return provider, model_name
-
-    # Default: OpenAI-compatible with custom or Ollama URL
-    # This handles: runpod/, vllm/, lmstudio/, or no prefix
-    provider = OpenAICompatProvider(
-        base_url=base_url or "http://localhost:11434",
-        api_key=api_key,
-        timeout=timeout,
-    )
+            api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        provider = OpenAICompatProvider(base_url=base_url, api_key=api_key, timeout=timeout)
     provider.name = provider_name or "openai_compat"
     return provider, model_name
-
-
-# Common provider presets
-PROVIDER_PRESETS = {
-    "ollama": {
-        "base_url": "http://localhost:11434",
-        "description": "Local Ollama instance",
-    },
-    "anthropic": {
-        "base_url": "https://api.anthropic.com",
-        "description": "Anthropic Claude API",
-    },
-    "openai": {
-        "base_url": "https://api.openai.com",
-        "description": "OpenAI API",
-    },
-    "together": {
-        "base_url": "https://api.together.xyz",
-        "description": "Together.ai API",
-    },
-    "runpod": {
-        "base_url": None,  # User must provide
-        "description": "RunPod serverless endpoint",
-    },
-    "lambda": {
-        "base_url": "https://api.lambdalabs.com",
-        "description": "Lambda Labs API",
-    },
-}
-
-
-__all__ = [
-    "create_provider",
-    "PROVIDER_PRESETS",
-]

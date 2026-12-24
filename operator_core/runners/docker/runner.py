@@ -16,6 +16,7 @@ from operator_core.runners.base import normalize_command_result
 from operator_core.runners.docker.claim import ContainerClaim, lease_root, remove_lease_root
 from operator_core.runners.docker.ctl import (
     _LEASE_HEARTBEAT_PATH,
+    DEFAULT_IMAGE,
     ContainerConfig,
     DockerCtlError,
     _format_mount_path,
@@ -37,6 +38,7 @@ from operator_core.tools.command import (
     TIMEOUT,
     CmdResult,
     _validate_working_directory,
+    failed_result,
 )
 
 log = logging.getLogger(__name__)
@@ -179,7 +181,7 @@ class DockerRunner:
 
     def __init__(
         self,
-        image: str = "python:3.11-slim",
+        image: str = DEFAULT_IMAGE,
         network: str = "none",
         cpus: str | None = "2",
         memory: str | None = "2g",
@@ -220,7 +222,7 @@ class DockerRunner:
                 raise DockerCleanupError(
                     "Could not confirm removal of the previous command container; refusing to continue"
                 )
-        elif getattr(self, "_lease", None) is not None and not self._cleanup_confirmed():
+        elif self._lease is not None and not self._cleanup_confirmed():
             raise DockerCleanupError("Could not stop the previous container lease; refusing to continue")
 
         return self._create_fresh_container(workspace_root)
@@ -272,8 +274,8 @@ class DockerRunner:
                 pids_limit=self.pids_limit,
                 readonly_root=self.readonly_root,
                 allow_root=self.allow_root,
-                readonly_workspace=getattr(self, "readonly_workspace", False),
-                user=getattr(self, "user", None),
+                readonly_workspace=self.readonly_workspace,
+                user=self.user,
                 extra_mounts=[lease_mount],
                 lease_id=lease.claim_id,
             )
@@ -394,24 +396,16 @@ class DockerRunner:
         cancellation_event: threading.Event | None = None,
     ) -> CmdResult:
         """Run one command at a time so the ephemeral container has one owner."""
-        # Tests and embedders sometimes construct runners without __init__ to
-        # avoid a Docker daemon dependency. setdefault keeps that path safe too.
         start_time = time.monotonic()
         deadline = start_time + timeout_s
-        run_lock = self.__dict__.setdefault("_run_lock", threading.RLock())
-        shutdown = self.__dict__.setdefault("_shutdown_event", threading.Event())
-        cancellation = _Cancellation(shutdown, cancellation_event)
+        cancellation = _Cancellation(self._shutdown_event, cancellation_event)
         while True:
             if cancellation.is_set():
-                return CmdResult(success=False, error_code=CANCELLED,
-                                 error_message="Command cancelled while waiting for runner",
-                                 duration_ms=int((time.monotonic() - start_time) * 1000))
+                return failed_result(CANCELLED, "Command cancelled while waiting for runner", start_time)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return CmdResult(success=False, error_code=TIMEOUT,
-                                 error_message="Command timed out waiting for runner",
-                                 duration_ms=int((time.monotonic() - start_time) * 1000))
-            if run_lock.acquire(timeout=min(remaining, 0.05)):
+                return failed_result(TIMEOUT, "Command timed out waiting for runner", start_time)
+            if self._run_lock.acquire(timeout=min(remaining, 0.05)):
                 break
         try:
             return self._run_cmd_locked(
@@ -425,7 +419,7 @@ class DockerRunner:
                 cancellation_event=cancellation,
             )
         finally:
-            run_lock.release()
+            self._run_lock.release()
 
     def _run_cmd_locked(
         self,
@@ -454,12 +448,7 @@ class DockerRunner:
             CmdResult with execution results.
         """
         if cancellation_event is not None and cancellation_event.is_set():
-            return CmdResult(
-                success=False,
-                error_code=CANCELLED,
-                error_message="Command cancelled before container setup",
-                duration_ms=int((time.monotonic() - start_time) * 1000),
-            )
+            return failed_result(CANCELLED, "Command cancelled before container setup", start_time)
 
         # Use the same canonical root for validation and path translation.
         validated_root, work_dir, path_error = _validate_working_directory(
@@ -473,20 +462,10 @@ class DockerRunner:
         try:
             container_workdir = self._host_cwd_to_container(cwd, validated_root)
         except ValueError as e:
-            return CmdResult(
-                success=False,
-                error_code=PATH_ESCAPE,
-                error_message=str(e),
-                duration_ms=int((time.monotonic() - start_time) * 1000),
-            )
+            return failed_result(PATH_ESCAPE, str(e), start_time)
 
         if time.monotonic() >= deadline:
-            return CmdResult(
-                success=False,
-                error_code=TIMEOUT,
-                error_message="Command timed out before container setup",
-                duration_ms=int((time.monotonic() - start_time) * 1000),
-            )
+            return failed_result(TIMEOUT, "Command timed out before container setup", start_time)
 
         # Ensure container is running
         try:
@@ -501,12 +480,7 @@ class DockerRunner:
                 kill_methods=["docker rm -f"],
             )
         except DockerRunnerError as e:
-            return CmdResult(
-                success=False,
-                error_code=EXECUTION_ERROR,
-                error_message=str(e),
-                duration_ms=int((time.monotonic() - start_time) * 1000),
-            )
+            return failed_result(EXECUTION_ERROR, str(e), start_time)
 
         # Execute inside container
         cleanup_ok = True
@@ -515,19 +489,9 @@ class DockerRunner:
         try:
             remaining = deadline - time.monotonic()
             if cancellation_event is not None and cancellation_event.is_set():
-                result = CmdResult(
-                    success=False,
-                    error_code=CANCELLED,
-                    error_message="Command cancelled during container setup",
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                )
+                result = failed_result(CANCELLED, "Command cancelled during container setup", start_time)
             elif remaining <= 0:
-                result = CmdResult(
-                    success=False,
-                    error_code=TIMEOUT,
-                    error_message="Command timed out during container setup",
-                    duration_ms=int((time.monotonic() - start_time) * 1000),
-                )
+                result = failed_result(TIMEOUT, "Command timed out during container setup", start_time)
             else:
                 result = exec_cmd(
                     container_id=container_id,
@@ -549,7 +513,7 @@ class DockerRunner:
                 # Container removal cannot prove that the host-side Docker
                 # client and its output workers have stopped.
                 self._client_cleanup_failed = True
-                self.__dict__.setdefault("_shutdown_event", threading.Event()).set()
+                self._shutdown_event.set()
             # A command can daemonize a child that survives docker exec. Tear
             # down the container before host-side workspace tools can run so
             # that child cannot race their path validation through the bind mount.
@@ -588,20 +552,18 @@ class DockerRunner:
     def close(self) -> bool:
         """Destroy the container; never raises and report confirmed removal."""
         # Signal before waiting for the lifecycle lock held by an active command.
-        self.__dict__.setdefault("_shutdown_event", threading.Event()).set()
-        run_lock = self.__dict__.setdefault("_run_lock", threading.RLock())
-        if not run_lock.acquire(timeout=_CLOSE_WAIT_S):
+        self._shutdown_event.set()
+        if not self._run_lock.acquire(timeout=_CLOSE_WAIT_S):
             log.error("Timed out waiting for Docker command cleanup")
             return False
         try:
-            return self._close_locked() is True and not getattr(self, "_client_cleanup_failed", False)
+            return self._close_locked() is True and not self._client_cleanup_failed
         finally:
-            run_lock.release()
+            self._run_lock.release()
 
     def cleanup_container(self) -> bool:
         """Remove the current container without closing the runner."""
-        run_lock = self.__dict__.setdefault("_run_lock", threading.RLock())
-        with run_lock:
+        with self._run_lock:
             return self._close_locked()
 
     def _cleanup_confirmed(self) -> bool:
@@ -617,7 +579,7 @@ class DockerRunner:
             return self._stop_lease()
 
         cid = self._container_id
-        pending_create = getattr(self, "_pending_create", False)
+        pending_create = self._pending_create
         log.info("Cleaning up Docker container: %s", cid[:12])
 
         if not pending_create:
@@ -646,7 +608,7 @@ class DockerRunner:
         return False
 
     def _stop_lease(self, *, release_claim: bool = True) -> bool:
-        lease = getattr(self, "_lease", None)
+        lease = self._lease
         if lease is None:
             return True
         try:

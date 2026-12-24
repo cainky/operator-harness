@@ -12,7 +12,7 @@ from operator_core.engine import (
     ExitCode,
 )
 from operator_core.engine.core import _summarize_args, _validate_run_cmd_args
-from tests.scripted import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call, read_events
 
 
 def test_run_cmd_rejects_classifier_input_over_limits():
@@ -202,7 +202,7 @@ async def test_failed_command_event_bounds_runner_errors(temp_workspace, run_log
     engine = AgentEngine(provider=provider, workspace=temp_workspace, run_log=run_log,
                          policy=policy, runner=NoisyRunner())
     assert await engine.run("task") == ExitCode.SUCCESS
-    event = next(e for e in run_log.read_events() if e["event"] == "tool_result" and e["tool"] == "run_cmd")
+    event = next(e for e in read_events(run_log) if e["event"] == "tool_result" and e["tool"] == "run_cmd")
     assert len(event["error_code"].encode("utf-8")) <= 256
     assert len(event["result_summary"].encode("utf-8")) <= 2400
     assert "ERROR_TAIL" in event["result_summary"]
@@ -241,7 +241,7 @@ async def test_nonzero_command_reports_exit_status_and_records_failure(temp_work
     assert "specific diagnostic" not in failure.error_message
     assert any("RECENT FAILURES" in (m.content or "") and "17" in m.content
                for m in provider.messages_received[1])
-    event = next(e for e in run_log.read_events() if e["event"] == "tool_result" and e["tool"] == "run_cmd")
+    event = next(e for e in read_events(run_log) if e["event"] == "tool_result" and e["tool"] == "run_cmd")
     assert "17" in event["result_summary"]
 
 

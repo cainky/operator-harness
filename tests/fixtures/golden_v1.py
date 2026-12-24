@@ -149,8 +149,9 @@ def write_golden_run(base_dir: Path) -> Path:
 
     # Anchor it the way a sealed run is (into the test's isolated anchor dir).
     from operator_core import chain
+    from tests.scripted import chain_of_file
 
-    head, count = chain.chain_of_file(run_dir / "run.jsonl", GOLDEN_RUN_ID)
+    head, count = chain_of_file(run_dir / "run.jsonl", GOLDEN_RUN_ID)
     chain.write_anchor(GOLDEN_RUN_ID, head, count, run_dir / "run.jsonl")
 
     # Write config

@@ -9,6 +9,7 @@ import pytest
 
 from operator_core.events import RunStartEvent, reset_event_counter
 from operator_core.run_log import RunLog
+from tests.scripted import read_events
 
 
 @pytest.fixture
@@ -160,50 +161,9 @@ def test_run_log_read_events(runs_dir: Path):
     )
     log.write(event1)
 
-    events = log.read_events()
+    events = read_events(log)
     assert len(events) == 1
     assert events[0]["event"] == "run_start"
-
-
-def test_run_log_read_events_rejects_a_hard_link_to_an_outside_file(
-    runs_dir: Path, tmp_path: Path
-):
-    log = RunLog(runs_dir=runs_dir, run_id="read-hardlink")
-    outside = tmp_path / "outside.jsonl"
-    outside.write_text('{"event":"outside"}\n', encoding="utf-8")
-    log_path = log.run_dir / "run.jsonl"
-    log_path.unlink()
-    try:
-        os.link(outside, log_path)
-    except OSError as exc:
-        pytest.skip(f"Cannot create hard link: {exc}")
-
-    with pytest.raises(OSError, match="Hard-linked"):
-        log.read_events()
-
-
-def test_run_log_read_events_enforces_total_byte_limit(runs_dir: Path, monkeypatch):
-    from operator_core import run_log as run_log_module
-
-    log = RunLog(runs_dir=runs_dir, run_id="read-byte-limit")
-    log._log_path.write_bytes(b"{" * 5)
-    monkeypatch.setattr(run_log_module._chain, "MAX_RUN_LOG_BYTES", 4)
-
-    with pytest.raises(OSError, match="max 4"):
-        log.read_events()
-
-
-def test_run_log_read_events_bounds_total_json_complexity(runs_dir: Path, monkeypatch):
-    from operator_core import run_log as run_log_module
-
-    log = RunLog(runs_dir=runs_dir, run_id="read-json-limit")
-    log._log_path.write_text('{"a":[]}\n', encoding="utf-8")
-    monkeypatch.setattr(
-        run_log_module._chain, "MAX_RUN_LOG_TOTAL_JSON_STRUCTURAL_CHARS", 4
-    )
-
-    with pytest.raises(run_log_module._chain.RunLogJsonComplexityError, match="total read limit"):
-        log.read_events()
 
 
 def test_progress_callback_failure_does_not_stop_logging(runs_dir: Path):
@@ -221,4 +181,4 @@ def test_progress_callback_failure_does_not_stop_logging(runs_dir: Path):
                                 mode="normal", model="m"))
 
     assert len(seen) == 1  # dropped after its first failure
-    assert len(log.read_events()) == 3
+    assert len(read_events(log)) == 3

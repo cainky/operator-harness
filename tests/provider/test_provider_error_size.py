@@ -14,7 +14,6 @@ from operator_core.provider._http import (
     post_bounded_json,
 )
 from operator_core.provider.anthropic import AnthropicProvider
-from operator_core.provider.ollama import OllamaProvider
 from operator_core.provider.openai_compat import OpenAICompatProvider
 
 HUGE = "<html>" + "x" * 5_000_000 + "</html>"
@@ -39,7 +38,6 @@ def _client(base_url):
 
 @pytest.mark.parametrize("make,base", [
     (lambda: AnthropicProvider(api_key="k"), "https://api.anthropic.com"),
-    (lambda: OllamaProvider(), "http://localhost:11434"),
     (lambda: OpenAICompatProvider(base_url="https://api.openai.com", api_key="k"),
      "https://api.openai.com"),
 ])

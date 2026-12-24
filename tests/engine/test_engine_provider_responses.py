@@ -18,7 +18,7 @@ from operator_core.provider import (
     ToolSchema,
     Usage,
 )
-from tests.scripted import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call, read_events
 
 
 @pytest.mark.asyncio
@@ -282,7 +282,7 @@ async def test_failed_or_truncated_response_never_dispatches_tools(
     assert await engine.run("task") == ExitCode.ERROR
     assert not (temp_workspace / "unexpected.txt").exists()
     assert engine.stats.tool_calls == 0
-    events = run_log.read_events()
+    events = read_events(run_log)
     error_type = "provider_response_truncated" if reason == FinishReason.LENGTH else "provider_response_failed"
     diagnostic = "Provider response was truncated before completion" if reason == FinishReason.LENGTH else (
         "Provider reported a failed response"
@@ -411,7 +411,7 @@ async def test_invalid_response_with_unreadable_usage_ends_cleanly(temp_workspac
     engine = AgentEngine(provider=MockProvider([BrokenResponse()]), workspace=temp_workspace,
                          run_log=run_log, policy=policy)
     assert await engine.run("task") == ExitCode.ERROR
-    assert run_log.read_events()[-1]["final_message"] == "Provider returned an invalid response object"
+    assert read_events(run_log)[-1]["final_message"] == "Provider returned an invalid response object"
 
 
 @pytest.mark.asyncio
@@ -429,7 +429,7 @@ async def test_unreadable_response_field_ends_run_cleanly(temp_workspace, run_lo
     assert await engine.run("task") == ExitCode.ERROR
     assert engine.stats.total_tokens == 5
     assert engine.stats.tool_calls == 0
-    events = run_log.read_events()
+    events = read_events(run_log)
     assert any(event.get("error_type") == "invalid_provider_response" for event in events)
     assert events[-1]["event"] == "run_end"
 
@@ -469,7 +469,7 @@ class TestProviderErrors:
         engine = AgentEngine(provider=FailingProvider(), workspace=temp_workspace,
                              run_log=run_log, policy=policy)
         assert await engine.run("task") == ExitCode.ERROR
-        events = run_log.read_events()
+        events = read_events(run_log)
         error = next(event for event in events if event.get("error_type") == "provider_error")
         assert len(error["error_message"].encode("utf-8")) <= 2048
         assert "ghp_" + "A" * 36 not in error["error_message"]

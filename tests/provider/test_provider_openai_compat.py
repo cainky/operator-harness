@@ -1,4 +1,4 @@
-"""Tests for Ollama LLM provider."""
+"""Tests for the OpenAI-compatible provider, which also serves Ollama."""
 
 import json
 from unittest.mock import AsyncMock
@@ -15,13 +15,13 @@ from operator_core.provider import (
     parse_legacy_function_call,
     parse_tool_calls,
 )
-from operator_core.provider.ollama import (
-    OllamaError,
-    OllamaInvalidJSONError,
-    OllamaProvider,
-    OllamaRateLimitError,
-    OllamaServerError,
-    OllamaTimeoutError,
+from operator_core.provider.openai_compat import (
+    OpenAICompatError,
+    OpenAICompatInvalidJSONError,
+    OpenAICompatProvider,
+    OpenAICompatRateLimitError,
+    OpenAICompatServerError,
+    OpenAICompatTimeoutError,
 )
 
 
@@ -61,28 +61,28 @@ class TestMessageSerialization:
 
     def test_simple_user_message(self):
         """Should serialize a simple user message."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         msg = Message(role="user", content="Hello")
         result = provider._serialize_message(msg)
         assert result == {"role": "user", "content": "Hello"}
 
     def test_system_message(self):
         """Should serialize a system message."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         msg = Message(role="system", content="You are helpful")
         result = provider._serialize_message(msg)
         assert result == {"role": "system", "content": "You are helpful"}
 
     def test_assistant_message_with_content(self):
         """Should serialize an assistant message with content."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         msg = Message(role="assistant", content="I can help")
         result = provider._serialize_message(msg)
         assert result == {"role": "assistant", "content": "I can help"}
 
     def test_assistant_message_with_tool_calls(self):
         """Should serialize an assistant message with tool calls."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         tool_call = ToolCall(
             id="tc_123",
             name="read_file",
@@ -101,7 +101,7 @@ class TestMessageSerialization:
 
     def test_tool_result_message(self):
         """Should serialize a tool result message."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         msg = Message(
             role="tool",
             content="file contents here",
@@ -117,7 +117,7 @@ class TestMessageSerialization:
 
     def test_message_none_content_not_included(self):
         """Should not include content key when None."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         msg = Message(role="assistant", content=None, tool_calls=[])
         result = provider._serialize_message(msg)
         assert "content" not in result
@@ -128,7 +128,7 @@ class TestToolSerialization:
 
     def test_serialize_tool(self):
         """Should serialize a tool schema."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         tool = ToolSchema(
             name="read_file",
             description="Read a file",
@@ -340,12 +340,12 @@ class TestFinishReasonNormalization:
         assert normalize_finish_reason(None) == FinishReason.ERROR
 
 
-class TestOllamaProviderBasic:
-    """Basic tests for OllamaProvider."""
+class TestProviderBasic:
+    """Basic tests for OpenAICompatProvider."""
 
     def test_default_config(self):
         """Should have sensible defaults."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         assert provider.base_url == "http://localhost:11434"
         assert provider.timeout == 120.0
         assert provider.max_retries_rate_limit == 3
@@ -353,7 +353,7 @@ class TestOllamaProviderBasic:
 
     def test_custom_config(self):
         """Should accept custom configuration."""
-        provider = OllamaProvider(
+        provider = OpenAICompatProvider(
             base_url="http://custom:8080/",
             timeout=60.0,
             max_retries_rate_limit=5,
@@ -363,7 +363,7 @@ class TestOllamaProviderBasic:
         assert provider.max_retries_rate_limit == 5
 
 
-class TestOllamaProviderHTTP:
+class TestProviderHTTP:
     """Tests for HTTP handling with mocked responses."""
 
     async def test_successful_completion(self):
@@ -385,7 +385,7 @@ class TestOllamaProviderHTTP:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=response_data)
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         result = await provider.chat_completion(
@@ -428,7 +428,7 @@ class TestOllamaProviderHTTP:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=response_data)
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         result = await provider.chat_completion(
@@ -463,7 +463,7 @@ class TestOllamaProviderHTTP:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=response_data)
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         result = await provider.chat_completion(
@@ -496,7 +496,7 @@ class TestOllamaProviderHTTP:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=response_data)
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         result = await provider.chat_completion(
@@ -529,7 +529,7 @@ async def test_retry_then_success_over_http(failure, retries):
             "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
         })
 
-    provider = OllamaProvider()
+    provider = OpenAICompatProvider()
     provider._client = create_mock_client(handler)
     provider._backoff = AsyncMock()
     try:
@@ -542,10 +542,10 @@ async def test_retry_then_success_over_http(failure, retries):
 
 
 @pytest.mark.parametrize("failure,retries,error,status", [
-    (429, 2, OllamaRateLimitError, 429),
-    (502, 1, OllamaServerError, 502),
-    ("timeout", 0, OllamaTimeoutError, None),
-    ("invalid_json", 0, OllamaInvalidJSONError, None),
+    (429, 2, OpenAICompatRateLimitError, 429),
+    (502, 1, OpenAICompatServerError, 502),
+    ("timeout", 0, OpenAICompatTimeoutError, None),
+    ("invalid_json", 0, OpenAICompatInvalidJSONError, None),
 ])
 async def test_retry_exhaustion_over_http(failure, retries, error, status):
     calls = 0
@@ -559,7 +559,7 @@ async def test_retry_exhaustion_over_http(failure, retries, error, status):
             return httpx.Response(200, content=b"not json")
         return httpx.Response(failure, text="failure")
 
-    provider = OllamaProvider(
+    provider = OpenAICompatProvider(
         max_retries_rate_limit=retries, max_retries_server_error=retries,
         max_retries_timeout=retries, max_retries_invalid_json=retries,
     )
@@ -589,7 +589,7 @@ class TestRequestPayload:
                 json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]},
             )
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         await provider.chat_completion(
@@ -615,7 +615,7 @@ class TestRequestPayload:
                 json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]},
             )
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         await provider.chat_completion(
@@ -643,7 +643,7 @@ class TestRequestPayload:
                 json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]},
             )
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         await provider.chat_completion(
@@ -667,7 +667,7 @@ class TestRequestPayload:
                 json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]},
             )
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         await provider.chat_completion(
@@ -689,7 +689,7 @@ class TestEdgeCases:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"choices": []})
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         result = await provider.chat_completion(
@@ -715,7 +715,7 @@ class TestEdgeCases:
                 },
             )
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
         result = await provider.chat_completion(
@@ -727,15 +727,15 @@ class TestEdgeCases:
         await provider.close()
 
     async def test_other_http_error(self):
-        """Should raise OllamaError for non-retryable HTTP errors."""
+        """Should raise OpenAICompatError for non-retryable HTTP errors."""
 
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(400, text="Bad request")
 
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         provider._client = create_mock_client(handler)
 
-        with pytest.raises(OllamaError) as exc_info:
+        with pytest.raises(OpenAICompatError) as exc_info:
             await provider.chat_completion(messages=[Message(role="user", content="Hi")])
 
         assert exc_info.value.status_code == 400
@@ -744,7 +744,7 @@ class TestEdgeCases:
 
     async def test_close_idempotent(self):
         """Should handle multiple close calls."""
-        provider = OllamaProvider()
+        provider = OpenAICompatProvider()
         await provider.close()  # No client yet
         await provider.close()  # Still no client
 

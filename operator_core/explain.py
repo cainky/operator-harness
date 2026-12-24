@@ -14,20 +14,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from operator_core.engine.state import STOP_REASONS
 from operator_core.policy.engine import USER_NOT_AVAILABLE
 
-# Exit code to int mapping (matches ExitCode enum)
-_EXIT_CODE_MAP = {
-    "success": 0,
-    "error": 1,
-    "needs_input": 2,
-    "loop": 3,
-    "budget": 4,
-    "user_abort": 5,
-    "protocol_violation": 6,
-    "abort": 7,
-    "check_failed": 8,
-}
+_EXIT_CODES = {reason.value: code.value for code, reason in STOP_REASONS.items()}
 
 
 @dataclass
@@ -415,7 +405,7 @@ def explain_run(run_dir: Path) -> ExplainReport:
 
     # Build report from run_end
     stop_reason = run_end.get("stop_reason", "error")
-    exit_code = _EXIT_CODE_MAP.get(stop_reason, 1)
+    exit_code = _EXIT_CODES.get(stop_reason, 1)
     budget_reason = run_end.get("budget_reason")
 
     # Build reason string

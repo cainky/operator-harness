@@ -13,6 +13,7 @@ from pathlib import Path
 
 import httpx
 
+from operator_core.provider.factory import DEFAULT_MODEL
 from operator_core.runners import NativeRunner
 from operator_core.runners.detect import (
     check_wsl_python,
@@ -21,7 +22,7 @@ from operator_core.runners.detect import (
     wsl_available,
 )
 
-DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
+DEFAULT_OLLAMA_MODEL = DEFAULT_MODEL.removeprefix("ollama/")
 
 
 class CheckStatus(str, Enum):
@@ -351,16 +352,13 @@ def check_docker_runner() -> CheckResult:
     Returns:
         CheckResult with Docker runner status including security defaults.
     """
+    from operator_core import _subproc
+    from operator_core.runners.docker.ctl import DEFAULT_IMAGE as image
     from operator_core.runners.docker.detect import docker_available
 
     if not docker_available():
         return CheckResult("Docker Runner", CheckStatus.SKIP, "Docker not available")
 
-
-    from operator_core import _subproc
-
-    # Check default image cached
-    image = "python:3.11-slim"
     image_cached = False
     try:
         result = _subproc.run(

@@ -3,7 +3,7 @@
 A child started without CREATE_NO_WINDOW from a process that has no console (the
 MCP server, a scheduled task, another tool launching the harness) gets a visible
 console window that steals focus. Every helper process the harness starts goes
-through here; tests/test_no_window.py fails if one doesn't.
+through here; tests/tools/test_no_window.py fails if one doesn't.
 """
 
 from __future__ import annotations

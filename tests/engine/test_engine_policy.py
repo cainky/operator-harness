@@ -11,7 +11,7 @@ from operator_core.engine import (
     ExitCode,
 )
 from operator_core.policy.engine import Mode, PolicyEngine
-from tests.scripted import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call, read_events
 
 
 class TestPolicyIntegration:
@@ -256,7 +256,7 @@ class TestPolicyIntegration:
         assert await engine.run("task") == ExitCode.ERROR
         assert engine.stats.tool_calls == 0
         assert any(event.get("error_type") == "provider_error"
-                   for event in run_log.read_events())
+                   for event in read_events(run_log))
 
 
     @pytest.mark.asyncio
@@ -280,7 +280,7 @@ class TestPolicyIntegration:
                              policy=policy)
         assert await engine.run("task") == ExitCode.SUCCESS
         assert not (temp_workspace / "denied.txt").exists()
-        event = next(e for e in run_log.read_events() if e["event"] == "policy_decision")
+        event = next(e for e in read_events(run_log) if e["event"] == "policy_decision")
         assert event["decision"] == "deny"
         assert "invalid_policy_decision" in event["reason_codes"]
 
@@ -302,7 +302,7 @@ async def test_aborting_at_a_prompt_stops_the_run(temp_workspace, run_log):
     assert await engine.run("task") == ExitCode.USER_ABORT
     assert provider.call_count == 1
     assert not (temp_workspace / "after.txt").exists()
-    assert run_log.read_events()[-1]["stop_reason"] == "user_abort"
+    assert read_events(run_log)[-1]["stop_reason"] == "user_abort"
 
 
 async def test_denied_command_tells_the_model_not_to_retry(temp_workspace, run_log):

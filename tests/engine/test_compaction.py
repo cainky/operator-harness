@@ -459,10 +459,10 @@ class TestCompactMessages:
         assert _TEST_TOOL_VALIDATORS["run_cmd"].is_valid(compacted[-3].tool_calls[0].arguments)
         assert compacted[-3].tool_calls[1].arguments == {"path": "file.txt"}
 
-        from operator_core.provider._openai_wire import OpenAIWireFormat
         from operator_core.provider.anthropic import AnthropicProvider
+        from operator_core.provider.openai_compat import OpenAICompatProvider
 
-        wire = [OpenAIWireFormat()._serialize_message(message) for message in compacted]
+        wire = [OpenAICompatProvider()._serialize_message(message) for message in compacted]
         assert [call["id"] for call in wire[-3]["tool_calls"]] == ["first", "second"]
         assert _TEST_TOOL_VALIDATORS["run_cmd"].is_valid(
             json.loads(wire[-3]["tool_calls"][0]["function"]["arguments"])
@@ -551,10 +551,10 @@ class TestCompactMessages:
         assert compacted[-1].role == "tool"
         assert "retained_failed_check" in reasons
 
-        from operator_core.provider._openai_wire import OpenAIWireFormat
         from operator_core.provider.anthropic import AnthropicProvider
+        from operator_core.provider.openai_compat import OpenAICompatProvider
 
-        wire = [OpenAIWireFormat()._serialize_message(message) for message in compacted]
+        wire = [OpenAICompatProvider()._serialize_message(message) for message in compacted]
         assert wire[-2]["tool_calls"][0]["id"] == wire[-1]["tool_call_id"] == "finish-1"
         _, wire = AnthropicProvider(api_key="test")._convert_messages(compacted)
         assert wire[-2]["content"][0]["id"] == wire[-1]["content"][0]["tool_use_id"] == "finish-1"

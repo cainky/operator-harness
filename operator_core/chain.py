@@ -37,7 +37,6 @@ ANCHOR_DIR_ENV = "OPERATOR_HARNESS_ANCHOR_DIR"
 MAX_RUN_LOG_BYTES = 64 * 1024 * 1024
 MAX_RUN_LOG_LINE_BYTES = 8 * 1024 * 1024
 MAX_RUN_LOG_LINES = 20_000
-MAX_RUN_LOG_TOTAL_JSON_STRUCTURAL_CHARS = 1_000_000
 MAX_ANCHOR_BYTES = 64 * 1024
 MAX_JSON_STRUCTURAL_CHARS = 20_000
 MAX_JSON_NESTING = 128
@@ -133,16 +132,6 @@ def iter_log_lines(log_path: Path) -> Iterator[tuple[int, bytes]]:
         line_number += 1
         yield line_number, line
         offset = next_offset
-
-
-def chain_of_file(log_path: Path, run_id: str) -> tuple[str, int]:
-    """(head hex, number of chained lines) recomputed from a run.jsonl file."""
-    head = genesis(run_id)
-    count = 0
-    for _, line in iter_log_lines(log_path):
-        head = hashlib.sha256(head + line).digest()
-        count += 1
-    return head.hex(), count
 
 
 def anchor_dir() -> Path:

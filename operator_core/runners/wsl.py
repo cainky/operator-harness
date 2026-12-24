@@ -18,11 +18,9 @@ from operator_core.runners.wslpath import WSLPathError, windows_abs_to_wsl
 from operator_core.tools._proctree import ProcessTree, popen_flags
 from operator_core.tools.command import (
     CANCELLED,
-    COMMAND_FAILED,
     EXECUTION_ERROR,
     KILL_FAILED,
     NOT_FOUND,
-    TIMEOUT,
     CmdResult,
     OutputBuffer,
     _abort_started_process,
@@ -31,6 +29,8 @@ from operator_core.tools.command import (
     _stream_reader,
     _validate_working_directory,
     _wait_for_process,
+    failed_result,
+    finished_result,
 )
 
 
@@ -207,12 +207,7 @@ class WSLRunner(_RunnerLifecycle):
             windows_abs_to_wsl(str(validated_root), self.distro)  # validate
             cwd_wsl = windows_abs_to_wsl(str(work_dir), self.distro)
         except WSLPathError as e:
-            return CmdResult(
-                success=False,
-                error_code=EXECUTION_ERROR,
-                error_message=f"Path translation failed: {e}",
-                duration_ms=int((time.monotonic() - start_time) * 1000),
-            )
+            return failed_result(EXECUTION_ERROR, f"Path translation failed: {e}", start_time)
 
         # Build environment for WSL (pass through user overrides)
         payload_env = {}
@@ -261,19 +256,9 @@ class WSLRunner(_RunnerLifecycle):
                 creationflags=creationflags,
             )
         except FileNotFoundError:
-            return CmdResult(
-                success=False,
-                error_code=NOT_FOUND,
-                error_message="wsl.exe not found",
-                duration_ms=int((time.monotonic() - start_time) * 1000),
-            )
+            return failed_result(NOT_FOUND, "wsl.exe not found", start_time)
         except OSError as e:
-            return CmdResult(
-                success=False,
-                error_code=EXECUTION_ERROR,
-                error_message=str(e),
-                duration_ms=int((time.monotonic() - start_time) * 1000),
-            )
+            return failed_result(EXECUTION_ERROR, str(e), start_time)
 
         tree = None
         reader_threads: list[threading.Thread] = []
@@ -452,6 +437,8 @@ class WSLRunner(_RunnerLifecycle):
 
         duration_ms = int((time.monotonic() - start_time) * 1000)
 
+        output = dict(stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated,
+                      stderr_truncated=stderr_truncated, duration_ms=duration_ms)
         if kill_failed:
             return CmdResult(
                 success=False,
@@ -464,51 +451,15 @@ class WSLRunner(_RunnerLifecycle):
                     f"Could not confirm process-tree cleanup; descendants of PID {proc.pid} may still be running."
                 ),
                 exit_code=proc.returncode,
-                stdout=stdout,
-                stderr=stderr,
-                stdout_truncated=stdout_truncated,
-                stderr_truncated=stderr_truncated,
-                duration_ms=duration_ms,
+                **output,
                 kill_attempted=True,
                 kill_methods=kill_methods,
                 pid=proc.pid,
             )
 
-        if timed_out:
-            return CmdResult(
-                success=False,
-                error_code=TIMEOUT,
-                error_message=f"Command timed out after {timeout_s}s",
-                exit_code=proc.returncode,
-                stdout=stdout,
-                stderr=stderr,
-                stdout_truncated=stdout_truncated,
-                stderr_truncated=stderr_truncated,
-                duration_ms=duration_ms,
-            )
-
-        if cancelled:
-            return CmdResult(
-                success=False,
-                error_code=KILL_FAILED if kill_failed else CANCELLED,
-                error_message=(
-                    f"Could not confirm process-tree cleanup; descendants of PID {proc.pid} may still be running."
-                    if kill_failed else "Command cancelled"
-                ),
-                exit_code=proc.returncode,
-                stdout=stdout,
-                stderr=stderr,
-                stdout_truncated=stdout_truncated,
-                stderr_truncated=stderr_truncated,
-                duration_ms=duration_ms,
-                kill_attempted=True,
-                kill_methods=kill_methods,
-                pid=proc.pid if kill_failed else None,
-            )
-
         # Helper failures are identified by the receipt, not the exit code:
         # a child process may legitimately return the same numeric code.
-        if helper_outcome != "child" and helper_outcome is not None:
+        if not (timed_out or cancelled) and helper_outcome not in (None, "child"):
             if helper_outcome == "not_found":
                 error_code, error_message = NOT_FOUND, f"Command not found in WSL: {cmd[0]}"
             elif helper_outcome == "cwd":
@@ -517,25 +468,11 @@ class WSLRunner(_RunnerLifecycle):
                 error_code, error_message = EXECUTION_ERROR, f"WSL execution error: {stderr.strip()}"
             return CmdResult(
                 success=False, error_code=error_code, error_message=error_message,
-                exit_code=proc.returncode, stdout=stdout, stderr=stderr,
-                stdout_truncated=stdout_truncated, stderr_truncated=stderr_truncated,
-                duration_ms=duration_ms,
+                exit_code=proc.returncode, **output,
             )
 
-        # Normal completion
-        success = proc.returncode == 0
-
-        return CmdResult(
-            success=success,
-            exit_code=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_truncated,
-            stderr_truncated=stderr_truncated,
-            error_code=COMMAND_FAILED if not success else None,
-            error_message=f"Command exited with code {proc.returncode}" if not success else None,
-            duration_ms=duration_ms,
-        )
+        return finished_result(proc.returncode, output, timed_out=timed_out, cancelled=cancelled,
+                               timeout_s=timeout_s, kill_methods=kill_methods)
 
     def close(self) -> bool:
         """Cancel active commands and wait for their process-tree cleanup."""

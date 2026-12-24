@@ -30,7 +30,7 @@ from operator_core.provider import (
 )
 from operator_core.run_log import RunLog
 from operator_core.tools.command import KILL_FAILED, run_cmd
-from tests.scripted import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call, read_events
 
 # =============================================================================
 # Fixtures and Helpers
@@ -114,7 +114,7 @@ class TestGoldenPathCodingTask:
         assert exit_code == ExitCode.SUCCESS
 
         # Assert: run_end with success
-        events = run_log.read_events()
+        events = read_events(run_log)
         run_end = next(e for e in events if e["event"] == "run_end")
         assert run_end["stop_reason"] == "success"
 
@@ -186,7 +186,7 @@ class TestPromptGatingFlow:
         assert len(denied_messages) > 0, "Expected command to be denied by policy"
 
         # Check policy decision event
-        events = run_log.read_events()
+        events = read_events(run_log)
         policy_events = [e for e in events if e["event"] == "policy_decision"]
 
         # Should have a policy decision with USER_NOT_AVAILABLE
@@ -570,7 +570,7 @@ class TestLogReplayDeterminism:
         await engine.run("Copy the file")
 
         # Read back the log
-        events = run_log.read_events()
+        events = read_events(run_log)
 
         # 1. Events are in order (event_id monotonic)
         event_ids = [e["event_id"] for e in events]
@@ -653,7 +653,7 @@ class TestBudgetEnforcementE2E:
         assert engine.stats.steps == 3
 
         # Verify run_end event has budget stop reason
-        events = run_log.read_events()
+        events = read_events(run_log)
         run_end = next(e for e in events if e["event"] == "run_end")
         assert run_end["stop_reason"] == "budget"
 
@@ -701,7 +701,7 @@ class TestLoopDetectionE2E:
         assert exit_code == ExitCode.LOOP_DETECTED
 
         # Verify run_end event
-        events = run_log.read_events()
+        events = read_events(run_log)
         run_end = next(e for e in events if e["event"] == "run_end")
         assert run_end["stop_reason"] == "loop"
 

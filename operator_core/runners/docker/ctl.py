@@ -18,15 +18,14 @@ from pathlib import Path
 
 from operator_core import _subproc
 from operator_core.tools.command import (
-    CANCELLED,
-    COMMAND_FAILED,
     EXECUTION_ERROR,
     KILL_FAILED,
-    TIMEOUT,
     CmdResult,
     OutputBuffer,
     _stream_reader,
     _wait_for_process,
+    failed_result,
+    finished_result,
 )
 
 log = logging.getLogger(__name__)
@@ -88,6 +87,9 @@ def _default_user_flag() -> str | None:
         return None
 
 
+DEFAULT_IMAGE = "python:3.11-slim"
+
+
 def _validate_image_ref(image: str) -> None:
     """Reject image values that Docker could parse as command-line options."""
     if not isinstance(image, str) or not image or image.startswith("-") or "\x00" in image:
@@ -98,7 +100,7 @@ def _validate_image_ref(image: str) -> None:
 class ContainerConfig:
     """Configuration for creating a container."""
 
-    image: str = "python:3.11-slim"
+    image: str = DEFAULT_IMAGE
     workspace_host: Path = field(default_factory=lambda: Path("."))
     workspace_container: str = "/workspace"
     network: str = "none"
@@ -403,19 +405,9 @@ def exec_cmd(
             stderr=subprocess.PIPE,
         )
     except FileNotFoundError:
-        return CmdResult(
-            success=False,
-            error_code=EXECUTION_ERROR,
-            error_message="docker CLI not found",
-            duration_ms=int((time.monotonic() - start_time) * 1000),
-        )
+        return failed_result(EXECUTION_ERROR, "docker CLI not found", start_time)
     except OSError as e:
-        return CmdResult(
-            success=False,
-            error_code=EXECUTION_ERROR,
-            error_message=str(e),
-            duration_ms=int((time.monotonic() - start_time) * 1000),
-        )
+        return failed_result(EXECUTION_ERROR, str(e), start_time)
 
     reader_threads: list[threading.Thread] = []
     try:
@@ -536,6 +528,8 @@ def exec_cmd(
     stderr_truncated |= stderr_open
     duration_ms = int((time.monotonic() - start_time) * 1000)
 
+    output = dict(stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated,
+                  stderr_truncated=stderr_truncated, duration_ms=duration_ms)
     if kill_failed:
         return CmdResult(
             success=False,
@@ -548,56 +542,14 @@ def exec_cmd(
                 f"Docker exec process survived kill after timeout ({timeout_s}s)."
             ),
             exit_code=None,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_truncated,
-            stderr_truncated=stderr_truncated,
-            duration_ms=duration_ms,
+            **output,
             kill_attempted=bool(kill_methods),
             kill_methods=kill_methods,
             pid=proc.pid if proc.poll() is None else None,
         )
 
-    if timed_out:
-        return CmdResult(
-            success=False,
-            error_code=TIMEOUT,
-            error_message=f"Command timed out after {timeout_s}s",
-            exit_code=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_truncated,
-            stderr_truncated=stderr_truncated,
-            duration_ms=duration_ms,
-        )
-
-    if cancelled:
-        return CmdResult(
-            success=False,
-            error_code=CANCELLED,
-            error_message="Command cancelled",
-            exit_code=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_truncated,
-            stderr_truncated=stderr_truncated,
-            duration_ms=duration_ms,
-            kill_attempted=True,
-            kill_methods=kill_methods,
-        )
-
-    success = proc.returncode == 0
-    return CmdResult(
-        success=success,
-        exit_code=proc.returncode,
-        stdout=stdout,
-        stderr=stderr,
-        stdout_truncated=stdout_truncated,
-        stderr_truncated=stderr_truncated,
-        error_code=COMMAND_FAILED if not success else None,
-        error_message=f"Command exited with code {proc.returncode}" if not success else None,
-        duration_ms=duration_ms,
-    )
+    return finished_result(proc.returncode, output, timed_out=timed_out, cancelled=cancelled,
+                           timeout_s=timeout_s, kill_methods=kill_methods)
 
 
 def kill_container(container_id: str) -> bool:

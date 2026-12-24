@@ -146,20 +146,8 @@ class LLMProvider(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# Known providers
+# Provider name aliases
 # ---------------------------------------------------------------------------
-
-# Canonical provider names. Aliases map to these.
-CANONICAL_PROVIDERS = frozenset({
-    "ollama",
-    "openai",
-    "anthropic",
-    "together",
-    "runpod",
-    "lambda",
-    "vllm",
-    "lmstudio",
-})
 
 # Aliases → canonical name
 _PROVIDER_ALIASES: dict[str, str] = {
@@ -290,7 +278,6 @@ def parse_legacy_function_call(function_call: dict[str, Any] | None) -> list[Too
 
 
 __all__ = [
-    "CANONICAL_PROVIDERS",
     "CompletionResult",
     "FinishReason",
     "LLMProvider",

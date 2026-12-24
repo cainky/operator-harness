@@ -78,6 +78,14 @@ class TestProviderRouting:
         assert type(provider).__name__ == cls_name
         assert cls_name != "OpenAICompatProvider" or isinstance(provider, OpenAICompatProvider)
 
+    @pytest.mark.parametrize("spec,url", [
+        ("together/x", "https://api.together.xyz"), ("ollama/x", "http://localhost:11434"),
+        ("x", "http://localhost:11434"), ("vllm/x", "http://localhost:11434"),
+    ])
+    def test_named_provider_is_reached_at_its_own_address(self, spec, url):
+        assert create_provider(spec)[0].base_url == url
+        assert create_provider(spec, base_url="http://box:1/")[0].base_url == "http://box:1"
+
 
 class TestParsers:
     def test_deeply_nested_arguments_do_not_crash(self):

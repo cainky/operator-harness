@@ -25,6 +25,7 @@ from operator_core.path_jail import PathJailError, validate_path
 from operator_core.policy.engine import Mode, PolicyDecision, PolicyEngine
 from operator_core.redaction import Redactor
 from operator_core.runners.base import normalize_command_result, redact_command_result
+from operator_core.runners.docker.ctl import DEFAULT_IMAGE
 from operator_core.runners.docker.runner import DockerRunner
 from operator_core.sensitive import SENSITIVE_PATH_DENIED, SensitivePathChecker
 from operator_core.tools._anchored_fs import anchored_path
@@ -87,7 +88,7 @@ class SandboxManager:
     def __init__(
         self,
         workspace: Path,
-        image: str = "python:3.11-slim",
+        image: str = DEFAULT_IMAGE,
         network: str = "none",
         memory: str | None = "512m",
         cpus: str | None = "1",

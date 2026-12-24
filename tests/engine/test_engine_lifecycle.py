@@ -15,7 +15,7 @@ from operator_core.engine import (
     ExitCode,
 )
 from tests.process_utils import process_alive
-from tests.scripted import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call, read_events
 
 
 @pytest.mark.parametrize("failed_runner", ["work", "check"])
@@ -49,7 +49,7 @@ async def test_transient_runner_cleanup_is_retried_without_publishing(
     assert work.close_calls == (2 if failed_runner == "work" else 1)
     assert check.close_calls == (2 if failed_runner == "check" else 1)
     assert not published
-    assert run_log.read_events()[-1]["final_message"] == "Run resource cleanup failed"
+    assert read_events(run_log)[-1]["final_message"] == "Run resource cleanup failed"
 
 
 @pytest.mark.asyncio
@@ -106,7 +106,7 @@ async def test_runner_exception_stops_before_further_workspace_operations(temp_w
     assert await engine.run("task") == ExitCode.ERROR
     assert provider.call_count == 1
     assert not (temp_workspace / "unsafe.txt").exists()
-    events = run_log.read_events()
+    events = read_events(run_log)
     assert any(e["event"] == "error" and e["error_type"] == "kill_failed" for e in events)
     assert "private runner detail" not in str(events)
 
@@ -218,7 +218,7 @@ class TestCancellationAndCleanup:
 
         assert runner.close_calls == 1
         assert published == ([True] if stage == "publication" else [])
-        end = run_log.read_events()[-1]
+        end = read_events(run_log)[-1]
         assert end["stop_reason"] == "error"
         assert end["final_message"] == "Run cancelled"
 
@@ -311,7 +311,7 @@ class TestCancellationAndCleanup:
             await task
 
         assert runner.closed
-        events = run_log.read_events()
+        events = read_events(run_log)
         assert [event["event"] for event in events].count("run_end") == 1
         assert any(
             event["event"] == "error" and event["error_type"] == "run_cancelled"
@@ -359,7 +359,7 @@ class TestCancellationAndCleanup:
             await task
 
         assert runner.closed
-        events = run_log.read_events()
+        events = read_events(run_log)
         assert events[-1]["event"] == "run_end"
         assert events[-1]["stop_reason"] == "error"
 
@@ -397,7 +397,7 @@ class TestCancellationAndCleanup:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        events = run_log.read_events()
+        events = read_events(run_log)
         assert any(e["event"] == "error" and e["error_type"] == "kill_failed" for e in events)
         assert "cleanup" in events[-1]["final_message"].lower()
 
@@ -437,7 +437,7 @@ class TestCancellationAndCleanup:
         release_cleanup.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=3)
-        events = run_log.read_events()
+        events = read_events(run_log)
         assert events[-1]["event"] == "run_end"
         assert events[-1]["stop_reason"] == "error"
 
@@ -478,7 +478,7 @@ class TestCancellationAndCleanup:
             await asyncio.sleep(0.01)
         assert started.exists(), [
             (event["event"], event.get("error_code"), event.get("result_summary"))
-            for event in run_log.read_events()
+            for event in read_events(run_log)
         ]
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -529,7 +529,7 @@ class TestCancellationAndCleanup:
 
         assert await engine.run("finish cleanly") == ExitCode.ERROR
         assert published == []
-        events = run_log.read_events()
+        events = read_events(run_log)
         assert any(
             event["event"] == "error"
             and event["error_type"] == "resource_cleanup_failed"
@@ -553,4 +553,4 @@ class TestCancellationAndCleanup:
         )
 
         assert await engine.run("task") == ExitCode.ERROR
-        assert run_log.read_events()[-1]["final_message"] == "Cannot continue"
+        assert read_events(run_log)[-1]["final_message"] == "Cannot continue"

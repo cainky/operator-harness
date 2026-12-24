@@ -8,11 +8,10 @@ import pytest
 
 from operator_core.provider.anthropic import AnthropicProvider
 from operator_core.provider.factory import create_provider
-from operator_core.provider.ollama import OllamaProvider
 from operator_core.provider.openai_compat import OpenAICompatProvider
 
 
-@pytest.mark.parametrize("cls", [AnthropicProvider, OllamaProvider, OpenAICompatProvider])
+@pytest.mark.parametrize("cls", [AnthropicProvider, OpenAICompatProvider])
 @pytest.mark.parametrize(
     ("url", "trusted"),
     [
@@ -28,8 +27,7 @@ from operator_core.provider.openai_compat import OpenAICompatProvider
     ],
 )
 async def test_loopback_clients_ignore_env_proxies(cls, url, trusted):
-    kwargs = {"api_key": "k"} if cls is not OllamaProvider else {}
-    provider = cls(base_url=url, **kwargs)
+    provider = cls(base_url=url, api_key="k")
     client = await provider._get_client()
     try:
         assert client.trust_env is trusted
@@ -59,7 +57,7 @@ async def test_legacy_loopback_prompt_is_not_sent_to_proxy(monkeypatch):
     for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
-    provider = OllamaProvider(base_url=f"http://127.1:{target_port}")
+    provider = OpenAICompatProvider(base_url=f"http://127.1:{target_port}")
     try:
         client = await provider._get_client()
         try:

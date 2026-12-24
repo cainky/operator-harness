@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
+from operator_core import chain
 from operator_core.provider import (
     CompletionResult,
     FinishReason,
@@ -46,12 +48,21 @@ def resp(*calls: ToolCall) -> CompletionResult:
 
 
 def events(run_log: RunLog, kind: str) -> list[dict[str, Any]]:
-    out = []
-    for line in (run_log.run_dir / "run.jsonl").read_text(encoding="utf8").splitlines():
-        ev = json.loads(line)
-        if ev["event"] == kind:
-            out.append(ev)
-    return out
+    return [event for event in read_events(run_log) if event["event"] == kind]
+
+
+def read_events(run_log: RunLog) -> list[dict[str, Any]]:
+    """Every event of a run, in order."""
+    text = (run_log.run_dir / "run.jsonl").read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def chain_of_file(log_path: Path, run_id: str) -> tuple[str, int]:
+    """Chain head and line count recomputed from a run.jsonl file."""
+    head, lines = chain.genesis(run_id), log_path.read_text(encoding="utf-8").splitlines()
+    for line in lines:
+        head = chain.extend(head, line)
+    return head.hex(), len(lines)
 
 
 class MockProvider:

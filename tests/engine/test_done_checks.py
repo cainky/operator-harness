@@ -17,6 +17,7 @@ from operator_core.run_log import RunLog
 from operator_core.runners import NativeRunner
 from operator_core.tools.command import CmdResult
 from tests.docker_support import requires_docker
+from tests.scripted import read_events
 
 
 def _call(name: str, args: dict[str, Any], cid: str) -> ToolCall:
@@ -228,7 +229,7 @@ async def test_many_failed_checks_keep_bounded_first_and_last_diagnostics(ws, lo
     assert "diagnostic-0" in report and "diagnostic-19" in report
     assert "omitted" in report
     assert runner.ran == checks
-    error = next(event for event in log.read_events() if event.get("error_type") == "done_check_failed")
+    error = next(event for event in read_events(log) if event.get("error_type") == "done_check_failed")
     logged = error["error_message"]
     assert len(logged.encode("utf-8")) <= 16 * 1024
     assert "diagnostic-0" in logged and "diagnostic-19" in logged
@@ -595,7 +596,7 @@ async def test_cleanup_failure_marks_checks_failed(ws, log):
     code = await _engine(provider, ws, log, CleanupFailure(), [["check-ok"]]).run("t")
     assert code == ExitCode.ERROR
     assert _end_event(log)["checks"] == "failed"
-    error = next(event for event in log.read_events() if event.get("error_type") == "done_check_failed")
+    error = next(event for event in read_events(log) if event.get("error_type") == "done_check_failed")
     assert error["recoverable"] is False
     assert any("cleanup was not confirmed" in item for item in generate_report(log.run_dir).errors)
 
@@ -612,7 +613,7 @@ async def test_fatal_check_keeps_previous_check_diagnostics(ws, log):
 
     provider = Scripted([_resp(_call("finish", {"message": "done"}, "f"))])
     assert await _engine(provider, ws, log, Runner(), [["first-check"], ["second-check"]]).run("t") == ExitCode.ERROR
-    error = next(event for event in log.read_events() if event.get("error_type") == "done_check_failed")
+    error = next(event for event in read_events(log) if event.get("error_type") == "done_check_failed")
     assert error["recoverable"] is False
     assert "first diagnostic" in error["error_message"] and "Check 2" in error["error_message"]
     assert "cleanup was not confirmed" in error["error_message"]
@@ -634,7 +635,7 @@ async def test_check_deadline_keeps_previous_check_diagnostics(ws, log):
     provider = Scripted([_resp(_call("finish", {"message": "done"}, "f"))])
     engine = _engine(provider, ws, log, Runner(), [["first-check"], ["second-check"]])
     assert await engine.run("t") == ExitCode.BUDGET_EXCEEDED
-    error = next(event for event in log.read_events() if event.get("error_type") == "done_check_failed")
+    error = next(event for event in read_events(log) if event.get("error_type") == "done_check_failed")
     assert error["recoverable"] is False
     assert "first diagnostic" in error["error_message"] and "wall-time" in error["error_message"]
     assert "first diagnostic" in generate_report(log.run_dir).errors[0]
@@ -986,9 +987,9 @@ async def test_cancelled_check_retains_prior_redacted_diagnostics(ws, log, monke
     assert finished.is_set()
     assert _end_event(log)["checks"] == "interrupted"
     if fail_interruption_log:
-        assert all(event.get("error_type") != "done_check_interrupted" for event in log.read_events())
+        assert all(event.get("error_type") != "done_check_interrupted" for event in read_events(log))
         return
-    event = next(event for event in log.read_events() if event.get("error_type") == "done_check_interrupted")
+    event = next(event for event in read_events(log) if event.get("error_type") == "done_check_interrupted")
     assert event["recoverable"] is False and "prior diagnostic" in event["error_message"]
     assert "[REDACTED" in event["error_message"] and secret not in event["error_message"]
     assert "prior diagnostic" in generate_report(log.run_dir).format_text()

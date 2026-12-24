@@ -50,17 +50,14 @@ class EngineStats:
     compactions: int = 0
 
 
-def _exit_code_to_stop_reason(exit_code: ExitCode) -> StopReason:
-    """Convert exit code to stop reason for logging."""
-    mapping = {
-        ExitCode.SUCCESS: StopReason.SUCCESS,
-        ExitCode.ERROR: StopReason.ERROR,
-        ExitCode.NEEDS_INPUT: StopReason.NEEDS_INPUT,
-        ExitCode.LOOP_DETECTED: StopReason.LOOP,
-        ExitCode.BUDGET_EXCEEDED: StopReason.BUDGET,
-        ExitCode.USER_ABORT: StopReason.USER_ABORT,
-        ExitCode.PROTOCOL_VIOLATION: StopReason.PROTOCOL_VIOLATION,
-        ExitCode.MODEL_ABORT: StopReason.ABORT,
-        ExitCode.CHECK_FAILED: StopReason.CHECK_FAILED,
-    }
-    return mapping.get(exit_code, StopReason.ERROR)
+STOP_REASONS: dict[ExitCode, StopReason] = {
+    ExitCode.SUCCESS: StopReason.SUCCESS,
+    ExitCode.ERROR: StopReason.ERROR,
+    ExitCode.NEEDS_INPUT: StopReason.NEEDS_INPUT,
+    ExitCode.LOOP_DETECTED: StopReason.LOOP,
+    ExitCode.BUDGET_EXCEEDED: StopReason.BUDGET,
+    ExitCode.USER_ABORT: StopReason.USER_ABORT,
+    ExitCode.PROTOCOL_VIOLATION: StopReason.PROTOCOL_VIOLATION,
+    ExitCode.MODEL_ABORT: StopReason.ABORT,
+    ExitCode.CHECK_FAILED: StopReason.CHECK_FAILED,
+}

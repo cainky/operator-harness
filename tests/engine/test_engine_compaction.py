@@ -9,7 +9,7 @@ from operator_core.engine import (
     BudgetConfig,
     ExitCode,
 )
-from tests.scripted import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call, read_events
 
 
 class TestCompactionTriggered:
@@ -81,7 +81,7 @@ class TestCompactionTriggered:
 
         await engine.run("Read files")
 
-        events = run_log.read_events()
+        events = read_events(run_log)
         compaction_events = [e for e in events if e["event"] == "compaction"]
 
         assert engine.stats.compactions > 0
@@ -308,7 +308,7 @@ class TestCompactionEdgeCases:
 
         assert await engine.run("read the files") == ExitCode.SUCCESS
         assert any("reduced_summary" in event.get("reason_codes", [])
-                   for event in run_log.read_events() if event["event"] == "compaction")
+                   for event in read_events(run_log) if event["event"] == "compaction")
 
     @pytest.mark.asyncio
     async def test_protocol_correction_survives_emergency_compaction(self, temp_workspace, run_log, policy):

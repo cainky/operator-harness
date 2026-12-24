@@ -20,7 +20,7 @@ from operator_core.provider import (
     Message,
     ToolCall,
 )
-from tests.scripted import MockProvider, make_response, make_tool_call
+from tests.scripted import MockProvider, make_response, make_tool_call, read_events
 
 
 @pytest.mark.parametrize("value", ["automatic", "ON", "", None, True, []])
@@ -46,8 +46,8 @@ async def test_text_tool_fallback_modes_control_dispatch(temp_workspace, run_log
 
 @pytest.mark.asyncio
 async def test_fallback_history_serializes_executed_arguments(temp_workspace, run_log, policy):
-    from operator_core.provider._openai_wire import OpenAIWireFormat
     from operator_core.provider.anthropic import AnthropicProvider
+    from operator_core.provider.openai_compat import OpenAICompatProvider
 
     (temp_workspace / "note.txt").write_text("hello", encoding="utf-8")
     provider = MockProvider([
@@ -60,7 +60,7 @@ async def test_fallback_history_serializes_executed_arguments(temp_workspace, ru
     assert await engine.run("read the note") == ExitCode.SUCCESS
     messages = provider.messages_received[1]
     assistant = next(m for m in messages if m.tool_calls)
-    wire = OpenAIWireFormat()._serialize_message(assistant)
+    wire = OpenAICompatProvider()._serialize_message(assistant)
     assert json.loads(wire["tool_calls"][0]["function"]["arguments"]) == {"path": "note.txt"}
     _, converted = AnthropicProvider(api_key="test")._convert_messages(messages)
     use = next(block for m in converted if isinstance(m["content"], list)
@@ -142,8 +142,8 @@ async def test_tool_metadata_does_not_leak_recognized_credentials(temp_workspace
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.asyncio
 async def test_repeated_tool_ids_are_unique_across_history(temp_workspace, run_log, policy, fallback):
-    from operator_core.provider._openai_wire import OpenAIWireFormat
     from operator_core.provider.anthropic import AnthropicProvider
+    from operator_core.provider.openai_compat import OpenAICompatProvider
 
     (temp_workspace / "note.txt").write_text("hello", encoding="utf-8")
     def read():
@@ -162,7 +162,7 @@ async def test_repeated_tool_ids_are_unique_across_history(temp_workspace, run_l
     results = [block["tool_use_id"] for block in blocks if block["type"] == "tool_result"]
     assert len(calls) == len(set(calls)) == 2
     assert results == calls
-    openai = [OpenAIWireFormat()._serialize_message(m) for m in provider.messages_received[2]]
+    openai = [OpenAICompatProvider()._serialize_message(m) for m in provider.messages_received[2]]
     assert [call["id"] for m in openai for call in m.get("tool_calls", [])] == calls
     assert [m["tool_call_id"] for m in openai if m["role"] == "tool"] == calls
 
@@ -405,7 +405,7 @@ async def test_unreadable_tool_call_field_ends_run_cleanly(temp_workspace, run_l
                          workspace=temp_workspace, run_log=run_log, policy=policy)
     assert await engine.run("task") == ExitCode.ERROR
     assert engine.stats.tool_calls == 0
-    events = run_log.read_events()
+    events = read_events(run_log)
     assert any(event.get("error_type") == "invalid_provider_response" for event in events)
     assert events[-1]["event"] == "run_end"
 
@@ -1037,7 +1037,7 @@ class TestEventLogging:
 
         await engine.run("Simple task")
 
-        events = run_log.read_events()
+        events = read_events(run_log)
         event_types = [e["event"] for e in events]
 
         assert "run_start" in event_types
@@ -1064,7 +1064,7 @@ class TestEventLogging:
 
         await engine.run("Read and finish")
 
-        events = run_log.read_events()
+        events = read_events(run_log)
         event_types = [e["event"] for e in events]
 
         assert "tool_call" in event_types

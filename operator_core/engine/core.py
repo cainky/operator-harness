@@ -64,10 +64,10 @@ from operator_core.engine.context import (
 )
 from operator_core.engine.loop_guard import detect_loop
 from operator_core.engine.state import (
+    STOP_REASONS,
     EngineState,
     EngineStats,
     ExitCode,
-    _exit_code_to_stop_reason,
 )
 from operator_core.engine.tool_schemas import build_tool_schemas, default_system_prompt
 from operator_core.engine.workspace_tracking import record_tool_result
@@ -1300,7 +1300,7 @@ class AgentEngine:
     def _write_run_end(self) -> None:
         """Append the terminal event for the current engine state."""
         final_exit_code = self._exit_code if self._exit_code is not None else ExitCode.ERROR
-        stop_reason = _exit_code_to_stop_reason(final_exit_code)
+        stop_reason = STOP_REASONS[final_exit_code]
         elapsed = time.monotonic() - self._stats.start_time
 
         self.run_log.write(

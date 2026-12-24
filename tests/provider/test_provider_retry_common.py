@@ -12,13 +12,6 @@ from operator_core.provider.anthropic import (
     AnthropicServerError,
     AnthropicTimeoutError,
 )
-from operator_core.provider.ollama import (
-    OllamaInvalidJSONError,
-    OllamaProvider,
-    OllamaRateLimitError,
-    OllamaServerError,
-    OllamaTimeoutError,
-)
 from operator_core.provider.openai_compat import (
     OpenAICompatInvalidJSONError,
     OpenAICompatProvider,
@@ -29,8 +22,6 @@ from operator_core.provider.openai_compat import (
 
 _SUCCESS = (200, b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}')
 _PROVIDERS = [
-    (OllamaProvider, (OllamaRateLimitError, OllamaServerError,
-                      OllamaTimeoutError, OllamaInvalidJSONError)),
     (OpenAICompatProvider, (OpenAICompatRateLimitError, OpenAICompatServerError,
                            OpenAICompatTimeoutError, OpenAICompatInvalidJSONError)),
 ]

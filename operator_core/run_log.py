@@ -116,31 +116,3 @@ class RunLog:
     def seal(self) -> Path:
         """Save the chain head as an anchor outside the workspace. Returns its path."""
         return _chain.write_anchor(self.run_id, self.chain_head, self._chained, self._log_path)
-
-    def read_events(self) -> list[dict[str, Any]]:
-        """Read bounded events from the anchored run log."""
-        with anchored_path(self.runs_dir, self._log_path) as safe_log:
-            raw = safe_log.read(_chain.MAX_RUN_LOG_BYTES)
-        lines = raw.splitlines()
-        if len(lines) > _chain.MAX_RUN_LOG_LINES:
-            raise _chain.RunLogLimitError(
-                f"Run log exceeds {_chain.MAX_RUN_LOG_LINES} lines",
-                _chain.MAX_RUN_LOG_LINES + 1,
-            )
-        events = []
-        total_structural = 0
-        for line_number, line in enumerate(lines, 1):
-            if len(line) > _chain.MAX_RUN_LOG_LINE_BYTES:
-                raise _chain.RunLogLimitError(
-                    f"Run log line exceeds {_chain.MAX_RUN_LOG_LINE_BYTES} bytes",
-                    line_number,
-                )
-            if not line.strip():
-                continue
-            total_structural += _chain.check_json_complexity(line)
-            if total_structural > _chain.MAX_RUN_LOG_TOTAL_JSON_STRUCTURAL_CHARS:
-                raise _chain.RunLogJsonComplexityError(
-                    "Run log JSON structure exceeds total read limit"
-                )
-            events.append(json.loads(line.decode("utf-8")))
-        return events

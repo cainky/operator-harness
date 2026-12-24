@@ -45,11 +45,12 @@ from operator_core.isolated_workspace import IsolatedWorkspace, IsolationError, 
 from operator_core.policy import Mode, PolicyEngine
 from operator_core.policy.display import visible_lines
 from operator_core.policy.prompt import is_interactive
-from operator_core.provider.factory import create_provider
+from operator_core.provider.factory import DEFAULT_MODEL, PROVIDER_URLS, create_provider
 from operator_core.provider.text_tool_fallback import validate_text_tool_fallback
 from operator_core.run_log import RunLog, validate_run_id
 from operator_core.runners import NativeRunner, Runner
 from operator_core.runners.docker import DockerRunnerError
+from operator_core.runners.docker.ctl import DEFAULT_IMAGE
 
 log = logging.getLogger(__name__)
 
@@ -248,7 +249,7 @@ def run(
         None, "--workspace", "-w", help="Workspace directory"
     ),
     model: str = typer.Option(
-        "ollama/qwen3.5:9b", "--model", "-m", help="Model to use"
+        DEFAULT_MODEL, "--model", "-m", help="Model to use"
     ),
     mode: str | None = typer.Option(
         None, "--mode",
@@ -289,7 +290,7 @@ def run(
         None, "--wsl-distro", help="WSL distribution name (for --runner wsl)"
     ),
     docker_image: str = typer.Option(
-        "python:3.11-slim", "--docker-image", help="Docker image (for --runner docker)"
+        DEFAULT_IMAGE, "--docker-image", help="Docker image (for --runner docker)"
     ),
     docker_network: str = typer.Option(
         "none", "--docker-network", help="Docker network mode: none, bridge, host (default none)"
@@ -505,6 +506,14 @@ def apply_isolated_patch_command(
     typer.echo("Patch applied.")
 
 
+def _find_run_dir(run_id: str, runs_dir: Path | None) -> Path:
+    try:
+        return (runs_dir or Path.cwd() / ".runs") / validate_run_id(run_id)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
 @app.command()
 def replay(
     run_id: str = typer.Argument(..., help="Run ID to replay"),
@@ -524,17 +533,7 @@ def replay(
     ),
 ) -> None:
     """Replay a previous run, or verify its integrity with --verify."""
-    # Default runs directory
-    if runs_dir is None:
-        runs_dir = Path.cwd() / ".runs"
-
-    try:
-        run_id = validate_run_id(run_id)
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    run_dir = runs_dir / run_id
+    run_dir = _find_run_dir(run_id, runs_dir)
     log_file = run_dir / "run.jsonl"
 
     if not log_file.exists():
@@ -580,23 +579,9 @@ def explain(
     """Explain why a run stopped and what to do next."""
     from operator_core.explain import explain_run
 
-    if runs_dir is None:
-        runs_dir = Path.cwd() / ".runs"
-
     try:
-        run_id = validate_run_id(run_id)
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    run_dir = runs_dir / run_id
-
-    try:
-        report = explain_run(run_dir)
-    except FileNotFoundError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1)
-    except ValueError as e:
+        report = explain_run(_find_run_dir(run_id, runs_dir))
+    except (FileNotFoundError, ValueError) as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1)
 
@@ -622,19 +607,8 @@ def report(
     """Generate a deterministic summary report for a completed run."""
     from operator_core.report import generate_report
 
-    if runs_dir is None:
-        runs_dir = Path.cwd() / ".runs"
-
     try:
-        run_id = validate_run_id(run_id)
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    run_dir = runs_dir / run_id
-
-    try:
-        run_report = generate_report(run_dir)
+        run_report = generate_report(_find_run_dir(run_id, runs_dir))
     except FileNotFoundError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1)
@@ -679,7 +653,7 @@ def list_runs(
 def config() -> None:
     """Show configuration."""
     config_data = {
-        "default_model": "ollama/qwen3.5:9b",
+        "default_model": DEFAULT_MODEL,
         "default_mode": "normal",
         "default_max_steps": 50,
         "default_timeout": 600,
@@ -738,7 +712,7 @@ def mcp_serve(
         help="Workspace directory served by the sandbox tools (required)",
     ),
     sandbox_image: str = typer.Option(
-        "python:3.11-slim", "--sandbox-image", help="Docker image for sandbox"
+        DEFAULT_IMAGE, "--sandbox-image", help="Docker image for sandbox"
     ),
     sandbox_network: str = typer.Option(
         "none", "--sandbox-network", help="Docker network for sandbox"
@@ -873,17 +847,9 @@ def provider_validate(
     ),
 ) -> None:
     """Validate provider/model conformance for tool calling."""
-    from operator_core.provider.factory import create_provider
     from operator_core.provider.validate import TestStatus, validate_provider
 
-    # Resolve provider base URL from presets if not given
-    effective_base_url = base_url
-    if effective_base_url is None:
-        from operator_core.provider.factory import PROVIDER_PRESETS
-
-        preset = PROVIDER_PRESETS.get(provider)
-        if preset and preset.get("base_url"):
-            effective_base_url = preset["base_url"]
+    effective_base_url = base_url or PROVIDER_URLS.get(provider)
 
     # Build model spec for factory
     model_spec = f"{provider}/{model}"

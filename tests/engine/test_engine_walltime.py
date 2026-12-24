@@ -14,7 +14,7 @@ from operator_core.policy.engine import Mode, PolicyEngine
 from operator_core.provider import CompletionResult, FinishReason
 from operator_core.run_log import RunLog
 from operator_core.tools.base import ToolResult
-from tests.scripted import ScriptedProvider, call, resp
+from tests.scripted import ScriptedProvider, call, read_events, resp
 
 
 @pytest.mark.asyncio
@@ -68,7 +68,7 @@ async def test_cleanup_past_deadline_prevents_success_and_publication(tmp_path):
     assert await engine.run("task") == ExitCode.BUDGET_EXCEEDED
     assert engine._budget_reason == "max_wall_time_s"
     assert published == []
-    assert engine.run_log.read_events()[-1]["final_message"] == "Run exceeded its wall-time budget"
+    assert read_events(engine.run_log)[-1]["final_message"] == "Run exceeded its wall-time budget"
 
 
 def test_command_timeout_capped_by_wall_time(tmp_path):
@@ -468,7 +468,7 @@ async def test_slow_provider_is_cancelled_at_wall_time_limit(tmp_path):
     assert time.monotonic() - start < 2
     assert provider.cancelled
     assert engine._budget_reason == "max_wall_time_s"
-    assert engine.run_log.read_events()[-1]["final_message"] == "Run exceeded its wall-time budget"
+    assert read_events(engine.run_log)[-1]["final_message"] == "Run exceeded its wall-time budget"
 
 
 @pytest.mark.asyncio
@@ -487,7 +487,7 @@ async def test_provider_timeout_before_run_deadline_is_provider_error(tmp_path):
     )
     assert await engine.run("wait") == ExitCode.ERROR
     assert engine._budget_reason is None
-    assert engine.run_log.read_events()[-1]["final_message"] == "Provider request failed"
+    assert read_events(engine.run_log)[-1]["final_message"] == "Provider request failed"
 
 
 @pytest.mark.asyncio
@@ -508,4 +508,4 @@ async def test_provider_cannot_return_success_after_suppressing_timeout(tmp_path
         budget=BudgetConfig(max_wall_time_s=0.1),
     )
     assert await engine.run("wait") == ExitCode.BUDGET_EXCEEDED
-    assert engine.run_log.read_events()[-1]["final_message"] == "Run exceeded its wall-time budget"
+    assert read_events(engine.run_log)[-1]["final_message"] == "Run exceeded its wall-time budget"

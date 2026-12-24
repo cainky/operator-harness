@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from operator_core import verify as verify_module
-from operator_core.chain import chain_of_file
 from operator_core.verify import verify_run
+from tests.scripted import chain_of_file
 
 # ---------------------------------------------------------------------------
 # Fixture helpers

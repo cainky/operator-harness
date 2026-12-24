@@ -23,7 +23,7 @@ from operator_core.runners.docker.ctl import (
 )
 from operator_core.runners.docker.detect import docker_available
 from operator_core.runners.docker.runner import DockerRunner, _has_external_hard_links
-from tests.docker_support import requires_docker
+from tests.docker_support import offline_docker_runner, requires_docker
 
 # ---------------------------------------------------------------------------
 # Unit tests - no Docker needed
@@ -492,7 +492,7 @@ class TestDockerRunnerPathMapping:
     """Test path translation from host to container."""
 
     def test_dot_cwd_maps_to_workspace(self, temp_workspace):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         result = runner._host_cwd_to_container(".", temp_workspace)
         assert result == "/workspace"
 
@@ -500,12 +500,12 @@ class TestDockerRunnerPathMapping:
         subdir = temp_workspace / "src" / "app"
         subdir.mkdir(parents=True)
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         result = runner._host_cwd_to_container("src/app", temp_workspace)
         assert result == "/workspace/src/app"
 
     def test_dot_dot_rejected(self, temp_workspace):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         with pytest.raises(ValueError):
             runner._host_cwd_to_container("../escape", temp_workspace)
 
@@ -515,7 +515,7 @@ class TestDockerRunnerPathMapping:
     ):
         import time
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
 
         def slow_setup(_workspace):
@@ -541,7 +541,7 @@ class TestDockerRunnerPathMapping:
 
         from operator_core.tools.command import TIMEOUT
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner._run_lock = threading.RLock()
         runner._run_lock.acquire()
@@ -564,7 +564,7 @@ class TestDockerRunnerPathMapping:
 
         from operator_core.tools.command import CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
 
         def slow_setup(_workspace):
@@ -585,7 +585,7 @@ class TestDockerRunnerPathMapping:
 
         from operator_core.tools.command import CANCELLED
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner._run_lock = threading.RLock()
         runner._run_lock.acquire()
@@ -612,7 +612,7 @@ class TestDockerRunnerPathMapping:
         from operator_core.runners.docker import runner as docker_runner
         from operator_core.tools.command import CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         first_exec_entered = threading.Event()
         release_first_exec = threading.Event()
@@ -660,7 +660,7 @@ class TestDockerRunnerClose:
 
         from operator_core.tools.command import CANCELLED, CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "running-container"
         entered = threading.Event()
         results = []
@@ -690,7 +690,7 @@ class TestDockerRunnerClose:
 
         from operator_core.tools.command import CANCELLED, CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "running-container"
         entered = threading.Event()
         release = threading.Event()
@@ -724,7 +724,7 @@ class TestDockerRunnerClose:
 
         from operator_core.tools.command import CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner._pending_create = False
         runner._lease = None
@@ -768,14 +768,14 @@ class TestDockerRunnerClose:
 
     def test_close_noop_when_no_container(self):
         """close() should not fail when no container was ever created."""
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         assert runner.close()
 
     @patch("operator_core.runners.docker.runner.rm_container", return_value=True)
     @patch("operator_core.runners.docker.runner.kill_container")
     def test_close_kills_and_removes(self, mock_kill, mock_rm):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "abc123def456"
 
         assert runner.close()
@@ -788,14 +788,14 @@ class TestDockerRunnerClose:
     @patch("operator_core.runners.docker.runner.kill_container", side_effect=Exception("boom"))
     def test_close_never_raises(self, mock_kill, mock_rm):
         """close() must swallow exceptions."""
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "abc123def456"
 
         assert not runner.close()
         assert runner._container_id == "abc123def456"
 
     def test_failed_removal_is_reported_and_retained_for_retry(self):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "abc123def456"
 
         with patch("operator_core.runners.docker.runner.kill_container"), \
@@ -806,7 +806,7 @@ class TestDockerRunnerClose:
 
     @pytest.mark.parametrize("removal_result", [None, False, 0, 1, "yes"])
     def test_invalid_removal_result_does_not_discard_container_handle(self, removal_result):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "abc123def456"
         try:
             with patch("operator_core.runners.docker.runner.kill_container"), \
@@ -824,7 +824,7 @@ class TestDockerRunnerCrashRecovery:
         from operator_core.runners.docker.runner import _ContainerLease
 
         lease = _ContainerLease()
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner._lease = lease
         try:
@@ -897,7 +897,7 @@ class TestDockerRunnerCrashRecovery:
     def test_definite_create_failure_retains_unstopped_lease(self, tmp_path):
         from operator_core.runners.docker.runner import DockerCleanupError
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner._lease = None
         runner.image = "test"
@@ -924,7 +924,7 @@ class TestDockerRunnerCrashRecovery:
     def test_pre_create_failure_cleans_or_retains_lease(self, tmp_path, stop_fails):
         from operator_core.runners.docker.runner import DockerCleanupError, _ContainerLease
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner._lease = None
         runner.image = "test"
@@ -955,7 +955,7 @@ class TestDockerRunnerCrashRecovery:
         from operator_core.runners.docker.claim import ContainerClaim
         from operator_core.runners.docker.runner import _ContainerLease
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "synthetic-id"
         runner._pending_create = False
         lease = _ContainerLease()
@@ -974,7 +974,7 @@ class TestDockerRunnerCrashRecovery:
             lease.stop()
 
     def test_close_reports_unstopped_lease_and_retries(self):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         lease = MagicMock()
         lease.stop.side_effect = [False, True]
@@ -989,7 +989,7 @@ class TestDockerRunnerCrashRecovery:
     def test_unstopped_lease_blocks_new_container(self, tmp_path):
         from operator_core.runners.docker.runner import DockerCleanupError
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner._lease = MagicMock()
         runner._lease.stop.return_value = False
@@ -1003,7 +1003,7 @@ class TestDockerRunnerCrashRecovery:
     def test_setup_cleanup_exception_reports_kill_failed(self, tmp_path, phase):
         from operator_core.tools.command import KILL_FAILED
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "old_id" if phase == "leftover" else None
         runner.image = "test"
         runner.network = "none"
@@ -1035,7 +1035,7 @@ class TestDockerRunnerCrashRecovery:
     def test_create_decode_error_keeps_uncertain_cleanup_handle(self, tmp_path):
         from operator_core.tools.command import KILL_FAILED
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner.image = "test"
         runner.network = "none"
@@ -1060,7 +1060,7 @@ class TestDockerRunnerCrashRecovery:
 
     @pytest.mark.parametrize("returncode,stdout", [(1, ""), (0, "truncated-id")])
     def test_unreliable_create_response_retains_generated_cleanup_name(self, tmp_path, returncode, stdout):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -1091,7 +1091,7 @@ class TestDockerRunnerCrashRecovery:
     ):
         from operator_core.runners.docker.runner import DockerCleanupError
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -1119,7 +1119,7 @@ class TestDockerRunnerCrashRecovery:
     ):
         from operator_core.runners.docker.runner import DockerCleanupError
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -1159,7 +1159,7 @@ class TestDockerRunnerCrashRecovery:
     ):
         from operator_core.runners.docker.runner import DockerRunnerError
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -1188,7 +1188,7 @@ class TestDockerRunnerCrashRecovery:
     ):
         from operator_core.runners.docker.runner import DockerCleanupError
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner.image = "python:3.11-slim"
         runner.network = "none"
@@ -1215,7 +1215,7 @@ class TestDockerRunnerCrashRecovery:
         self, mock_image, mock_create, mock_start, mock_rm, tmp_path
     ):
         """Any leftover container is removed before creating a fresh one."""
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "dead_container"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1242,7 +1242,7 @@ class TestDockerRunnerCrashRecovery:
         self, mock_image, mock_create, mock_start, mock_rm, tmp_path
     ):
         """A live container is also discarded before a new command."""
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "live_container"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1269,7 +1269,7 @@ class TestDockerRunnerCrashRecovery:
         """Never start another command while an old container may still run."""
         from operator_core.runners.docker.runner import DockerRunnerError
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "old_container"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1290,7 +1290,7 @@ class TestDockerRunnerCrashRecovery:
         outside = tmp_path / "outside"
         outside.mkdir()
         (outside / "sentinel.txt").write_text("outside secret")
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
 
         def validate_then_swap(requested, root):
             validated = real_validate_path(requested, root)
@@ -1345,7 +1345,7 @@ class TestDockerRunnerCrashRecovery:
         except OSError as exc:
             pytest.skip(f"Cannot create hard link: {exc}")
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         runner.image = "test"
         runner.network = "none"
@@ -1370,7 +1370,7 @@ class TestDockerRunnerCrashRecovery:
 
         from operator_core.tools.command import CANCELLED, CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1411,7 +1411,7 @@ class TestDockerRunnerCrashRecovery:
         from operator_core.tools.command import TIMEOUT as T
         from operator_core.tools.command import CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1445,7 +1445,7 @@ class TestDockerRunnerCrashRecovery:
     def test_successful_command_destroys_container(self, tmp_path):
         from operator_core.tools.command import CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1472,7 +1472,7 @@ class TestDockerRunnerCrashRecovery:
     def test_cleanup_failure_overrides_success_with_kill_failed(self, tmp_path):
         from operator_core.tools.command import KILL_FAILED, CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1499,7 +1499,7 @@ class TestDockerRunnerCrashRecovery:
     def test_unconfirmed_exec_client_cleanup_blocks_reuse_and_close(self, tmp_path, outcome):
         from operator_core.tools.command import CmdResult
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = None
         if outcome == "exception":
             execute = {"side_effect": RuntimeError("private failure")}
@@ -1526,7 +1526,7 @@ class TestDockerRunnerCrashRecovery:
     def test_cleanup_failure_overrides_execution_exception(self, tmp_path, cleanup_raises):
         from operator_core.tools.command import KILL_FAILED
 
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()
@@ -1548,7 +1548,7 @@ class TestDockerRunnerCrashRecovery:
             runner._container_id = None  # Do not invoke Docker for the synthetic ID.
 
     def test_execution_exception_propagates_after_successful_cleanup(self, tmp_path):
-        runner = DockerRunner.__new__(DockerRunner)
+        runner = offline_docker_runner()
         runner._container_id = "some_id"
         workspace = tmp_path / "ws"
         workspace.mkdir()

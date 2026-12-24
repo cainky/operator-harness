@@ -26,7 +26,7 @@ from operator_core.mcp.sandbox import (
 from operator_core.sensitive import SensitivePathChecker
 from operator_core.tools.command import CmdResult
 from operator_core.tools.filesystem import list_dir
-from tests.docker_support import requires_docker
+from tests.docker_support import offline_docker_runner, requires_docker
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -59,10 +59,9 @@ def _data(result: dict) -> dict:
 async def test_docker_image_inspection_timeout_returns_mcp_error(tmp_path, monkeypatch):
     import subprocess
 
-    from operator_core.runners.docker.runner import DockerRunner
 
     sandbox = _make_sandbox(tmp_path)
-    runner = DockerRunner.__new__(DockerRunner)
+    runner = offline_docker_runner()
     runner.image = "example/image:tag"
     runner._container_id = None
     runner._workspace_root = None
@@ -130,11 +129,10 @@ async def test_host_workspace_access_resumes_after_cleanup_retry_succeeds(tmp_pa
 
 @pytest.mark.asyncio
 async def test_commands_work_after_host_access_retries_container_cleanup(tmp_path):
-    from operator_core.runners.docker.runner import DockerRunner
     from operator_core.tools.command import CmdResult
 
     sandbox = _make_sandbox(tmp_path)
-    docker_runner = DockerRunner.__new__(DockerRunner)
+    docker_runner = offline_docker_runner()
     docker_runner._container_id = "leftover-container"
     docker_runner._workspace_root = sandbox.workspace
     docker_runner._pending_create = False
@@ -155,10 +153,9 @@ async def test_commands_work_after_host_access_retries_container_cleanup(tmp_pat
 
 @pytest.mark.asyncio
 async def test_container_retry_does_not_hide_unconfirmed_docker_client_cleanup(tmp_path):
-    from operator_core.runners.docker.runner import DockerRunner
 
     sandbox = _make_sandbox(tmp_path)
-    docker_runner = DockerRunner.__new__(DockerRunner)
+    docker_runner = offline_docker_runner()
     docker_runner._container_id = "leftover-container"
     docker_runner._workspace_root = sandbox.workspace
     sandbox._runner = docker_runner

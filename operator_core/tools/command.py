@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from pydantic import StrictBool, StrictInt
 
@@ -45,6 +46,30 @@ class CmdResult(ToolResult):
     kill_attempted: bool = False
     kill_methods: list[str] | None = None
     pid: int | None = None
+
+
+def failed_result(error_code: str, message: str, start_time: float) -> CmdResult:
+    """Result of a command that did not run, or whose start failed."""
+    return CmdResult(success=False, error_code=error_code, error_message=message,
+                     duration_ms=int((time.monotonic() - start_time) * 1000))
+
+
+def finished_result(
+    returncode: int, output: dict[str, Any], *, timed_out: bool, cancelled: bool,
+    timeout_s: float, kill_methods: list[str],
+) -> CmdResult:
+    """Result of a command whose processes are confirmed gone."""
+    if timed_out:
+        return CmdResult(success=False, error_code=TIMEOUT, exit_code=returncode,
+                         error_message=f"Command timed out after {timeout_s}s", **output)
+    if cancelled:
+        return CmdResult(success=False, error_code=CANCELLED, exit_code=returncode,
+                         error_message="Command cancelled", kill_attempted=True,
+                         kill_methods=kill_methods, **output)
+    if returncode != 0:
+        return CmdResult(success=False, error_code=COMMAND_FAILED, exit_code=returncode,
+                         error_message=f"Command exited with code {returncode}", **output)
+    return CmdResult(success=True, exit_code=returncode, **output)
 
 
 def _validate_working_directory(
@@ -501,20 +526,10 @@ def run_cmd(
             start_new_session=start_new_session,
         )
     except FileNotFoundError:
-        return CmdResult(
-            success=False,
-            error_code=NOT_FOUND,
-            error_message=f"Command not found: {cmd[0]}",
-            duration_ms=int((time.monotonic() - start_time) * 1000),
-        )
+        return failed_result(NOT_FOUND, f"Command not found: {cmd[0]}", start_time)
     except (OSError, ValueError, TypeError) as e:
         # ValueError/TypeError: NUL bytes in argv, malformed env values, ...
-        return CmdResult(
-            success=False,
-            error_code=EXECUTION_ERROR,
-            error_message=f"{type(e).__name__}: {e}",
-            duration_ms=int((time.monotonic() - start_time) * 1000),
-        )
+        return failed_result(EXECUTION_ERROR, f"{type(e).__name__}: {e}", start_time)
 
     tree = None
     reader_threads: list[threading.Thread] = []
@@ -627,6 +642,8 @@ def run_cmd(
 
     duration_ms = int((time.monotonic() - start_time) * 1000)
 
+    output = dict(stdout=stdout, stderr=stderr, stdout_truncated=stdout_truncated,
+                  stderr_truncated=stderr_truncated, duration_ms=duration_ms)
     if kill_failed:
         # Either the command process or its Windows job survived cleanup. This is
         # critical even when the direct child exited successfully.
@@ -640,59 +657,11 @@ def run_cmd(
                 f"descendants of PID {proc.pid} may still be running."
             ),
             exit_code=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_truncated,
-            stderr_truncated=stderr_truncated,
-            duration_ms=duration_ms,
+            **output,
             kill_attempted=True,
             kill_methods=kill_methods,
             pid=proc.pid,
         )
 
-    if timed_out:
-        return CmdResult(
-            success=False,
-            error_code=TIMEOUT,
-            error_message=f"Command timed out after {timeout_s}s",
-            exit_code=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_truncated,
-            stderr_truncated=stderr_truncated,
-            duration_ms=duration_ms,
-        )
-
-    if cancelled:
-        return CmdResult(
-            success=False,
-            error_code=KILL_FAILED if kill_failed else CANCELLED,
-            error_message=(
-                f"Process survived cancellation kill attempts. PID {proc.pid} may still be running."
-                if kill_failed else "Command cancelled"
-            ),
-            exit_code=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            stdout_truncated=stdout_truncated,
-            stderr_truncated=stderr_truncated,
-            duration_ms=duration_ms,
-            kill_attempted=True,
-            kill_methods=kill_methods,
-            pid=proc.pid if kill_failed else None,
-        )
-
-    # Check exit code
-    success = proc.returncode == 0
-
-    return CmdResult(
-        success=success,
-        exit_code=proc.returncode,
-        stdout=stdout,
-        stderr=stderr,
-        stdout_truncated=stdout_truncated,
-        stderr_truncated=stderr_truncated,
-        error_code=COMMAND_FAILED if not success else None,
-        error_message=f"Command exited with code {proc.returncode}" if not success else None,
-        duration_ms=duration_ms,
-    )
+    return finished_result(proc.returncode, output, timed_out=timed_out, cancelled=cancelled,
+                           timeout_s=timeout_s, kill_methods=kill_methods)

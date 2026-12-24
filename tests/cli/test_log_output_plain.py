@@ -70,7 +70,7 @@ def test_provider_validate_error_printed_literally(monkeypatch):
     def boom(**kw):
         raise RuntimeError("bad [/red] [conceal]x[/conceal] \x1b[2K")
 
-    monkeypatch.setattr("operator_core.provider.factory.create_provider", boom)
+    monkeypatch.setattr("operator_core.cli.create_provider", boom)
     result = CliRunner().invoke(cli.app, ["provider-validate", "--provider", "ollama",
                                           "--model", "x"])
     out = buf.getvalue()
