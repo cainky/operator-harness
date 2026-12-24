@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from operator_core.engine._log_text import _bounded_log_text
 from operator_core.engine.repair_hints import format_error_with_hint
 from operator_core.tools.base import ToolResult
@@ -13,6 +15,47 @@ from operator_core.tools.filesystem import (
     ReadResult,
     WriteResult,
 )
+
+# How test runners and compilers start the report of a failure.
+_FAILURE_LINE = re.compile(
+    r"\s*(?:not ok\b|(?:--- )?FAIL(?:ED|URE)?\b|ERROR\b|error\b|E  +\S|[\u2715\u2716\u2717\u25cf])"
+    r"|(?!\s*(?:ok\b|[\u2713\u2714])).*(?:\w(?:Error|Exception)\b|\berror(?:\[\w+\]| [A-Z]+\d+)?:|\bpanicked at\b)"
+)
+_LINES_PER_FAILURE = 9
+_MAX_LINE = 300
+
+
+def _failures(text: str, max_bytes: int) -> str:
+    """The failures reported in ``text``, each with the lines that follow it."""
+    kept: list[str] = []
+    size = following = 0
+    skipped = False
+    for line in text.splitlines():
+        line = line[:_MAX_LINE]
+        if _FAILURE_LINE.match(line):
+            following = _LINES_PER_FAILURE
+        if not following:
+            skipped = True
+            continue
+        following -= 1
+        added = (["[...]"] if skipped and kept else []) + [line]
+        size += sum(len(part.encode("utf-8")) + 1 for part in added)
+        if size > max_bytes:
+            break
+        kept += added
+        skipped = False
+    return "\n".join(kept)
+
+
+def _shortened(encoded: bytes, limit: int) -> str:
+    """The end of an output, after the failures reported before it, within ``limit`` bytes."""
+    separator = "\n[...]\n"
+    half = limit // 2
+    failures = _failures(encoded[:-(limit - half)].decode("utf-8", errors="ignore"), half - len(separator))
+    if failures:
+        limit -= len(failures.encode("utf-8")) + len(separator)
+        failures += separator
+    return failures + (encoded[-limit:].decode("utf-8", errors="ignore") if limit else "")
 
 
 def _failure_details(result: ToolResult) -> tuple[str, str]:
@@ -70,7 +113,7 @@ def _command_output(result: CmdResult, max_bytes: int | None = None) -> str:
             remaining -= extra
     for (name, content, truncated), encoded, limit in zip(streams, encoded_streams, limits, strict=True):
         if len(encoded) > limit:
-            content = encoded[-limit:].decode("utf-8", errors="ignore") if limit else ""
+            content = _shortened(encoded, limit)
             truncated = True
         if truncated:
             parts.append(f"[{name} truncated; output omitted]")
