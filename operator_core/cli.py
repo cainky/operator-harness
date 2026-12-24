@@ -60,7 +60,7 @@ MAX_CLI_TIMEOUT_S = 2_147_483_647  # Keep runner and event-loop deadlines within
 
 app = typer.Typer(
     name="operator-harness",
-    help="Run untrusted LLM coding agents in a guarded sandbox",
+    help="Run an untrusted coding agent on your project and get back a patch to review",
     no_args_is_help=True,
 )
 
@@ -83,7 +83,7 @@ def _main(
         help="Show the version and exit.",
     ),
 ) -> None:
-    """Run untrusted LLM coding agents in a guarded sandbox"""
+    """Run an untrusted coding agent on your project and get back a patch to review"""
     # A legacy Windows code page must not turn a model-chosen file name into a crash.
     for stream in (sys.stdout, sys.stderr):
         _reconfigure(stream, errors="backslashreplace")
@@ -246,8 +246,26 @@ async def _run_agent(
 @app.command()
 def run(
     task: str = typer.Argument(..., help="Task to execute (use '-' for stdin)"),
+    tier: str | None = typer.Option(
+        None, "--tier",
+        help="isolated: work on a copy and return a patch. "
+             "Others edit the project directly: contained, standard, trusted",
+    ),
+    check: list[str] = typer.Option(
+        [], "--check",
+        help="Command that must pass before the run can succeed (repeatable). "
+             "Quote it as on Linux; native runs on Windows use Windows quoting.",
+    ),
+    docker_image: str = typer.Option(
+        DEFAULT_IMAGE, "--docker-image", help="Docker image with your test tools"
+    ),
     workspace: Path | None = typer.Option(
-        None, "--workspace", "-w", help="Workspace directory"
+        None, "--workspace", "-w", help="Project folder (default with --tier isolated: the current folder)"
+    ),
+    patch_out: Path | None = typer.Option(
+        None, "--patch-out",
+        help="New patch file outside the workspace; selects --tier isolated "
+             "(default: beside the workspace)",
     ),
     model: str = typer.Option(
         DEFAULT_MODEL, "--model", "-m", help="Model to use"
@@ -255,101 +273,111 @@ def run(
     mode: str | None = typer.Option(
         None, "--mode",
         help="Approvals: normal (default), safe, or yolo (default with --tier isolated, else refused)",
+        rich_help_panel="Approvals and limits",
     ),
     yes: bool = typer.Option(
-        False, "--yes", "-y", help="Confirm --mode yolo; dangerous commands still prompt"
-    ),
-    ci: bool = typer.Option(
-        False, "--ci", help="CI preset: docker runner, safe mode, non-interactive, tight budgets"
+        False, "--yes", "-y", help="Confirm --mode yolo; dangerous commands still prompt",
+        rich_help_panel="Approvals and limits",
     ),
     max_steps: int | None = typer.Option(
-        None, "--max-steps", min=1, help="Maximum number of steps (default 50; 20 with --ci)"
+        None, "--max-steps", min=1, help="Maximum number of steps (default 50; 20 with --ci)",
+        rich_help_panel="Approvals and limits",
     ),
     timeout: int | None = typer.Option(
         None, "--timeout", min=1, max=MAX_CLI_TIMEOUT_S,
-        help="Wall time limit in seconds (default 600; 300 with --ci)"
-    ),
-    max_context_tokens: int = typer.Option(
-        BudgetConfig.max_context_tokens, "--context-tokens", min=1, max=MAX_CLI_TIMEOUT_S,
-        help="Estimated context budget including response space (default 16000)"
-    ),
-    max_output_tokens: int = typer.Option(
-        BudgetConfig.max_output_tokens, "--output-tokens", min=1, max=MAX_CLI_TIMEOUT_S,
-        help="Response token cap; may be reduced to fit context (default 4096)"
-    ),
-    json_output: bool = typer.Option(
-        False, "--json", help="JSONL output to stdout"
-    ),
-    continue_from: str | None = typer.Option(
-        None, "--continue", help="Unsupported: start a new run instead"
-    ),
-    runner_type: str | None = typer.Option(
-        None, "--runner",
-        help="Command runner: native (default), wsl, or docker (default with --ci)",
-    ),
-    wsl_distro: str | None = typer.Option(
-        None, "--wsl-distro", help="WSL distribution name (for --runner wsl)"
-    ),
-    docker_image: str = typer.Option(
-        DEFAULT_IMAGE, "--docker-image", help="Docker image (for --runner docker)"
-    ),
-    docker_network: str = typer.Option(
-        "none", "--docker-network", help="Docker network mode: none, bridge, host (default none)"
-    ),
-    docker_cpus: str | None = typer.Option(
-        "2", "--docker-cpus", help="Docker CPU limit (default: 2)"
-    ),
-    docker_mem: str | None = typer.Option(
-        "2g", "--docker-mem", help="Docker memory limit (default: 2g)"
-    ),
-    docker_pids: int | None = typer.Option(
-        512, "--docker-pids", help="Docker PID limit (default: 512)"
-    ),
-    docker_readonly: bool = typer.Option(
-        True, "--docker-readonly/--no-docker-readonly", help="Read-only root filesystem (default true)"
-    ),
-    docker_allow_root: bool = typer.Option(
-        False, "--docker-allow-root", help="Allow running as root inside container (default false)"
-    ),
-    base_url: str | None = typer.Option(
-        None, "--base-url", help="Override provider base URL (e.g., http://homelab:11434)"
-    ),
-    api_key: str | None = typer.Option(
-        None, "--api-key", help="API key (falls back to env: OPENAI_API_KEY, ANTHROPIC_API_KEY)"
-    ),
-    text_tool_fallback: str = typer.Option(
-        "auto", "--text-tool-fallback",
-        help="Parse tool calls from text content: off, on, auto (default auto)"
-    ),
-    allow_sensitive: bool = typer.Option(
-        False, "--allow-sensitive",
-        help="Allow access to sensitive files (.env, *.pem, etc.)"
-    ),
-    redact_artifacts: bool = typer.Option(
-        False, "--redact-artifacts",
-        help="Scrub credentials (PEM, AWS keys, tokens) from command output"
-    ),
-    check: list[str] = typer.Option(
-        [], "--check",
-        help="Command the engine runs after the model calls finish (repeatable). "
-             "All must exit 0, else the model is sent back to work. "
-             "Windows native uses Windows quoting; Docker and WSL use POSIX quoting.",
+        help="Wall time limit in seconds (default 600; 300 with --ci)",
+        rich_help_panel="Approvals and limits",
     ),
     check_rounds: int = typer.Option(
         3, "--check-rounds", min=0,
         help="How many times a failed check sends the model back before the run ends as check_failed",
+        rich_help_panel="Approvals and limits",
     ),
-    tier: str | None = typer.Option(
-        None, "--tier",
-        help="trusted, standard, contained, or isolated (works on a copy and returns a patch)",
+    max_context_tokens: int = typer.Option(
+        BudgetConfig.max_context_tokens, "--context-tokens", min=1, max=MAX_CLI_TIMEOUT_S,
+        help="Estimated context budget including response space",
+        rich_help_panel="Approvals and limits",
     ),
-    patch_out: Path | None = typer.Option(
-        None, "--patch-out",
-        help="New patch file outside the workspace; selects --tier isolated "
-             "(default: beside the workspace)",
+    max_output_tokens: int = typer.Option(
+        BudgetConfig.max_output_tokens, "--output-tokens", min=1, max=MAX_CLI_TIMEOUT_S,
+        help="Response token cap; may be reduced to fit context",
+        rich_help_panel="Approvals and limits",
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="JSONL output to stdout",
+        rich_help_panel="Output",
+    ),
+    ci: bool = typer.Option(
+        False, "--ci", help="JSON output, Docker, tight limits. Read-only unless combined with --tier isolated",
+        rich_help_panel="Output",
+    ),
+    redact_artifacts: bool = typer.Option(
+        False, "--redact-artifacts",
+        help="Scrub credentials (PEM, AWS keys, tokens) from command output",
+        rich_help_panel="Output",
+    ),
+    base_url: str | None = typer.Option(
+        None, "--base-url", help="Override provider base URL (e.g., http://homelab:11434)",
+        rich_help_panel="Model server",
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="API key (falls back to env: OPENAI_API_KEY, ANTHROPIC_API_KEY)",
+        rich_help_panel="Model server",
+    ),
+    text_tool_fallback: str = typer.Option(
+        "auto", "--text-tool-fallback",
+        help="Parse tool calls from text content: off, on, auto",
+        rich_help_panel="Model server",
+    ),
+    runner_type: str | None = typer.Option(
+        None, "--runner",
+        help="Command runner: native (default), wsl, or docker (default with --ci)",
+        rich_help_panel="Where commands run",
+    ),
+    wsl_distro: str | None = typer.Option(
+        None, "--wsl-distro", help="WSL distribution name (for --runner wsl)",
+        rich_help_panel="Where commands run",
+    ),
+    docker_network: str = typer.Option(
+        "none", "--docker-network", help="Docker network mode: none, bridge, host",
+        rich_help_panel="Where commands run",
+    ),
+    docker_cpus: str | None = typer.Option(
+        "2", "--docker-cpus", help="Docker CPU limit",
+        rich_help_panel="Where commands run",
+    ),
+    docker_mem: str | None = typer.Option(
+        "2g", "--docker-mem", help="Docker memory limit",
+        rich_help_panel="Where commands run",
+    ),
+    docker_pids: int | None = typer.Option(
+        512, "--docker-pids", help="Docker PID limit",
+        rich_help_panel="Where commands run",
+    ),
+    docker_readonly: bool = typer.Option(
+        True, "--docker-readonly/--no-docker-readonly", help="Read-only root filesystem",
+        rich_help_panel="Where commands run",
+    ),
+    docker_allow_root: bool = typer.Option(
+        False, "--docker-allow-root", help="Allow running as root inside container",
+        rich_help_panel="Where commands run",
+    ),
+    allow_sensitive: bool = typer.Option(
+        False, "--allow-sensitive",
+        help="Allow access to sensitive files (.env, *.pem, etc.)",
+        rich_help_panel="Sensitive files",
+    ),
+    continue_from: str | None = typer.Option(
+        None, "--continue", help="Unsupported: start a new run instead",
+        hidden=True,
     ),
 ) -> None:
-    """Execute a task."""
+    """Run a task with a coding agent.
+
+    Recommended: --tier isolated --check "your test command" --docker-image your-image.
+    The agent works on a copy and you get a patch to review. Without --tier isolated it
+    edits the project directly.
+    """
     if continue_from is not None:
         typer.echo("Error: --continue is not supported; start a new run instead", err=True)
         raise typer.Exit(code=1)
@@ -504,7 +532,7 @@ def apply_isolated_patch_command(
     patch: Path = typer.Argument(..., help="Reviewed patch produced by an isolated run"),
     workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="Original project directory"),
 ) -> None:
-    """Apply an isolated patch without project Git settings changing its bytes."""
+    """Apply a reviewed patch from an isolated run."""
     try:
         apply_isolated_patch(workspace, patch)
     except (IsolationError, OSError, subprocess.SubprocessError) as exc:
@@ -539,7 +567,7 @@ def replay(
              "defaults to the saved anchor",
     ),
 ) -> None:
-    """Replay a previous run, or verify its integrity with --verify."""
+    """Show the full log of a run, or check with --verify that it was not changed."""
     run_dir = _find_run_dir(run_id, runs_dir)
     log_file = run_dir / "run.jsonl"
 
@@ -611,7 +639,7 @@ def report(
         False, "--json", help="Output machine-readable JSON"
     ),
 ) -> None:
-    """Generate a deterministic summary report for a completed run."""
+    """Show what a run did: files, commands, failures and checks."""
     from operator_core.report import generate_report
 
     try:
@@ -658,7 +686,7 @@ def list_runs(
 
 @app.command()
 def config() -> None:
-    """Show configuration."""
+    """Show the default settings."""
     config_data = {
         "default_model": DEFAULT_MODEL,
         "default_mode": "normal",
@@ -675,7 +703,7 @@ def doctor(
     workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Workspace to test"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show detailed output"),
 ) -> None:
-    """Run diagnostic checks on the environment."""
+    """Check Docker, the model server and the rest of your setup."""
     from rich.panel import Panel
 
     from operator_core.doctor import run_all_checks
@@ -739,7 +767,7 @@ def mcp_serve(
         help="Scrub credentials from sandbox command output"
     ),
 ) -> None:
-    """Start the MCP server exposing the sandbox tools."""
+    """Offer the sandbox tools to other agents over MCP (optional)."""
     try:
         from operator_core.mcp.server import LOOPBACK_HOSTS, MCPServer
     except ImportError as e:
@@ -853,7 +881,7 @@ def provider_validate(
         False, "--stream", help="Include streaming tests"
     ),
 ) -> None:
-    """Validate provider/model conformance for tool calling."""
+    """Check whether a model handles tool calls correctly."""
     from operator_core.provider.validate import TestStatus, validate_provider
 
     effective_base_url = base_url or PROVIDER_URLS.get(provider)

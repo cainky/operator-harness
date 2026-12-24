@@ -13,8 +13,8 @@ Run `uv run ruff check .` and `uv run pytest -n auto` before opening a PR. Tests
 
 ## Repository layout
 
-- `operator_core/` - the package. Core run loop: `engine/`, `policy/`, `runners/`, `tools/`, `provider/`, `isolated_workspace.py`, `tiers.py`, `run_log.py`/`chain.py`/`verify.py`. Optional component: `mcp/` (sandbox-only MCP server).
-- `tests/` - one folder per area, mirroring `operator_core/`: `policy`, `engine`, `tools`, `runners`, `provider`, `mcp`, `cli`, `runlog`, `isolated`, `e2e`. `adversarial/` holds the security suites and `regressions/` holds fixes for past bugs. Shared helpers: `scripted.py` (fake provider), `conftest.py`, `docker_support.py`.
-- `docs/` - user docs (`usage.md`, `isolated-runs.md`, `runners.md`, `run-logs.md`, `mcp.md`). `docs/index.html` is the GitHub Pages landing page.
-- `README.md` (overview), `ARCHITECTURE.md` (design), `SECURITY.md` (threat model).
+- `operator_core/`: the package. [ARCHITECTURE.md](ARCHITECTURE.md) has a code map.
+- `tests/`: one folder per area, plus `adversarial/` for attacks and `regressions/` for past bugs. Shared helpers are in `scripted.py` (fake provider), `docker_support.py` and `conftest.py`.
+- `docs/`: `usage.md` is the user guide. `index.html` is the GitHub Pages site.
 
+Each fact belongs in one document; link to it instead of repeating it. `tests/cli/test_docs.py` checks links, file paths and documented options.

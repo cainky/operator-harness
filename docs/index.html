@@ -50,10 +50,10 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 <div class="grid">
 <div class="card"><h3>Escaping the folder</h3><p>File actions are checked against the workspace. Symlinks, junctions, UNC paths, drive letters and alternate data streams are rejected.</p></div>
 <div class="card"><h3>Touching secrets</h3><p>The agent's file tools refuse .env files, keys and credentials, plus anything you list in .operatorignore. Commands can still read the whole copy, so keep secrets outside the project.</p></div>
-<div class="card"><h3>Dangerous commands</h3><p>Each command is classed safe, dangerous or hard-deny. Hard-deny always blocks. Dangerous ones prompt, or fail when nobody is there to answer.</p></div>
-<div class="card"><h3>Runaway runs</h3><p>Hard caps on steps, tool calls, wall time, and failures, plus loop detection.</p></div>
+<div class="card"><h3>Dangerous commands</h3><p>Dangerous commands need your approval, and are refused when nobody is there to answer. A few, such as <code>sudo</code>, are always refused.</p></div>
+<div class="card"><h3>Runaway runs</h3><p>A run stops when it reaches a limit on steps, time or failures, or when the model repeats itself.</p></div>
 <div class="card"><h3>Leaked credentials</h3><p>With <code>--redact-artifacts</code>, command output is scrubbed of cloud keys, tokens, JWTs, PEM blocks and connection strings before it is logged and before the model sees it. It is off by default.</p></div>
-<div class="card"><h3>Edited history</h3><p>The run log is hash-chained. Edits, deletions and reordering are caught, including by the model mid-run.</p></div>
+<div class="card"><h3>Edited history</h3><p>Each log line is chained to the one before. Later changes to the log are detected, even if the model makes them during the run.</p></div>
 </div>
 </section>
 
@@ -62,7 +62,7 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 <pre>git clone https://github.com/cainky/operator-harness &amp;&amp; cd operator-harness
 uv tool install .
 operator-harness doctor</pre>
-<p>From your project folder, with a Docker image that has your test tools:</p>
+<p>From your project folder, with a Docker image that has your test tools (<a href="https://github.com/cainky/operator-harness#set-up">how to build one</a>):</p>
 <pre>operator-harness run "fix the failing tests" --tier isolated \
   --docker-image my-test-image \
   --check "python -m pytest -q" \
@@ -78,7 +78,7 @@ operator-harness doctor</pre>
 
 <section>
 <h2>Tested claims</h2>
-<p>Each protection above maps to tests in the repo: path jail and fuzzing, command policy bypass attempts, prompt injection, redaction, budgets, log chaining and MCP server auth. The README has the table.</p>
+<p>Each protection above has tests in the repo, including attempts to get around it. <a href="https://github.com/cainky/operator-harness/blob/main/SECURITY.md#where-this-is-tested">SECURITY.md lists them</a>.</p>
 </section>
 </div>
 </main>

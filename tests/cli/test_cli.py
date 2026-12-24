@@ -851,7 +851,7 @@ class TestHelpCommand:
         """Test that --help works."""
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
-        assert "Run untrusted LLM coding agents in a guarded sandbox" in unstyle(result.output)
+        assert "Run an untrusted coding agent on your project" in unstyle(result.output)
 
     def test_run_help_shows_options(self):
         """Test that run --help shows all options."""
@@ -865,7 +865,7 @@ class TestHelpCommand:
         assert "--max-steps" in output
         assert "--timeout" in output
         assert "--json" in output
-        assert "--continue" in output
+        assert "--continue" not in output  # accepted only to explain that it is unsupported
 
     def test_yes_help_explains_remaining_approvals(self):
         result = runner.invoke(app, ["run", "--help"], env={"COLUMNS": "140"})

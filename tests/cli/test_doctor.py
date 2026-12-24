@@ -332,7 +332,7 @@ class TestRunAllChecks:
 
     @pytest.mark.asyncio
     async def test_run_all_checks(self):
-        """Test running all diagnostic checks."""
+        """Test running all your setup."""
         with patch("operator_core.doctor.check_ollama") as mock_ollama:
             mock_ollama.return_value = CheckResult(
                 "Ollama", CheckStatus.OK, "Connected"
@@ -369,7 +369,7 @@ class TestDoctorCommand:
         """Test doctor command help."""
         result = runner.invoke(app, ["doctor", "--help"])
         assert result.exit_code == 0
-        assert "diagnostic checks" in result.output
+        assert "your setup" in result.output
 
     def test_doctor_command_basic(self):
         """Test basic doctor command execution."""

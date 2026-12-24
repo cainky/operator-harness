@@ -1,27 +1,74 @@
-# Recipes
+# User guide
 
-Each of these returns a patch and leaves the project alone. Run them from the project folder; `my-test-image` is a Docker image with your test tools ([how to build one](../README.md#install)).
+Install and first run: [README](../README.md#set-up). This guide covers the recommended way to work, `--tier isolated`.
+
+## What happens in a run
+
+1. **Copy.** The project (`--workspace`, or the current folder) is copied to a temporary folder. `.git`, `node_modules`, virtual environments and tool caches such as `__pycache__` are left out.
+2. **Work.** The model reads and edits the copy. Each command runs in a fresh Docker container without a network.
+3. **Check.** When the model says it is finished, your `--check` commands run on a read-only snapshot. If one fails, the model sees the output and continues, up to `--check-rounds` times (default 3).
+4. **Patch.** The snapshot that passed becomes the patch, beside the project or at `--patch-out`. If the checks never pass, there is no patch.
+
+## Choosing a check
 
 ```bash
-operator-harness run "fix the failing tests" --tier isolated \
-  --docker-image my-test-image --check "python -m pytest -q"
-
-operator-harness run "fix all ruff errors" --tier isolated \
-  --docker-image my-test-image --check "ruff check --no-cache ." --check "python -m pytest -q"
+--check "python -m pytest -q"
+--check "npm test"
+--check "ruff check --no-cache ." --check "python -m pytest -q"   # all must pass
 ```
 
-A longer task from a file:
+- Try the check in the image yourself first. If it fails for another reason, such as a missing dependency, the model goes in circles.
+- Use `python -m pytest`. Plain `pytest` may not find your project's modules.
+- The project is read-only during a check. Send build output to `/tmp`.
+- The model sees a check's output but not its command. If it needs the command, put it in the task.
+- There is no shell, so `&&` and `|` do not work. Use several `--check` options or a script.
+
+## Building the image
+
+The image provides everything the project needs to run. Rebuild it when dependencies change. The README has the short versions for Python and Node.
+
+Node looks for packages in `/node_modules`, so install them there. For npm workspaces with packages in `packages/`:
+
+```dockerfile
+FROM node:22-slim
+COPY . /deps
+RUN cd /deps && npm ci && mv node_modules / && ln -s /workspace/packages /packages
+```
+
+pnpm and Yarn are untested.
+
+## Applying the patch
 
 ```bash
-operator-harness run - --tier isolated --docker-image my-test-image \
-  --check "python -m pytest -q" < task.md
+operator-harness apply-isolated-patch ../fix.patch --workspace ./my-project
 ```
 
-Tips:
+This refuses to run if the project changed since the run started. Running your own tests in between is fine. Apply it on the same kind of operating system as the run.
 
-- Be specific: "fix the rounding bug in `billing.py`" works better than "fix all bugs".
-- Run the check yourself in the image first. A check that is broken for another reason, such as a missing dependency, sends the model in circles. `python -m pytest` puts the project folder on the import path; plain `pytest` may not.
-- The model sees the check's output, not the command. If it needs to know the command, put it in the task.
+A Git patch cannot carry everything. A run fails without a patch if the result adds or removes an empty folder, or on Linux and macOS changes a file with permissions other than 644 or 755. Ownership and extended attributes are not carried over.
+
+Projects with symbolic links, hard links, nested Git repositories, more than 100,000 files and folders or more than 1 GiB are refused. The folders left out of the copy do not count.
+
+## Approvals
+
+| Mode | Edit files | Delete files | Run commands | Dangerous commands |
+|---|---|---|---|---|
+| `yolo`, the default with `--tier isolated` | yes | yes | yes | ask |
+| `normal`, the default otherwise | yes | ask | known safe ones; otherwise ask | ask |
+| `safe` | ask | ask | ask | ask |
+
+If nobody can answer (`--json`, `--ci` or no terminal), "ask" means no. A few commands, such as `sudo` and `shutdown`, are always refused. `yolo` only works with `--tier isolated`. Choose another mode with `--mode`.
+
+## Tiers
+
+| `--tier` | Works on | Runs commands in | `--check` | Default mode |
+|---|---|---|---|---|
+| `isolated` | a copy | Docker, no network | required | `yolo` |
+| `contained` | your files | Docker, no network | required | `safe` |
+| `standard` | your files | your machine | required | `safe` |
+| `trusted`, or none | your files | your machine | optional | `normal` |
+
+`standard` and `trusted` also accept `--runner docker` or `--runner wsl` ([runners](runners.md)). A tier never falls back to something weaker: if Docker is missing, the run fails.
 
 ## CI and scripts
 
@@ -29,37 +76,58 @@ Tips:
 if operator-harness run "fix the failing tests" --ci --tier isolated \
      --docker-image my-test-image --check "python -m pytest -q" \
      --patch-out ../fix.patch > run.jsonl 2> run.log
-then
-  echo "patch ready: ../fix.patch"
-else
-  cat run.log
+then echo "patch ready: ../fix.patch"
+else cat run.log
 fi
-
-jq -r 'select(.event == "run_end") | .final_message' run.jsonl
 ```
 
-`--ci` prints events as JSON and tightens the budgets. The exit code is 0 only when the checks passed and the patch was written. Review the patch before applying it, also in CI.
+`--ci` prints events as JSON lines and lowers the limits to 20 steps and 5 minutes. Always combine it with `--tier isolated`: on its own it uses `safe` mode, so the model can only read.
 
-## Working on the project directly
+Use `run -` to read the task from standard input.
 
-Without `--tier isolated` the agent edits your files and runs commands on your machine. Use this only for a model and task you trust:
+| Exit code | Meaning |
+|---|---|
+| 0 | Success: the checks passed and the patch was written |
+| 1 | Error |
+| 2 | The model needs an answer; put it in the task and start again |
+| 3 | The model repeated itself |
+| 4 | A limit was reached (steps, time, tool calls or failures) |
+| 5 | You stopped it at an approval prompt |
+| 6 | The model kept answering without a valid tool call |
+| 7 | The model gave up |
+| 8 | The checks kept failing |
+
+## Limits
+
+| Option | Default |
+|---|---|
+| `--max-steps` | 50 |
+| `--timeout` | 600 seconds |
+| `--check-rounds` | 3 |
+| `--context-tokens` | 16000 (an estimate; raise it for larger models) |
+| `--output-tokens` | 4096 |
+| `--docker-cpus`, `--docker-mem`, `--docker-pids` | 2, 2g, 512 |
+
+A run also stops after 100 tool calls, 5 failures in a row or 20 in total.
+
+## Looking at a run
+
+Logs of isolated runs are in `.operator-runs`, beside the patch. Other runs log to `.runs` in the workspace, which is where these commands look by default:
 
 ```bash
-operator-harness run "add type hints to src/" --workspace . --check "python -m mypy src"
-```
-
-`--mode safe` asks before every change and command.
-
-## Reading logs
-
-```bash
-operator-harness list --runs-dir ../.operator-runs
 operator-harness report <run_id> --runs-dir ../.operator-runs
 operator-harness explain <run_id> --runs-dir ../.operator-runs
-
-# every tool call, and how long each took
-jq 'select(.event == "tool_call")' ../.operator-runs/<run_id>/run.jsonl
-jq 'select(.event == "tool_result") | {tool, duration_ms}' ../.operator-runs/<run_id>/run.jsonl
 ```
 
-`tool_result` events hold a one-line summary with the exit code and error. Command output is shown to the model (the last 4,096 bytes, less with a small context budget) and is not saved, except for the output of a failed check.
+## When something goes wrong
+
+| Problem | What to do |
+|---|---|
+| Anything about Docker, Ollama or the model | `operator-harness doctor --verbose` |
+| "not in the Docker image" | Add your test tool to the image |
+| Checks keep failing, but the change looks right | Run the check in the image yourself; it may be the check |
+| The model loops or gives up | Make the task more specific, or use a stronger model |
+| The model answers without calling tools | `provider-validate --provider ollama --model <name>` shows whether it can |
+| `KILL_FAILED` | A process may still be running. Check for it before you start again |
+
+There is no way to resume a run. Start a new one and put what matters in the task.
