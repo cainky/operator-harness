@@ -426,7 +426,7 @@ def run(
             if done_checks and runner_type.lower() == "docker":
                 problem = container_check_problem(runner, done_checks, ws, docker_image)
                 if problem is not None:
-                    typer.echo(f"Error: --check cannot run: {problem}", err=True)
+                    typer.echo(f"Error: --check cannot run: {visible_lines(problem)}", err=True)
                     raise typer.Exit(code=1)
 
             async def run_with_owned_runners() -> int:
@@ -550,7 +550,9 @@ def replay(
             line = raw_line.decode("utf-8")
             if line.strip():
                 event = json.loads(line)
-                console.print_json(data=event)
+                # ensure_ascii: JSON leaves C1 controls and bidi overrides raw, and these events
+                # hold model-chosen text.
+                console.print_json(data=event, ensure_ascii=True)
     except (OSError, ValueError, UnicodeError) as exc:
         typer.echo(f"Error: Cannot safely read run log: {exc}", err=True)
         raise typer.Exit(code=1) from exc

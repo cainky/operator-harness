@@ -1007,6 +1007,18 @@ class TestReplayCommand:
             )
             assert result.exit_code == 0
 
+    def test_replay_escapes_model_chosen_control_and_bidi_characters(self, tmp_path):
+        run_dir = tmp_path / "20240101_120000"
+        run_dir.mkdir()
+        hostile = "a\x9b31mred \u202etxt.exe \u2028 \x85"
+        (run_dir / "run.jsonl").write_text(
+            json.dumps({"event": "tool_call", "path": hostile}, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        result = runner.invoke(app, ["replay", "20240101_120000", "--runs-dir", str(tmp_path)])
+        assert result.exit_code == 0
+        assert not any(ch in result.output for ch in "\x9b\u202e\u2028\x85")
+        assert "\\u202e" in result.output
+
     def test_replay_rejects_run_id_path_traversal(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
