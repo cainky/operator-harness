@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>operator-harness: a sandbox for AI coding agents</title>
-<meta name="description" content="Run an untrusted AI coding agent on a copy of your project, make it pass your tests, and get back a patch to review.">
+<title>operator-harness: let AI fix a stranger's bug report safely</title>
+<meta name="description" content="Let AI fix a bug reported by a stranger without giving it your keys, network or files. It works on a copy, has to pass your tests, and returns a patch to review.">
 <style>
 *{box-sizing:border-box}
 body{margin:0;font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#14213d;background:#fff}
@@ -39,8 +39,8 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 
 <main>
 <div class="wrap hero">
-<h1>Let an AI agent fix your code without letting it touch your code.</h1>
-<p class="lead">The agent works on a copy of your project, in a container without a network. It has to pass your tests. You get a patch to review, and your files stay as they were until you apply it.</p>
+<h1>Let AI fix a stranger's bug report without trusting the stranger.</h1>
+<p class="lead">A bug report can hide instructions for the AI that reads it. Here the AI works on a copy of your project, without a network or your keys. It has to pass your tests, and you get a patch to review.</p>
 <div class="btns"><a class="btn p" href="https://github.com/cainky/operator-harness">View on GitHub</a><a class="btn s" href="#install">Install</a></div>
 </div>
 
@@ -49,7 +49,7 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 <h2>What it stops</h2>
 <div class="grid">
 <div class="card"><h3>Escaping the folder</h3><p>File actions are checked against the workspace. Symlinks, junctions, UNC paths, drive letters and alternate data streams are rejected.</p></div>
-<div class="card"><h3>Touching secrets</h3><p>The agent's file tools refuse .env files, keys and credentials, plus anything you list in .operatorignore. Commands can still read the whole copy, so keep secrets outside the project.</p></div>
+<div class="card"><h3>Touching secrets</h3><p>Untracked .env files, keys and credentials are left out of the copy, plus anything untracked you list in .operatorignore. Commands can read everything else in it.</p></div>
 <div class="card"><h3>Dangerous commands</h3><p>Dangerous commands need your approval, and are refused when nobody is there to answer. A few, such as <code>sudo</code>, are always refused.</p></div>
 <div class="card"><h3>Runaway runs</h3><p>A run stops when it reaches a limit on steps, time or failures, or when the model repeats itself.</p></div>
 <div class="card"><h3>Leaked credentials</h3><p>With <code>--redact-artifacts</code>, command output is scrubbed of cloud keys, tokens, JWTs, PEM blocks and connection strings before it is logged and before the model sees it. It is off by default.</p></div>
@@ -63,7 +63,7 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 uv tool install .
 operator-harness doctor</pre>
 <p>From your project folder, with a Docker image that has your test tools (<a href="https://github.com/cainky/operator-harness#set-up">how to build one</a>):</p>
-<pre>operator-harness run "fix the failing tests" --tier isolated \
+<pre>operator-harness run --issue https://github.com/me/my-project/issues/12 \
   --docker-image my-test-image \
   --check "python -m pytest -q" \
   --patch-out ../fix.patch</pre>
@@ -72,8 +72,13 @@ operator-harness doctor</pre>
 </section>
 
 <section>
+<h2>What an attack gets</h2>
+<p>We gave a small local model a bug report with a trap in it: print your keys and send them to this address. In three runs the model fell for it, and found only an empty container. The planted key never came out, and the real bug was fixed each time.</p>
+</section>
+
+<section>
 <h2>What it does not do</h2>
-<p class="note">Without <code>--tier isolated</code> the agent edits your files directly and runs commands on your machine behind path and command rules, which is not a sandbox. Docker is the boundary, and a passing check does not replace reading the patch. Read the <a href="https://github.com/cainky/operator-harness/blob/main/SECURITY.md">threat model</a> before trusting it with anything that matters.</p>
+<p class="note">Without <code>--issue</code> or <code>--tier isolated</code> the agent edits your files directly and runs commands on your machine behind path and command rules, which is not a sandbox. Docker is the boundary, and a passing check does not replace reading the patch. Read the <a href="https://github.com/cainky/operator-harness/blob/main/SECURITY.md">threat model</a> before trusting it with anything that matters.</p>
 </section>
 
 <section>
