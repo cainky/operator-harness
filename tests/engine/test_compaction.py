@@ -124,7 +124,6 @@ class TestWorkspaceIndex:
         assert "src/main.py" in idx.files
         assert idx.files["src/main.py"].status == FileStatus.READ
         assert idx.files["src/main.py"].hash == "abc123"
-        assert idx.dirty is True
 
     def test_record_write_does_not_assume_file_was_new(self):
         idx = WorkspaceIndex()
@@ -162,14 +161,6 @@ class TestWorkspaceIndex:
         idx.record_cmd("echo hello", 5)
         assert len(idx.progress) == 1
         assert idx.progress[0].action == "ran echo hello"
-
-    def test_dirty_flag_semantics(self):
-        idx = WorkspaceIndex()
-        assert idx.dirty is False
-        idx.record_read("f.txt", "h", 1)
-        assert idx.dirty is True
-        idx.mark_clean()
-        assert idx.dirty is False
 
     def test_failure_recording(self):
         idx = WorkspaceIndex()
@@ -389,6 +380,18 @@ def _make_messages(
 
 
 class TestCompactMessages:
+    def test_keeps_every_recent_exchange_that_fits_in_half_the_budget(self):
+        messages = _make_messages(exchanges=20, tool_content_size=400)
+        budget = int(estimate_messages_tokens(messages) / 0.8)
+
+        compacted, level, reasons = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=budget)
+
+        assert level == CompactionLevel.NORMAL
+        kept = sum(message.role == "assistant" for message in compacted)
+        assert kept >= 8 and f"tail_k={kept}" in reasons
+        assert compacted[-1] == messages[-1]
+        assert budget * 0.4 < estimate_messages_tokens(compacted) <= budget // 2
+
     def test_large_workspace_summary_keeps_recent_observations(self):
         index = WorkspaceIndex()
         for step in range(120):
@@ -421,7 +424,7 @@ class TestCompactMessages:
             Message(role="user", content="Please correct the tool call."),
         ]
 
-        compacted, _, _ = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=100, force=True)
+        compacted, _, _ = compact_messages(messages, WorkspaceIndex(), "task", budget_tokens=60)
 
         assert compacted[-1].content == "Please correct the tool call."
 
@@ -694,13 +697,10 @@ class TestCompactMessages:
         idx = WorkspaceIndex()
 
         result, level, reasons = compact_messages(
-            msgs, idx, "task", budget_tokens=600, step_id=8, tail_k=2
+            msgs, idx, "task", budget_tokens=300, step_id=8
         )
-        if level != CompactionLevel.NONE:
-            # The last assistant message from input should be in result
-            last_assistant = [m for m in msgs if m.role == "assistant"][-1]
-            result_assistants = [m for m in result if m.role == "assistant"]
-            assert any(m.content == last_assistant.content for m in result_assistants)
+        assert level != CompactionLevel.NONE
+        assert result[-2:] == msgs[-2:]
 
     def test_pinning_uses_role_not_index(self):
         """Ensure we pin first system and first user by role, not position."""

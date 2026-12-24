@@ -217,6 +217,7 @@ async def test_failed_command_event_bounds_runner_errors(temp_workspace, run_log
 
 @pytest.mark.asyncio
 async def test_nonzero_command_reports_exit_status_and_records_failure(temp_workspace, run_log, policy):
+    from operator_core.engine.compaction import RunningSummary
     from operator_core.tools.command import CmdResult
 
     class FailedRunner:
@@ -232,15 +233,14 @@ async def test_nonzero_command_reports_exit_status_and_records_failure(temp_work
     ])
     engine = AgentEngine(provider=provider, workspace=temp_workspace, run_log=run_log,
                          policy=policy, runner=FailedRunner())
-    engine.budget.compaction_cadence = 1
     assert await engine.run("task") == ExitCode.SUCCESS
     feedback = next(m.content for m in provider.messages_received[1] if m.role == "tool")
     assert "17" in feedback and "specific diagnostic" in feedback
     failure = engine._workspace_index.failures[-1]
     assert failure.error_code == "COMMAND_FAILED" and "17" in failure.error_message
     assert "specific diagnostic" not in failure.error_message
-    assert any("RECENT FAILURES" in (m.content or "") and "17" in m.content
-               for m in provider.messages_received[1])
+    summary = RunningSummary.render(engine._workspace_index, "task", 2)
+    assert "RECENT FAILURES" in summary and "17" in summary
     event = next(e for e in read_events(run_log) if e["event"] == "tool_result" and e["tool"] == "run_cmd")
     assert "17" in event["result_summary"]
 

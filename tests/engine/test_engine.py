@@ -194,39 +194,17 @@ async def test_engine_revalidates_changed_text_tool_fallback_before_run(temp_wor
     assert provider.call_count == 0
 
 
-def test_cadence_compacts_below_threshold(temp_workspace, run_log, policy):
+def test_history_that_fits_is_never_compacted(temp_workspace, run_log, policy):
     engine = AgentEngine(provider=MockProvider(), workspace=temp_workspace,
                          run_log=run_log, policy=policy)
-    engine._messages = [Message(role="system", content="instructions"),
-                        Message(role="user", content="task"),
-                        Message(role="assistant", content="working")]
-    engine._objective = "task"
-    engine._step_id = engine.budget.compaction_cadence
-    engine._workspace_index.record_read("file.txt", None, 1)
-
-    assert not engine._maybe_compact()
-    assert any("RUNNING SUMMARY" in (message.content or "") for message in engine._messages)
-    assert not engine._workspace_index.dirty
-    assert engine._stats.compactions == 1
-
-
-def test_cadence_keeps_fitting_context_when_summary_is_too_large(
-    temp_workspace, run_log, policy
-):
-    engine = AgentEngine(provider=MockProvider(), workspace=temp_workspace,
-                         run_log=run_log, policy=policy,
-                         budget=BudgetConfig(max_context_tokens=100, compaction_cadence=5))
-    messages = [Message(role="system", content="instructions"),
-                Message(role="user", content="task")]
-    engine._messages = messages.copy()
-    engine._step_id = 5
-    engine._workspace_index.record_read("x" * 1000, None, 1)
-
-    assert not engine._maybe_compact()
-    assert engine._messages == messages
-    assert engine._workspace_index.dirty
+    engine._messages = [Message(role="system", content="instructions"), Message(role="user", content="task")]
+    for step in range(40):
+        engine._step_id = step
+        engine._messages += [Message(role="assistant", content="working"), Message(role="user", content="go on")]
+        engine._workspace_index.record_read("file.txt", None, step)
+        before = list(engine._messages)
+        assert not engine._maybe_compact() and engine._messages == before
     assert engine._stats.compactions == 0
-    assert engine._last_compaction_step == 5
 
 
 @pytest.mark.asyncio
@@ -335,7 +313,7 @@ def test_engine_output_budget_requires_a_positive_integer(value):
 
 @pytest.mark.parametrize("field", [
     "max_steps", "max_tool_calls", "max_consecutive_failures", "max_total_failures",
-    "max_tool_calls_per_step", "max_protocol_violations", "compaction_cadence",
+    "max_tool_calls_per_step", "max_protocol_violations",
 ])
 @pytest.mark.parametrize("value", [-1, True, 1.5, float("nan"), float("inf")])
 def test_engine_count_budgets_require_nonnegative_integers(field, value):
@@ -356,7 +334,7 @@ def test_engine_context_budget_requires_positive_integer(value):
 
 
 def test_engine_budget_accepts_zero_limits_and_fractional_wall_time():
-    budget = BudgetConfig(max_steps=0, max_tool_calls=0, compaction_cadence=0,
+    budget = BudgetConfig(max_steps=0, max_tool_calls=0,
                           max_wall_time_s=0.25)
     assert budget.max_steps == 0 and budget.max_wall_time_s == 0.25
 

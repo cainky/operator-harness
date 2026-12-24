@@ -46,7 +46,7 @@ operator-harness run --tier isolated
 
 ## The run loop
 
-Each step checks the limits, compacts the context if needed, asks the model, validates every tool call in the answer, and only then runs them in order. `finish`, `need_input` and `abort` must be the only call in an answer. Models that write a tool call as text get it parsed if it is a single, valid call.
+Each step checks the limits, compacts the context if needed, asks the model, validates every tool call in the answer, and only then runs them in order. An answer that was cut off is discarded and asked for again. `finish`, `need_input` and `abort` must be the only call in an answer. Models that write a tool call as text get it parsed if it is a single, valid call.
 
 `finish` starts the checks. A failure goes back to the model as the result of its `finish` call.
 
@@ -66,7 +66,7 @@ A runner executes one command and must confirm that its processes are gone. `clo
 
 ## Context compaction
 
-When the conversation passes 75% of the context budget, older messages are replaced by a summary of recorded facts: files read and changed, commands, failures. The task, the last exchanges and any failed check are kept. If that is still too large, more is dropped in fixed steps, and in the end the run stops with an error. Token counts are estimates.
+When the conversation passes 75% of the context budget, older messages are replaced by a summary of recorded facts: files read and changed, commands, failures. The task, the most recent exchanges (up to half the budget) and any failed check are kept. If that is still too large, more is dropped in fixed steps, and in the end the run stops with an error. Token counts are estimates.
 
 ## Stable interfaces
 

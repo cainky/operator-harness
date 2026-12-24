@@ -94,7 +94,6 @@ class WorkspaceIndex:
         self.files: dict[str, TrackedFile] = {}
         self.failures: list[FailureRecord] = []
         self.progress: list[ProgressEntry] = []
-        self.dirty: bool = False
 
     def record_read(self, path: str, content_hash: str | None, step_id: int) -> None:
         existing = self.files.get(path)
@@ -106,14 +105,12 @@ class WorkspaceIndex:
             existing.hash = content_hash
             existing.last_step = step_id
         self._add_progress(step_id, f"read {path}")
-        self.dirty = True
 
     def record_write(self, path: str, new_hash: str | None, step_id: int) -> None:
         self.files[path] = TrackedFile(
             path=path, hash=new_hash, status=FileStatus.WRITTEN, last_step=step_id
         )
         self._add_progress(step_id, f"wrote {path}")
-        self.dirty = True
 
     def record_patch(
         self, path: str, new_hash: str | None, step_id: int
@@ -122,18 +119,15 @@ class WorkspaceIndex:
             path=path, hash=new_hash, status=FileStatus.MODIFIED, last_step=step_id
         )
         self._add_progress(step_id, f"patched {path}")
-        self.dirty = True
 
     def record_delete(self, path: str, step_id: int) -> None:
         self.files[path] = TrackedFile(
             path=path, hash=None, status=FileStatus.DELETED, last_step=step_id
         )
         self._add_progress(step_id, f"deleted {path}")
-        self.dirty = True
 
     def record_cmd(self, cmd_summary: str, step_id: int) -> None:
         self._add_progress(step_id, f"ran {cmd_summary}")
-        self.dirty = True
 
     def record_failure(
         self, step_id: int, tool: str, error_code: str, error_message: str
@@ -148,10 +142,6 @@ class WorkspaceIndex:
         )
         if len(self.failures) > _MAX_FAILURES:
             self.failures = self.failures[-_MAX_FAILURES:]
-        self.dirty = True
-
-    def mark_clean(self) -> None:
-        self.dirty = False
 
     def _add_progress(self, step_id: int, action: str) -> None:
         self.progress.append(ProgressEntry(step_id=step_id, action=action))
@@ -450,18 +440,22 @@ def _pending_finish_call(history: list[Message], result: Message) -> ToolCall | 
     return calls[0]
 
 
+# Exchanges to keep before anything harsher is tried, even when they take more than their share.
+_MIN_RECENT = 2
+
+
 class _Compactor:
     """One compaction: builds a candidate, and gives up more context on each escalation."""
 
     def __init__(self, messages: list[Message], index: WorkspaceIndex, objective: str, step_id: int,
-                 tail_k: int, level: CompactionLevel,
+                 level: CompactionLevel,
                  validators: Mapping[str, Draft202012Validator] | None) -> None:
         system, task, self.history = _find_pinned_messages(messages)
         self.pinned = [message for message in (system, task) if message is not None]
         self.render = partial(RunningSummary.render, index, objective, step_id)
         self.summary = self.render()
         self.summary_limit: int | None = None
-        self.tail_k = tail_k
+        self.tail_k = _MIN_RECENT
         self.stripped = False
         self.level = level
         self.validators = validators
@@ -480,6 +474,21 @@ class _Compactor:
     def _note(self, reason: str) -> None:
         if reason not in self.reasons:
             self.reasons.append(reason)
+
+    def keep_recent(self, max_tokens: int) -> None:
+        """Keep every recent exchange that fits, so the model need not repeat its reads."""
+        used = estimate_messages_tokens([*self.pinned, Message(role="user", content=self.summary)])
+        exchanges = 0
+        end = len(self.history)
+        for start in range(len(self.history) - 1, -1, -1):
+            if self.history[start].role != "assistant":
+                continue
+            used += estimate_messages_tokens(self.history[start:end])
+            if used > max_tokens:
+                break
+            exchanges += 1
+            end = start
+        self.tail_k = max(_MIN_RECENT, exchanges)
 
     def candidate(self) -> tuple[list[Message], list[str]] | None:
         """Messages at the current level and what they retain; None if a failed check lost its call."""
@@ -567,8 +576,6 @@ def compact_messages(
     objective: str,
     budget_tokens: int,
     step_id: int = 0,
-    tail_k: int = 2,
-    force: bool = False,
     fixed_context_tokens: int = 0,
     tool_validators: Mapping[str, Draft202012Validator] | None = None,
 ) -> tuple[list[Message], CompactionLevel, list[str]]:
@@ -583,25 +590,21 @@ def compact_messages(
     unchanged = list(messages), CompactionLevel.NONE, []
     estimated = estimate_messages_tokens(messages) + fixed_context_tokens
     level = determine_compaction_level(estimated, budget_tokens)
-    # A cadence-only summary is optional when the current context fits.
-    optional = level == CompactionLevel.NONE
-    if optional and not force:
+    if level == CompactionLevel.NONE:
         return unchanged
 
-    state = _Compactor(messages, workspace_index, objective, step_id, tail_k,
-                       CompactionLevel.NORMAL if optional else level, tool_validators)
+    state = _Compactor(messages, workspace_index, objective, step_id, level, tool_validators)
+    state.keep_recent(budget_tokens // 2 - fixed_context_tokens)
     while True:
         built = state.candidate()
         if built is None:
             raise ContextOverflowError(estimated, budget_tokens)
         candidate, retained = built
         tokens = estimate_messages_tokens(candidate) + fixed_context_tokens
-        if tokens <= budget_tokens and (force or tokens <= estimated or estimated > budget_tokens):
+        if tokens <= budget_tokens and (tokens <= estimated or estimated > budget_tokens):
             return candidate, state.level, [*state.reasons, f"tail_k={state.tail_k}", *retained]
         if state.drop_history():
             continue
-        if optional:
-            return unchanged
         if state.shorten_summary():
             continue
         if estimated <= budget_tokens:

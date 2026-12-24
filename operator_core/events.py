@@ -162,7 +162,7 @@ class CompactionEvent(BaseEvent):
     tail_k: int
     files_tracked: int
     budget_tokens: int
-    cadence_triggered: bool = False
+    cadence_triggered: bool = False  # always false now; log readers may expect the field
     stripped_tool_contents: bool = False
 
 

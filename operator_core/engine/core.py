@@ -231,7 +231,6 @@ class AgentEngine:
         self._step_id = 0
         self._workspace_index = WorkspaceIndex()
         self._objective: str = ""
-        self._last_compaction_step: int = 0
         self._tools: list[ToolSchema] = []
         self._tool_validators: dict[str, Draft202012Validator] = {}
         self._used_tool_ids: set[str] = set()
@@ -412,6 +411,20 @@ class AgentEngine:
         self._log_error(error_type, message)
         self._stop(ExitCode.ERROR)
         self._final_message = message
+
+    def _retry_truncated_response(self) -> None:
+        """Discard an answer that was cut off and ask for a shorter one, while the budget allows it."""
+        message, error_type = "Provider response was truncated before completion", "provider_response_truncated"
+        if self._stats.protocol_violations + 1 >= self.budget.max_protocol_violations:
+            self._fail_provider_response(message, error_type=error_type)
+            return
+        self._stats.protocol_violations += 1
+        self._log_error(error_type, message, recoverable=True)
+        self._messages += [
+            Message(role="assistant", content="[answer cut off]"),
+            Message(role="user", content="Your answer was too long and was cut off, so nothing in it was run. "
+                                         "Think briefly, then call one tool. Write a long file in several steps."),
+        ]
 
     async def _execute_tool(self, tool_call: ToolCall) -> ToolResult:
         """Execute a tool call; an unexpected exception becomes a failed ToolResult.
@@ -667,13 +680,7 @@ class AgentEngine:
         budget = self.budget.max_context_tokens
         level = determine_compaction_level(estimated, budget)
 
-        # Cadence trigger: every N steps if dirty
-        cadence_triggered = (
-            self._step_id - self._last_compaction_step >= self.budget.compaction_cadence
-            and self._workspace_index.dirty
-        )
-
-        if level == CompactionLevel.NONE and not cadence_triggered:
+        if level == CompactionLevel.NONE:
             return False
         before_count = len(self._messages)
         before_tokens = estimated
@@ -685,7 +692,6 @@ class AgentEngine:
                 self._objective,
                 budget,
                 step_id=self._step_id,
-                force=cadence_triggered,
                 fixed_context_tokens=fixed_tokens,
                 tool_validators=self._tool_validators,
             )
@@ -696,14 +702,9 @@ class AgentEngine:
             return True
 
         if actual_level == CompactionLevel.NONE:
-            # A cadence-only summary may be larger than the original history.
-            # Keep the dirty index and retry on a later cadence.
-            self._last_compaction_step = self._step_id
-            return False
+            return False  # nothing shorter was possible, and the current history still fits
 
         self._messages = new_messages
-        self._workspace_index.mark_clean()
-        self._last_compaction_step = self._step_id
         self._stats.compactions += 1
 
         after_tokens = estimate_messages_tokens(self._messages) + fixed_tokens
@@ -730,7 +731,6 @@ class AgentEngine:
                 tail_k=tail_k,
                 files_tracked=len(self._workspace_index.files),
                 budget_tokens=self.budget.max_context_tokens,
-                cadence_triggered=cadence_triggered,
                 stripped_tool_contents=stripped,
             )
         )
@@ -863,7 +863,6 @@ class AgentEngine:
         self._step_id = 0
         self._objective = extract_objective(task)
         self._workspace_index = WorkspaceIndex()
-        self._last_compaction_step = 0
 
         self.run_log.write(
             RunStartEvent(
@@ -926,7 +925,7 @@ class AgentEngine:
             self._state = EngineState.READY
 
     async def _request_completion(self) -> CompletionResult | None:
-        """Return a validated, complete response; None means the run has stopped."""
+        """Return a validated, complete response; None means there is none to act on."""
         self.run_log.write(
             ModelRequestEvent(
                 run_id=self.run_log.run_id,
@@ -983,8 +982,7 @@ class AgentEngine:
         # A failed or truncated response is not safe to dispatch, even if
         # it happens to contain tool calls.
         if response.finish_reason == FinishReason.LENGTH:
-            self._fail_provider_response("Provider response was truncated before completion",
-                                         error_type="provider_response_truncated")
+            self._retry_truncated_response()
             return None
         if response.finish_reason == FinishReason.ERROR:
             self._fail_provider_response("Provider reported a failed response",

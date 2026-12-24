@@ -30,7 +30,6 @@ class BudgetConfig:
     max_tool_calls_per_step: int = 8
     max_protocol_violations: int = 3
     max_context_tokens: int = 16_000
-    compaction_cadence: int = 5
     max_output_tokens: int = 4096
 
     def __post_init__(self) -> None:
@@ -39,7 +38,7 @@ class BudgetConfig:
     def _validate(self) -> None:
         for name in ("max_steps", "max_tool_calls", "max_consecutive_failures",
                      "max_total_failures", "max_tool_calls_per_step",
-                     "max_protocol_violations", "compaction_cadence"):
+                     "max_protocol_violations"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")

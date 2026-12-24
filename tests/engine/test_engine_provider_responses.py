@@ -236,7 +236,7 @@ async def test_anthropic_noncompletion_never_dispatches_tools(temp_workspace, ru
                      "input": {"path": "unexpected.txt", "content": "unsafe"}}],
         "stop_reason": reason,
     }, 0)
-    engine = AgentEngine(provider=MockProvider([response]), workspace=temp_workspace,
+    engine = AgentEngine(provider=MockProvider([response] * 3), workspace=temp_workspace,
                          run_log=run_log, policy=policy)
 
     assert await engine.run("task") == ExitCode.ERROR
@@ -273,15 +273,17 @@ async def test_failed_or_truncated_response_never_dispatches_tools(
 ):
     from operator_core.report import generate_report
 
+    # A cut-off answer is asked for again; the third one ends the run.
+    answers = 3 if reason == FinishReason.LENGTH else 1
     provider = MockProvider([make_response(content="untrusted provider content",
                                            tool_calls=[make_tool_call(name, args)],
-                                           finish_reason=reason)])
+                                           finish_reason=reason)] * answers)
     engine = AgentEngine(provider=provider, workspace=temp_workspace, run_log=run_log, policy=policy,
                          done_checks=[["python", "-c", "pass"]])
 
     assert await engine.run("task") == ExitCode.ERROR
     assert not (temp_workspace / "unexpected.txt").exists()
-    assert engine.stats.tool_calls == 0
+    assert engine.stats.tool_calls == 0 and len(provider.messages_received) == answers
     events = read_events(run_log)
     error_type = "provider_response_truncated" if reason == FinishReason.LENGTH else "provider_response_failed"
     diagnostic = "Provider response was truncated before completion" if reason == FinishReason.LENGTH else (
@@ -294,6 +296,24 @@ async def test_failed_or_truncated_response_never_dispatches_tools(
     assert any(error_type in item and diagnostic in item for item in report.errors)
     assert diagnostic in report.format_text()
     assert "untrusted provider content" not in json.dumps(events)
+
+
+@pytest.mark.asyncio
+async def test_run_continues_after_a_cut_off_answer(temp_workspace, run_log, policy):
+    provider = MockProvider([
+        make_response(content="half a thought", finish_reason=FinishReason.LENGTH,
+                      tool_calls=[make_tool_call("write_file", {"path": "a.txt", "content": "half"})]),
+        make_response(tool_calls=[make_tool_call("finish", {"message": "done"})]),
+    ])
+    engine = AgentEngine(provider=provider, workspace=temp_workspace, run_log=run_log, policy=policy)
+
+    assert await engine.run("task") == ExitCode.SUCCESS
+    assert not (temp_workspace / "a.txt").exists()
+    asked_again = provider.messages_received[1]
+    assert [message.role for message in asked_again[-2:]] == ["assistant", "user"]
+    assert "cut off" in asked_again[-1].content
+    assert "half a thought" not in "".join(message.content or "" for message in asked_again)
+    assert [e["recoverable"] for e in read_events(run_log) if e["event"] == "error"] == [True]
 
 
 @pytest.mark.asyncio
