@@ -585,7 +585,6 @@ class ProviderValidator:
                         messages=test.messages,
                         tools=test.tools or None,
                         model=self._model,
-                        temperature=0.0,
                         max_tokens=test.max_tokens,
                     ),
                     timeout=self._timeout,

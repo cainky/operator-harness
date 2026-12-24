@@ -133,7 +133,7 @@ class LLMProvider(Protocol):
         messages: list[Message],
         tools: list[ToolSchema] | None = None,
         model: str = "",
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         tool_choice: str | dict[str, Any] | None = None,
     ) -> CompletionResult:

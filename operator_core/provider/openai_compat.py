@@ -115,7 +115,7 @@ class OpenAICompatProvider(ProviderRetry):
         messages: list[Message],
         tools: list[ToolSchema] | None = None,
         model: str = "",
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         tool_choice: str | dict[str, Any] | None = None,
     ) -> CompletionResult:
@@ -126,9 +126,12 @@ class OpenAICompatProvider(ProviderRetry):
         payload: dict[str, Any] = {
             "model": model,
             "messages": [self._serialize_message(m) for m in messages],
-            "temperature": temperature,
             "stream": False,
         }
+        # Models have their own default. Thinking models tend to repeat themselves
+        # endlessly at 0, and some hosted ones refuse any other value than theirs.
+        if temperature is not None:
+            payload["temperature"] = temperature
 
         if tools:
             payload["tools"] = [self._serialize_tool(t) for t in tools]

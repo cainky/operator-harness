@@ -53,12 +53,14 @@ class OllamaProvider(OpenAICompatProvider):
         messages: list[Message],
         tools: list[ToolSchema] | None = None,
         model: str = "",
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         tool_choice: str | dict[str, Any] | None = None,
     ) -> CompletionResult:
         """Send a chat request. Ollama has no tool_choice, so it is ignored."""
-        options: dict[str, Any] = {"temperature": temperature}
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = temperature
         if self.context_tokens is not None:
             options["num_ctx"] = self.context_tokens
         if max_tokens is not None:

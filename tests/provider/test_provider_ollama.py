@@ -50,7 +50,7 @@ async def test_request_sets_the_context_size_and_refuses_silent_truncation(base_
     _, url, body = await _chat(_reply({"content": "ok"}), base_url=base_url, max_tokens=900,
                                tools=[ToolSchema("read_file", "Read", {"type": "object"})])
     assert url == "http://localhost:11434/api/chat"
-    assert body["options"] == {"temperature": 0.0, "num_ctx": 16_000, "num_predict": 900}
+    assert body["options"] == {"num_ctx": 16_000, "num_predict": 900}
     assert body["truncate"] is False and body["stream"] is False
     assert body["tools"][0]["function"]["name"] == "read_file"
 

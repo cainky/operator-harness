@@ -169,7 +169,7 @@ class AnthropicProvider(ProviderRetry):
         messages: list[Message],
         tools: list[ToolSchema] | None = None,
         model: str = "claude-3-5-sonnet-20241022",
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         tool_choice: str | dict[str, Any] | None = None,
     ) -> CompletionResult:
@@ -189,7 +189,7 @@ class AnthropicProvider(ProviderRetry):
         if system_content:
             payload["system"] = system_content
 
-        if temperature > 0:
+        if temperature is not None:
             payload["temperature"] = temperature
 
         if tools:

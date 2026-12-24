@@ -598,8 +598,11 @@ class TestRequestPayload:
         )
 
         assert captured_request["model"] == "qwen2.5-coder:14b"
-        assert captured_request["temperature"] == 0.0
+        assert "temperature" not in captured_request
         assert captured_request["stream"] is False
+
+        await provider.chat_completion(messages=[Message(role="user", content="Hi")], temperature=0.0)
+        assert captured_request["temperature"] == 0.0
 
         await provider.close()
 
