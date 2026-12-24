@@ -1,10 +1,11 @@
-"""Long command output must still show the model what failed."""
+"""What the model is shown when a result is long, cut short or empty."""
 
 import pytest
 
 from operator_core.engine._results import _command_output, _result_to_content
 from operator_core.engine.check_report import format_failed_check
 from operator_core.tools.command import CmdResult
+from operator_core.tools.filesystem import read_file
 
 PASSING = "".join(f"ok {n} - handles Error: {n}\n" for n in range(2000))
 
@@ -38,3 +39,11 @@ def test_shortened_output_stays_within_its_limit():
 def test_output_without_failures_keeps_only_its_end():
     text = _command_output(_failed(PASSING), 100)
     assert "[...]" not in text and text.endswith(PASSING[-90:])
+
+
+def test_a_partial_read_says_how_long_the_file_is(tmp_path):
+    (tmp_path / "a.txt").write_text("one\ntwo\nthree\n")
+    assert _result_to_content(read_file("a.txt", tmp_path, max_lines=2)) == \
+        "one\ntwo\n[Truncated, showing lines 1-2 of 3]"
+    assert _result_to_content(read_file("a.txt", tmp_path, start_line=900)) == \
+        "[Nothing from line 900 on; the file has 3 lines]"

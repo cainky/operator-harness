@@ -153,7 +153,9 @@ def _result_to_content(result: ToolResult, *, max_command_bytes: int | None = No
             return f"[Binary file, {result.total_bytes} bytes, hash: {result.content_hash}]"
         content = result.content or ""
         if result.truncated:
-            content += f"\n[Truncated, showing lines {result.start_line}-{result.end_line}]"
+            content += f"\n[Truncated, showing lines {result.start_line}-{result.end_line} of {result.total_lines}]"
+        elif not content and result.start_line > 1:
+            content = f"[Nothing from line {result.start_line} on; the file has {result.total_lines} lines]"
         return content
 
     if isinstance(result, WriteResult):
