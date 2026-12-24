@@ -19,6 +19,7 @@ from rich.text import Text
 
 from operator_core._async_cleanup import await_cleanup
 from operator_core.cli_support.formatting import describe_run_dir, format_doctor_report
+from operator_core.cli_support.issue import IssueError, fetch_issue, issue_task
 from operator_core.cli_support.mcp_options import validate_mcp_serve_options
 from operator_core.cli_support.outcome import ProgressLines, outcome_text
 from operator_core.cli_support.run_lifecycle import (
@@ -249,7 +250,13 @@ async def _run_agent(
 
 @app.command()
 def run(
-    task: str = typer.Argument(..., help="Task to execute (use '-' for stdin)"),
+    task: str | None = typer.Argument(
+        None, help="Task to execute (use '-' for stdin). With --issue: your own advice to the model"
+    ),
+    issue: str | None = typer.Option(
+        None, "--issue",
+        help="Link to a GitHub issue to fix. Selects --tier isolated: the report may come from a stranger",
+    ),
     tier: str | None = typer.Option(
         None, "--tier",
         help="isolated: work on a copy and return a patch. "
@@ -390,8 +397,17 @@ def run(
     except ValueError:
         typer.echo("Error: --text-tool-fallback must be off, on, or auto", err=True)
         raise typer.Exit(code=1)
+    if issue is not None:
+        tier = "isolated" if tier is None else tier
+        problem = ("--issue requires --tier isolated" if tier.lower() != "isolated"
+                   else "--issue cannot be combined with --allow-sensitive" if allow_sensitive else None)
+        if problem is not None:
+            typer.echo(f"Error: {problem}", err=True)
+            raise typer.Exit(code=1)
+    elif task is None:
+        raise typer.BadParameter("give a task, or --issue with a link")
     # Handle stdin task
-    actual_task = task
+    actual_task = task or ""
     if task == "-":
         actual_task = sys.stdin.read().strip()
         if not actual_task:
@@ -423,6 +439,14 @@ def run(
     tier = settings.tier
     done_checks = parse_done_checks(check, runner_type)
     workspace, patch_out = resolve_isolated_paths(tier, workspace, patch_out)
+    if issue is not None:
+        try:
+            title, report = fetch_issue(issue)
+        except IssueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
+        typer.echo(f"Issue: {visible_lines(title)}", err=True)
+        actual_task = issue_task(title, report, actual_task)
 
     runner_type = runner_type or "native"
 

@@ -17,6 +17,7 @@ operator-harness assumes the model is hostile. This page says what is enforced, 
 - Steps in the copy are approved automatically, because the patch is what you approve. Dangerous commands still ask, and are refused when nobody can answer.
 - Tool caches, `node_modules` and virtual environments never enter the copy, the checks or the patch. A planted `.pyc` or package cannot influence a check or reach your project.
 - The patch is exactly the snapshot that passed your checks. Each check runs on its own copy of it, so nothing a check does can change the patch or another check. Applying it is refused if the project changed since the run started, or if it would write through a link or into `.git`.
+- **A report given with `--issue` is hostile input.** The model is told so, but may obey it anyway. What protects you is that the containers have no network, credentials or original files. The report can still ask for harmful code in the patch.
 - **The agent can change the tests it is judged by.** Read the patch.
 - Credential files that Git does not track, such as `.env`, are not copied. The run names them. The list is under [Sensitive files](#what-is-checked-on-every-action); `--allow-sensitive` copies them.
 - **Everything else is copied, also files Git ignores.** Commands can read them, and the model sees command output. To leave out other untracked files, name them in `.operatorignore`.
@@ -92,6 +93,7 @@ Tasks, tool names, file paths, commands, one-line results, timing, token counts,
 | Path rules | `tests/tools/test_path_jail.py`, `tests/tools/test_anchored_fs.py`, `tests/adversarial/test_path_fuzzing.py` |
 | Sensitive files | `tests/policy/test_sensitive.py` |
 | Command rules | `tests/policy/`, `tests/adversarial/test_policy_bypass.py` |
+| Hostile bug reports | `tests/cli/test_issue.py`, `tests/cli/test_cli_isolated_docker.py` |
 | Prompt injection, unattended runs | `tests/adversarial/test_prompt_injection.py`, `tests/adversarial/test_non_interactive.py` |
 | Redaction | `tests/runlog/test_redaction.py`, `tests/runlog/test_redaction_patterns.py` |
 | Log chain | `tests/runlog/test_chain.py`, `tests/runlog/test_verify.py` |

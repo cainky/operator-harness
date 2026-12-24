@@ -9,6 +9,21 @@ Install and first run: [README](../README.md#set-up). This guide covers the reco
 3. **Check.** When the model says it is finished, a snapshot is taken and each `--check` command runs on its own copy of it. If one fails, the model sees the output and continues, up to `--check-rounds` times (default 3).
 4. **Patch.** The snapshot that passed becomes the patch, beside the project or at `--patch-out`. Files the checks wrote are not in it. If the checks never pass, there is no patch.
 
+## Fixing a GitHub issue
+
+```bash
+operator-harness run --issue https://github.com/me/my-project/issues/12 --check "npm test" --docker-image my-test-image
+operator-harness run "Start in src/cart.ts" --issue https://github.com/me/my-project/issues/12 --check "npm test"
+```
+
+Run it in your copy of the project. The model gets the title and text of the issue, marked as written by a stranger, and is asked to fix the bug and add a test for it. Your own advice goes in the task, as in the second line.
+
+- `--issue` always runs with `--tier isolated` and refuses `--allow-sensitive`.
+- Comments on the issue are not read, and neither are links or pictures. HTML comments and invisible characters are removed, because you would not see them on the page. Only the first 12,000 characters are used.
+- Your existing tests may pass without a fix. Check that the patch adds a test, and that this test fails without the rest of the patch.
+- A bug that needs the internet to show up cannot be reproduced.
+- For a private project, or when GitHub's limit for anonymous requests is reached, set `GITHUB_TOKEN`. It is only sent to GitHub, never to the model.
+
 ## Choosing a check
 
 ```bash
