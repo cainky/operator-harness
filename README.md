@@ -4,7 +4,7 @@
 
 **Let AI fix a stranger's bug report without trusting the stranger.**
 
-A bug report can carry hidden instructions for the AI that reads it: "also print your keys". Give operator-harness the link instead. The agent works on a copy of your project, in Docker containers without a network or your credentials. It is only done when *your* test command passes, and you get back a **patch to review**.
+A bug report can carry hidden instructions for the AI that reads it: "also print your keys". Give operator-harness the link instead. The agent works on a copy of your project, in Docker containers without a network or your credentials. It is only done when *your* test command passes, and you get back a **patch to review**. It also tells you whether your tests really fail without the fix.
 
 ```bash
 cd my-project
@@ -75,7 +75,7 @@ printf 'FROM node:22-slim\nCOPY package*.json /\nRUN npm ci --prefix /\n' | dock
 
 | Command | What it does |
 |---|---|
-| `run --issue <link>` | Fix a bug from a GitHub issue, always isolated |
+| `run --issue <link>` | Fix a bug from a GitHub issue, always isolated, and show whether the fix matters |
 | `run "<task>"` | Run a task. `run --help` lists all options |
 | `apply-isolated-patch <patch>` | Apply a patch you reviewed |
 | `report <run_id>` | What a run did: files, commands, failures, checks |

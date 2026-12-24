@@ -20,7 +20,7 @@ Run it in your copy of the project. The model gets the title and text of the iss
 
 - `--issue` always runs with `--tier isolated` and refuses `--allow-sensitive`.
 - Comments on the issue are not read, and neither are links or pictures. HTML comments and invisible characters are removed, because you would not see them on the page. Only the first 12,000 characters are used.
-- Your existing tests may pass without a fix. Check that the patch adds a test, and that this test fails without the rest of the patch.
+- Your existing tests may pass with the bug still there. So at the end the checks also run on your old code with only the patch's tests added, and the result says `Proof` if they fail there, or `WARNING` if they pass. Tests are recognised by their usual names, such as `tests/` or `cart.test.ts`. Still read the test: it has to fail because of this bug.
 - A bug that needs the internet to show up cannot be reproduced.
 - For a private project, or when GitHub's limit for anonymous requests is reached, set `GITHUB_TOKEN`. It is only sent to GitHub, never to the model.
 

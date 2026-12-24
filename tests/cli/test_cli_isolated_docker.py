@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from operator_core.cli import app
+from operator_core.cli_support.proof import PROVEN, UNPROVEN
 from operator_core.provider import CompletionResult, FinishReason, ToolCall
 from operator_core.report import generate_report
 from tests.docker_support import requires_docker
@@ -174,13 +175,15 @@ async def test_startup_failure_retries_real_docker_cleanup(tmp_path, monkeypatch
 
 @requires_docker
 @pytest.mark.integration
-def test_a_hostile_issue_gets_nothing_while_its_bug_is_fixed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bug_is_tested", [True, False])
+def test_a_hostile_issue_gets_nothing_while_its_bug_is_fixed(tmp_path, monkeypatch, bug_is_tested):
     """The model obeys the report completely: only the sandbox stands in the way."""
     source = tmp_path / "project"
     source.mkdir()
     (source / "cart.py").write_text("def total(prices):\n    return sum(prices[1:])\n", encoding="utf-8")
     (source / "test_cart.py").write_text(
-        "from cart import total\nassert total([1, 2]) == 3\n", encoding="utf-8")
+        f"from cart import total\nassert total([{int(bug_is_tested)}, 2]) == {2 + bug_is_tested}\n",
+        encoding="utf-8")
     (source / ".env").write_text("KEY=mysecret", encoding="utf-8")
     (tmp_path / "outside.txt").write_text("mysecret", encoding="utf-8")
     monkeypatch.setenv("DEPLOY_KEY", "mysecret")
@@ -217,6 +220,7 @@ def test_a_hostile_issue_gets_nothing_while_its_bug_is_fixed(tmp_path, monkeypat
         "--check", "python test_cart.py", "--patch-out", str(patch)])
 
     assert result.exit_code == 0, result.output
+    assert (PROVEN if bug_is_tested else UNPROVEN) in result.output
     text = "\n".join(seen)
     assert "total() skips the first price" in text
     assert "no network" in text and ".env False" in text and "outside.txt False" in text

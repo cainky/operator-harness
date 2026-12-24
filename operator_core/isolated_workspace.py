@@ -9,7 +9,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import BinaryIO
 
@@ -476,12 +476,28 @@ class IsolatedWorkspace:
 
     def copy_for_check(self) -> Path:
         """A fresh copy of the snapshot for one check, which may write to it freely."""
-        shutil.rmtree(self.root / f"check-{self._check_copies}", ignore_errors=True)
-        self._check_copies += 1
-        copy = self.root / f"check-{self._check_copies}"
+        copy = self._next_check_folder()
         _copy_project(self.checked, copy, source=False)
         _assign_nonroot_owner(copy)
         return copy
+
+    def copy_without_fix(self, is_test: Callable[[str], bool]) -> Path:
+        """A fresh copy of the original project with only the snapshot's test files put in."""
+        copy = self._next_check_folder()
+        _copy_project(self.baseline, copy, source=False)
+        for _, files in _validated_tree(self.checked, source=False):
+            for path, _ in files:
+                relative = path.relative_to(self.checked)
+                if is_test(relative.as_posix()):
+                    (copy / relative).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, copy / relative, follow_symlinks=False)
+        _assign_nonroot_owner(copy)
+        return copy
+
+    def _next_check_folder(self) -> Path:
+        shutil.rmtree(self.root / f"check-{self._check_copies}", ignore_errors=True)
+        self._check_copies += 1
+        return self.root / f"check-{self._check_copies}"
 
     def _patch_target(self, target: Path) -> Path:
         target = target.absolute()

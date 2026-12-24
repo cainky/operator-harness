@@ -22,6 +22,7 @@ from operator_core.cli_support.formatting import describe_run_dir, format_doctor
 from operator_core.cli_support.issue import IssueError, fetch_issue, issue_task
 from operator_core.cli_support.mcp_options import validate_mcp_serve_options
 from operator_core.cli_support.outcome import ProgressLines, outcome_text
+from operator_core.cli_support.proof import prove_fix
 from operator_core.cli_support.run_lifecycle import (
     _close_unstarted_resources,
     _create_workspace,
@@ -42,6 +43,7 @@ from operator_core.cli_support.runner_factory import (
     missing_node_modules,
 )
 from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
+from operator_core.engine.checks import DEFAULT_CHECK_TIMEOUT_S
 from operator_core.events import BaseEvent, reset_event_counter
 from operator_core.isolated_workspace import IsolatedWorkspace, IsolationError, apply_isolated_patch
 from operator_core.policy import Mode, PolicyEngine
@@ -475,6 +477,7 @@ def run(
                    else nullcontext(None))
         with context as isolated:
             finalize_success = None
+            proof = ""
             prepare_check_workspace = copy_check_workspace = None
             runs_dir = ws / ".runs"
             if isolated is not None:
@@ -482,7 +485,18 @@ def run(
                 from operator_core.runners.docker import DockerRunner
 
                 runs_dir = patch_out.absolute().parent / ".operator-runs"
+
+                def isolated_runner() -> DockerRunner:
+                    return DockerRunner(
+                        image=docker_image, network="none", cpus=docker_cpus, memory=docker_mem,
+                        pids_limit=docker_pids, readonly_root=True, allow_root=False,
+                        user=docker_user,
+                    )
+
                 def finalize_success() -> None:
+                    nonlocal proof
+                    if issue is not None:
+                        proof = "\n" + prove_fix(isolated, isolated_runner(), done_checks, DEFAULT_CHECK_TIMEOUT_S)
                     isolated.finalize_patch(patch_out)
                 prepare_check_workspace = isolated.snapshot_for_checks
                 copy_check_workspace = isolated.copy_for_check
@@ -491,11 +505,7 @@ def run(
                     shown = isolated.left_out[:5] + ["..."] * (len(isolated.left_out) > 5)
                     typer.echo("Note: not copied, may hold credentials: "
                                f"{visible_lines(', '.join(shown))} (--allow-sensitive copies them)", err=True)
-                check_runner = DockerRunner(
-                    image=docker_image, network="none", cpus=docker_cpus, memory=docker_mem,
-                    pids_limit=docker_pids, readonly_root=True, allow_root=False,
-                    user=docker_user,
-                )
+                check_runner = isolated_runner()
             if done_checks and runner_type.lower() == "docker":
                 problem = container_check_problem(runner, done_checks, ws, docker_image)
                 if problem is not None:
@@ -547,7 +557,7 @@ def run(
                     run_coro.close()
             if isolated is not None and exit_code == 0:
                 typer.echo(
-                    f"\n{visible_lines(isolated.summary) or 'No files changed'}\n"
+                    f"\n{visible_lines(isolated.summary) or 'No files changed'}{proof}\n"
                     f"Patch written to {patch_out}\nReview it, then: operator-harness "
                     f'apply-isolated-patch "{patch_out}" --workspace "{isolated.source}"',
                     err=True,
