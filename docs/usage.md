@@ -27,7 +27,16 @@ Install and first run: [README](../README.md#set-up). This guide covers the reco
 
 The image provides everything the project needs to run. Rebuild it when dependencies change. The README has the short versions for Python and Node.
 
-Node looks for packages in `/node_modules`, so install them there. For npm workspaces with packages in `packages/`:
+Node looks for packages in `/node_modules`, so install them there. For pnpm (Yarn 1 works the same way, with `yarn.lock`), the `PATH` line makes `pnpm test` find your tools:
+
+```dockerfile
+FROM node:22-slim
+COPY package.json pnpm-lock.yaml /
+RUN npm install -g pnpm@9 && cd / && pnpm install --frozen-lockfile
+ENV PATH=/node_modules/.bin:$PATH
+```
+
+For npm workspaces with packages in `packages/`:
 
 ```dockerfile
 FROM node:22-slim
@@ -35,7 +44,7 @@ COPY . /deps
 RUN cd /deps && npm ci && mv node_modules / && ln -s /workspace/packages /packages
 ```
 
-pnpm and Yarn are untested.
+Yarn 2 and later, and pnpm workspaces, are untested.
 
 ## Applying the patch
 

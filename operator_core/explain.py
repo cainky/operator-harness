@@ -311,25 +311,47 @@ def _status_recommendations(report: ExplainReport) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def explain_run(run_dir: Path) -> ExplainReport:
-    """Parse a run log and produce an ExplainReport.
+_REASONS = {
+    "success": "Run completed successfully",
+    "budget": "Budget exceeded (specific budget not recorded)",
+    "protocol_violation": "The model kept answering without a valid tool call",
+    "check_failed": "Model called finish but the operator checks kept failing",
+    "loop": "Loop detected: the model repeated the same tool calls",
+    "user_abort": "Run cancelled by user",
+}
 
-    Args:
-        run_dir: Path to run directory (contains run.jsonl).
 
-    Returns:
-        ExplainReport with diagnosis and recommendations.
+def _reason(run_end: dict[str, Any], last_error: dict[str, Any] | None) -> str:
+    """One line saying why the run stopped."""
+    status = run_end.get("stop_reason", "error")
+    message = run_end.get("final_message")
+    budget = run_end.get("budget_reason")
+    if status == "budget" and budget:
+        used = ""
+        if budget == "max_wall_time_s":
+            used = f" (elapsed {run_end.get('wall_time_s', 0):.1f}s)"
+        elif budget == "max_steps":
+            used = f" (used {run_end.get('total_steps', 0)} steps)"
+        elif budget == "max_tool_calls":
+            used = f" (used {run_end.get('total_tool_calls', 0)} calls)"
+        return f"{budget} exceeded{used}"
+    if status == "needs_input":
+        return "The model needs an answer before it can continue" + (f": {message[:300]}" if message else "")
+    if status == "abort":
+        return "Model chose to abort" + (f": {message[:100]}" if message else "")
+    if status in _REASONS:
+        return _REASONS[status]
+    reason = message or "Run ended with an error"
+    if last_error and last_error.get("error_type") == "provider_error":
+        reason += f": {last_error.get('error_message', '')[:300].strip()}"
+    return reason
 
-    Raises:
-        FileNotFoundError: If run.jsonl doesn't exist.
-        ValueError: If run log is empty or has no run_end event.
-    """
-    log_path = run_dir / "run.jsonl"
-    if not log_path.exists():
-        raise FileNotFoundError(f"Run log not found: {log_path}")
 
+def _read_events(log_path: Path) -> list[dict[str, Any]]:
     from operator_core import chain
 
+    if not log_path.exists():
+        raise FileNotFoundError(f"Run log not found: {log_path}")
     events = []
     for _, raw_line in chain.iter_log_lines(log_path):
         chain.check_json_complexity(raw_line)
@@ -339,165 +361,89 @@ def explain_run(run_dir: Path) -> ExplainReport:
             if not isinstance(event, dict):
                 raise ValueError("Run log event must be a JSON object")
             events.append(event)
-
     if not events:
         raise ValueError(f"Run log is empty: {log_path}")
+    return events
 
-    # Extract key events
-    run_start = None
-    run_end = None
-    last_tool_result = None
-    last_successful_tool = None
-    last_error = None
-    last_policy = None
-    last_request: dict[str, Any] = {}
-    denied_operations = 0
 
-    for ev in events:
-        etype = ev.get("event")
+def _last_tool(event: dict[str, Any]) -> LastTool:
+    return LastTool(
+        step=event.get("step_id"),
+        tool=event.get("tool", ""),
+        tool_call_id=event.get("tool_call_id", ""),
+        success=event.get("success", False),
+        error_code=event.get("error_code"),
+        exit_code=event.get("exit_code"),
+        duration_ms=event.get("duration_ms", 0),
+        result_summary=event.get("result_summary", ""),
+    )
 
-        if etype == "run_start":
-            run_start = ev
-        elif etype == "run_end":
-            run_end = ev
-        elif etype == "tool_result":
-            last_tool_result = ev
-            if ev.get("success"):
-                last_successful_tool = ev
-        elif etype == "model_request":
-            last_request = ev
-        elif etype == "error":
-            last_error = ev
-        elif etype == "policy_decision":
-            last_policy = ev
-            if USER_NOT_AVAILABLE in (ev.get("reason_codes") or []):
-                denied_operations += 1
 
-    # Determine run_id
-    run_id = ""
-    if run_start:
-        run_id = run_start.get("run_id", "")
-    elif run_end:
-        run_id = run_end.get("run_id", "")
-    else:
-        run_id = run_dir.name
+def _last_error(event: dict[str, Any]) -> LastError:
+    return LastError(
+        step=event.get("step_id"),
+        error_type=event.get("error_type", ""),
+        error_message=event.get("error_message", ""),
+        recoverable=event.get("recoverable", False),
+    )
 
-    # If no run_end, the run crashed or is still running
+
+def explain_run(run_dir: Path) -> ExplainReport:
+    """Say why a run stopped and what to do next.
+
+    Raises FileNotFoundError without a run.jsonl, and ValueError for an empty or invalid one.
+    """
+    events = _read_events(run_dir / "run.jsonl")
+    # The last event of each type; a damaged log can hold any JSON value as the type.
+    last = {event["event"]: event for event in events if isinstance(event.get("event"), str)}
+    run_end, error, policy = last.get("run_end"), last.get("error"), last.get("policy_decision")
+    first_or_end = last.get("run_start") or run_end
+    run_id = first_or_end.get("run_id", "") if first_or_end else run_dir.name
+
     if run_end is None:
-        report = ExplainReport(
+        return ExplainReport(
             run_id=run_id,
             status="error",
             exit_code=1,
             reason="Run log has no run_end event; the run may have crashed or is still running",
+            last_error=_last_error(error) if error else None,
+            recommendations=[
+                "Check if the process is still running",
+                "If crashed, inspect last events in run.jsonl for cause",
+            ],
         )
-        report.recommendations = [
-            "Check if the process is still running",
-            "If crashed, inspect last events in run.jsonl for cause",
-        ]
-        if last_error:
-            report.last_error = LastError(
-                step=last_error.get("step_id"),
-                error_type=last_error.get("error_type", ""),
-                error_message=last_error.get("error_message", ""),
-                recoverable=last_error.get("recoverable", False),
-            )
-        return report
 
-    # Build report from run_end
-    stop_reason = run_end.get("stop_reason", "error")
-    exit_code = _EXIT_CODES.get(stop_reason, 1)
-    budget_reason = run_end.get("budget_reason")
-
-    # Build reason string
-    if stop_reason == "budget" and budget_reason:
-        elapsed_val = ""
-        if budget_reason == "max_wall_time_s":
-            elapsed_val = f" (elapsed {run_end.get('wall_time_s', 0):.1f}s)"
-        elif budget_reason == "max_steps":
-            elapsed_val = f" (used {run_end.get('total_steps', 0)} steps)"
-        elif budget_reason == "max_tool_calls":
-            elapsed_val = f" (used {run_end.get('total_tool_calls', 0)} calls)"
-        reason = f"{budget_reason} exceeded{elapsed_val}"
-    elif stop_reason == "budget":
-        reason = "Budget exceeded (specific budget not recorded)"
-    elif stop_reason == "protocol_violation":
-        reason = "The model kept answering without a valid tool call"
-    elif stop_reason == "check_failed":
-        reason = "Model called finish but the operator checks kept failing"
-    elif stop_reason == "success":
-        reason = "Run completed successfully"
-    elif stop_reason == "needs_input":
-        reason = "The model needs an answer before it can continue"
-        if run_end.get("final_message"):
-            reason += f": {run_end['final_message'][:300]}"
-    elif stop_reason == "loop":
-        reason = "Loop detected: the model repeated the same tool calls"
-    elif stop_reason == "user_abort":
-        reason = "Run cancelled by user"
-    elif stop_reason == "abort":
-        reason = "Model chose to abort"
-        if run_end.get("final_message"):
-            reason += f": {run_end['final_message'][:100]}"
-    else:
-        reason = run_end.get("final_message") or "Run ended with an error"
-        if last_error and last_error.get("error_type") == "provider_error":
-            reason += f": {last_error.get('error_message', '')[:300].strip()}"
-
+    request = last.get("model_request", {})
+    tool = last.get("tool_result")
+    succeeded = next((event for event in reversed(events)
+                      if event.get("event") == "tool_result" and event.get("success")), None)
+    status = run_end.get("stop_reason", "error")
     report = ExplainReport(
         run_id=run_id,
-        status=stop_reason,
-        exit_code=exit_code,
-        reason=reason,
-        budget_reason=budget_reason,
+        status=status,
+        exit_code=_EXIT_CODES.get(status, 1),
+        reason=_reason(run_end, error),
+        budget_reason=run_end.get("budget_reason"),
+        final_message=run_end.get("final_message"),
+        model=str(request.get("model") or ""),
+        provider=str(request.get("provider") or ""),
+        denied_operations=sum(
+            event.get("event") == "policy_decision" and USER_NOT_AVAILABLE in (event.get("reason_codes") or [])
+            for event in events
+        ),
+        last_tool=_last_tool(tool) if tool else None,
+        last_successful_tool=_last_tool(succeeded) if succeeded and succeeded is not tool else None,
+        last_error=_last_error(error) if error else None,
+        last_policy=LastPolicy(
+            step=policy.get("step_id"),
+            tool=policy.get("tool", ""),
+            decision=policy.get("decision", ""),
+            reason_codes=policy.get("reason_codes", []),
+        ) if policy else None,
         total_steps=run_end.get("total_steps", 0),
         total_tool_calls=run_end.get("total_tool_calls", 0),
         total_tokens=run_end.get("total_tokens", 0),
         wall_time_s=run_end.get("wall_time_s", 0.0),
-        final_message=run_end.get("final_message"),
-        model=str(last_request.get("model") or ""),
-        provider=str(last_request.get("provider") or ""),
-        denied_operations=denied_operations,
     )
-
-    # Populate last tool
-    if last_tool_result:
-        report.last_tool = LastTool(
-            step=last_tool_result.get("step_id"),
-            tool=last_tool_result.get("tool", ""),
-            tool_call_id=last_tool_result.get("tool_call_id", ""),
-            success=last_tool_result.get("success", False),
-            error_code=last_tool_result.get("error_code"),
-            exit_code=last_tool_result.get("exit_code"),
-            duration_ms=last_tool_result.get("duration_ms", 0),
-            result_summary=last_tool_result.get("result_summary", ""),
-        )
-
-    if last_successful_tool and last_successful_tool is not last_tool_result:
-        report.last_successful_tool = LastTool(
-            step=last_successful_tool.get("step_id"),
-            tool=last_successful_tool.get("tool", ""),
-            tool_call_id=last_successful_tool.get("tool_call_id", ""),
-            success=True,
-            result_summary=last_successful_tool.get("result_summary", ""),
-        )
-
-    if last_error:
-        report.last_error = LastError(
-            step=last_error.get("step_id"),
-            error_type=last_error.get("error_type", ""),
-            error_message=last_error.get("error_message", ""),
-            recoverable=last_error.get("recoverable", False),
-        )
-
-    if last_policy:
-        report.last_policy = LastPolicy(
-            step=last_policy.get("step_id"),
-            tool=last_policy.get("tool", ""),
-            decision=last_policy.get("decision", ""),
-            reason_codes=last_policy.get("reason_codes", []),
-        )
-
-    # Generate recommendations
     report.recommendations = _recommendations(report)
-
     return report

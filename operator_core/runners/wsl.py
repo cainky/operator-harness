@@ -112,6 +112,76 @@ class WSLRunnerError(Exception):
 
 
 
+def _stop_command(
+    proc: subprocess.Popen[bytes], tree: ProcessTree, *, helper_running: bool,
+) -> tuple[list[str], bool, bool]:
+    """Stop a command early. Returns the methods used, whether Windows had to force it, and failure."""
+    methods: list[str] = []
+    forced = failed = False
+    # Ask the in-distro helper to kill its Linux process group first.
+    # The Windows Job Object only owns wsl.exe, not Linux PIDs.
+    if helper_running and proc.stdin is not None:
+        try:
+            proc.stdin.write(b"CANCEL\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            methods.append("wsl_cancel")
+        except Exception:
+            failed = True
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+
+    # Fall back to Windows-side termination if the helper did not exit.
+    if proc.poll() is None:
+        forced = True
+        methods.extend(tree.kill_all())
+        try:
+            _subproc.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+            methods.append("taskkill")
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            try:
+                proc.kill()
+                methods.append("proc.kill")
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return methods, forced, failed or proc.poll() is None
+
+
+def _finish_streams(
+    proc: subprocess.Popen[bytes], stdout_thread: threading.Thread, stderr_thread: threading.Thread,
+    writer_thread: threading.Thread | None,
+) -> bool:
+    """Wait for the pipe workers and close the pipes. Returns whether every worker ended."""
+    workers = [stdout_thread, stderr_thread]
+    if writer_thread is not None:
+        workers.insert(0, writer_thread)
+    for thread in workers:
+        thread.join(timeout=2)
+    finished = not any(thread.is_alive() for thread in workers)
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+    # Never close a pipe whose reader is still blocked on it (see tools/command.py).
+    for thread, stream in ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)):
+        if not thread.is_alive():
+            try:
+                stream.close()
+            except Exception:
+                pass
+    return finished
+
+
 class WSLRunner(_RunnerLifecycle):
     """Execute commands inside WSL.
 
@@ -178,6 +248,13 @@ class WSLRunner(_RunnerLifecycle):
         finally:
             self._end_command(result)
 
+    def _helper_command(self) -> list[str]:
+        """Run the helper as a plain script, so that Linux needs no operator_core."""
+        import operator_core.runners._wsl_exec as helper_module
+
+        helper = windows_abs_to_wsl(str(Path(helper_module.__file__).resolve()), self.distro)
+        return ["wsl.exe", *(["-d", self.distro] if self.distro else []), "--", "python3", helper]
+
     def _run_cmd(
         self,
         cmd: list[str],
@@ -209,31 +286,14 @@ class WSLRunner(_RunnerLifecycle):
         except WSLPathError as e:
             return failed_result(EXECUTION_ERROR, f"Path translation failed: {e}", start_time)
 
-        # Build environment for WSL (pass through user overrides)
-        payload_env = {}
-        if env_override:
-            payload_env.update(env_override)
-
-        # Build payload for helper
         payload = {
             "argv": cmd,
             "cwd": cwd_wsl,
-            "env": payload_env if payload_env else None,
+            "env": dict(env_override) if env_override else None,
             "result_token": secrets.token_hex(32),
         }
         payload_json = json.dumps(payload)
-
-        # Get path to the helper script
-        # We run it directly instead of as a module to avoid importing operator_core
-        import operator_core.runners._wsl_exec as helper_module
-        helper_path_win = Path(helper_module.__file__).resolve()
-        helper_path_wsl = windows_abs_to_wsl(str(helper_path_win), self.distro)
-
-        # Build WSL command - run the helper script directly
-        wsl_cmd = ["wsl.exe"]
-        if self.distro:
-            wsl_cmd += ["-d", self.distro]
-        wsl_cmd += ["--", "python3", helper_path_wsl]
+        wsl_cmd = self._helper_command()
 
         # Set up output buffers
         # Reserve space for the private receipt in addition to user output.
@@ -342,52 +402,9 @@ class WSLRunner(_RunnerLifecycle):
         helper_receipt_missing = False
 
         if timed_out or cancelled:
-            # Ask the in-distro helper to kill its Linux process group first.
-            # The Windows Job Object only owns wsl.exe, not Linux PIDs.
-            if send_result == "sent" and proc.stdin is not None:
-                try:
-                    proc.stdin.write(b"CANCEL\n")
-                    proc.stdin.flush()
-                    proc.stdin.close()
-                    kill_methods.append("wsl_cancel")
-                except Exception:
-                    kill_failed = True
-
-                if proc.poll() is None:
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        pass
-
-            # Fall back to Windows-side termination if the helper did not exit.
-            if proc.poll() is None:
-                forced_windows_kill = True
-                kill_methods.extend(tree.kill_all())
-                try:
-                    _subproc.run(
-                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                        capture_output=True,
-                        timeout=5,
-                    )
-                    kill_methods.append("taskkill")
-                except subprocess.TimeoutExpired:
-                    pass
-                except Exception:
-                    try:
-                        proc.kill()
-                        kill_methods.append("proc.kill")
-                    except Exception:
-                        pass
-
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-
-            # Check if still alive
-            if proc.poll() is None:
-                kill_failed = True
-
+            kill_methods, forced_windows_kill, kill_failed = _stop_command(
+                proc, tree, helper_running=send_result == "sent"
+            )
         tree.kill_all()
         if not tree.cleanup_confirmed:
             kill_failed = True
@@ -395,29 +412,8 @@ class WSLRunner(_RunnerLifecycle):
             # The helper never acknowledged Linux group cleanup; Windows job
             # accounting cannot substitute for that confirmation.
             kill_failed = True
-        # Wait for reader threads
-        if writer_thread is not None:
-            writer_thread.join(timeout=2)
-            if writer_thread.is_alive():
-                kill_failed = True
-        stdout_thread.join(timeout=2)
-        stderr_thread.join(timeout=2)
-        if stdout_thread.is_alive() or stderr_thread.is_alive():
+        if not _finish_streams(proc, stdout_thread, stderr_thread, writer_thread):
             kill_failed = True
-
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-
-        # Never close a pipe whose reader is still blocked on it (see tools/command.py).
-        for thread, stream in ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)):
-            if not thread.is_alive():
-                try:
-                    stream.close()
-                except Exception:
-                    pass
 
         # Get output
         stdout_bytes, stdout_truncated = stdout_buf.get_bytes()
