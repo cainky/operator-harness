@@ -63,7 +63,7 @@ def outcome_text(run_dir: Path, *, checks_configured: bool) -> str:
                      else "Checks: none configured, so nothing verified this result")
     else:
         lines.append(f"Stopped: {explained.reason} ({effort}, exit code {explained.exit_code})")
-    if explained.status == "check_failed" and explained.last_error:
+    if explained.failed_check and explained.last_error:
         lines.append("Last check output:")
         lines.extend(f"  | {line}" for line in explained.last_error.error_message.strip().splitlines()[-15:])
     if changed:

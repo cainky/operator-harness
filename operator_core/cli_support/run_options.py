@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import typer
@@ -86,7 +87,7 @@ def resolve_run_settings(
     *,
     ci: bool,
     runner_type: str | None,
-    mode: str,
+    mode: str | None,
     yes: bool,
     json_output: bool,
     max_steps: int,
@@ -100,6 +101,10 @@ def resolve_run_settings(
     check_count: int,
 ) -> RunSettings:
     """Apply the CI preset, mode and tier rules; exit with an error message on conflicts."""
+    # An isolated run changes only a disposable copy, and the patch is what a person approves.
+    # Asking about each step adds nothing, and without a terminal it would deny every step.
+    auto_approve = mode is None and (tier or "").lower() == "isolated"
+    mode = "normal" if mode is None else mode
     # Apply CI preset if requested
     if ci:
         opts = RunOptions(
@@ -141,6 +146,8 @@ def resolve_run_settings(
     if mode.lower() == "yolo" and not yes:
         typer.echo("Error: --mode yolo needs --yes to confirm", err=True)
         raise typer.Exit(code=1)
+    if auto_approve:
+        execution_mode = Mode.YOLO
     if execution_mode == Mode.YOLO and (tier or "").lower() != "isolated":
         typer.echo("Error: yolo requires --tier isolated", err=True)
         raise typer.Exit(code=1)
@@ -171,21 +178,25 @@ def resolve_run_settings(
     )
 
 
-def validate_isolated_options(tier: str | None, workspace: Path | None, patch_out: Path | None) -> None:
-    """Check --workspace/--patch-out against --tier; exit with an error if they do not fit."""
-    if tier == "isolated":
-        if workspace is None or not workspace.is_dir():
-            typer.echo("Error: --tier isolated needs an existing --workspace", err=True)
-            raise typer.Exit(code=1)
+def resolve_isolated_paths(
+    tier: str | None, workspace: Path | None, patch_out: Path | None
+) -> tuple[Path | None, Path | None]:
+    """Fill in and check --workspace and --patch-out for an isolated run."""
+    if tier != "isolated":
+        return workspace, patch_out
+    workspace = Path.cwd() if workspace is None else workspace
+    problem = None
+    if not workspace.is_dir():
+        problem = "--tier isolated needs an existing --workspace"
+    else:
+        project = workspace.resolve()
         if patch_out is None:
-            typer.echo("Error: --tier isolated requires --patch-out", err=True)
-            raise typer.Exit(code=1)
-        if patch_out.exists() or patch_out.resolve().is_relative_to(workspace.resolve()):
-            typer.echo("Error: --patch-out must be a new file outside the workspace", err=True)
-            raise typer.Exit(code=1)
-        if not patch_out.absolute().parent.is_dir():
-            typer.echo("Error: --patch-out parent directory must exist", err=True)
-            raise typer.Exit(code=1)
-    elif patch_out is not None:
-        typer.echo("Error: --patch-out requires --tier isolated", err=True)
+            patch_out = project.parent / f"{project.name}-{datetime.now():%Y%m%d_%H%M%S}.patch"
+        if patch_out.exists() or patch_out.resolve().is_relative_to(project):
+            problem = "--patch-out must be a new file outside the workspace"
+        elif not patch_out.absolute().parent.is_dir():
+            problem = "--patch-out parent directory must exist"
+    if problem is not None:
+        typer.echo(f"Error: {problem}", err=True)
         raise typer.Exit(code=1)
+    return workspace, patch_out

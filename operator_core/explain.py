@@ -93,6 +93,12 @@ class ExplainReport:
     # Recommendations
     recommendations: list[str] = field(default_factory=list)
 
+    @property
+    def failed_check(self) -> bool:
+        """Whether an operator check was still failing when the run stopped."""
+        return (self.status != "success" and self.last_error is not None
+                and self.last_error.error_type == "done_check_failed")
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
         d: dict[str, Any] = {
@@ -186,6 +192,9 @@ class ExplainReport:
 # ---------------------------------------------------------------------------
 
 
+_RERUN_CHECK = "Run your --check command yourself, with the same runner and image: it may be the check that is broken"
+
+
 def _budget_recommendations(budget_reason: str | None, report: ExplainReport) -> list[str]:
     """Generate recommendations for budget exceeded runs."""
     recs = []
@@ -238,6 +247,8 @@ def _provider_recommendations(report: ExplainReport, message: str) -> list[str]:
 def _recommendations(report: ExplainReport) -> list[str]:
     """Build deterministic recommendation list from report state."""
     recs = _status_recommendations(report)
+    if report.failed_check and report.status != "check_failed":
+        recs.insert(0, _RERUN_CHECK)
     if report.denied_operations and report.status in ("budget", "loop", "protocol_violation", "abort"):
         noun = "command was" if report.denied_operations == 1 else "commands were"
         recs.insert(0, f"{report.denied_operations} {noun} denied because nobody was there to approve. Run it in "
@@ -264,7 +275,7 @@ def _status_recommendations(report: ExplainReport) -> list[str]:
 
     if status == "check_failed":
         return [
-            "Run the same check command yourself to see the failure",
+            _RERUN_CHECK,
             "Try a stronger model (--model) or raise the round limit (--check-rounds)",
         ]
 

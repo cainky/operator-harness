@@ -18,6 +18,12 @@ from operator_core.workspace_guard import dangerous_workspace_reason
 _MAX_FILES = 100_000
 _MAX_BYTES = 1024 * 1024 * 1024
 _RAW_GIT_ATTRIBUTES = "* -text !filter !working-tree-encoding -ident\n"
+# Tool caches are rebuilt on demand and virtual environments only work where they were
+# made. In a patch they are unreviewable noise, and a planted .pyc could even replace
+# the source a reviewer reads. They are never copied, checked, exported or fingerprinted.
+_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+_VENV_DIRS = frozenset({".venv", "venv"})
+_MAX_CACHE_FOLDER_DEPTH = 64
 _BASELINE_HEADER = re.compile(rb"# operator-harness-baseline-v1 (nt|posix) ([0-9a-f]{64})\n\Z")
 
 
@@ -49,6 +55,26 @@ def _excluded_root_entry(root: Path, name: str) -> bool:
         return os.path.samefile(root / name, root / canonical)
     except OSError:
         return False
+
+
+def _is_disposable(entry: os.DirEntry[str], depth: int = 0) -> bool:
+    """Whether an entry is a tool cache, a virtual environment, or a folder of only those."""
+    if entry.name in _CACHE_DIRS:
+        return True
+    if entry.name in _VENV_DIRS and os.path.isfile(os.path.join(entry.path, "pyvenv.cfg")):
+        return True
+    if (depth > _MAX_CACHE_FOLDER_DEPTH or not entry.is_dir(follow_symlinks=False)
+            or _is_link(entry.stat(follow_symlinks=False))):
+        return False
+    # Python leaves __pycache__ behind when a package is deleted; Git cannot
+    # represent the otherwise empty folder.
+    found = False
+    with os.scandir(entry.path) as children:
+        for child in children:
+            if not _is_disposable(child, depth + 1):
+                return False
+            found = True
+    return found
 
 
 def _git_environment(home: Path) -> dict[str, str]:
@@ -182,7 +208,11 @@ def _workspace_fingerprint(root: Path, *, source: bool) -> str:
 
 
 def _validated_tree(root: Path, *, source: bool) -> Iterator[tuple[Path, list[tuple[Path, os.stat_result]]]]:
-    """Walk a bounded tree once, validating each entry and returning its files."""
+    """Walk the project's own entries once, parents first, validating each one.
+
+    Yields each folder with its files. Root Git metadata and run logs of a source
+    project, tool caches and virtual environments are not part of the project.
+    """
     count = size = 0
     pending = [root]
     while pending:
@@ -191,35 +221,54 @@ def _validated_tree(root: Path, *, source: bool) -> Iterator[tuple[Path, list[tu
         validated_files: list[tuple[Path, os.stat_result]] = []
         with os.scandir(base) as entries:
             for entry in entries:
-                name = entry.name
-                if source and base == root and _excluded_root_entry(root, name):
+                if source and base == root and _excluded_root_entry(root, entry.name):
+                    continue
+                if _is_disposable(entry):
                     continue
                 count += 1
-                if count > _MAX_FILES:
-                    raise IsolationError("workspace exceeds the isolated copy limits")
-                path = base / name
+                path = base / entry.name
                 # Windows DirEntry metadata can report st_nlink as zero; lstat
                 # obtains the actual link count needed to reject hard links.
                 st = path.lstat() if os.name == "nt" else entry.stat(follow_symlinks=False)
+                problem = None
                 if _is_link(st):
-                    raise IsolationError(f"links are not supported in isolated workspaces: {path}")
-                if name.casefold() == ".git":
-                    raise IsolationError(f"nested Git metadata is not supported: {path}")
-                if stat.S_ISDIR(st.st_mode):
+                    problem = "links are not supported in isolated workspaces"
+                elif entry.name.casefold() == ".git":
+                    problem = "nested Git metadata is not supported"
+                elif stat.S_ISDIR(st.st_mode):
                     dirs.append(path)
-                elif stat.S_ISREG(st.st_mode):
-                    if st.st_nlink > 1:
-                        raise IsolationError(f"hard-linked files are not supported: {path}")
-                    size += st.st_size
-                    if size > _MAX_BYTES:
-                        raise IsolationError("workspace exceeds the isolated copy limits")
-                    validated_files.append((path, st))
+                elif not stat.S_ISREG(st.st_mode):
+                    problem = "unsupported workspace entry"
+                elif st.st_nlink > 1:
+                    problem = "hard-linked files are not supported"
                 else:
-                    raise IsolationError(f"unsupported workspace entry: {path}")
+                    size += st.st_size
+                    validated_files.append((path, st))
+                if count > _MAX_FILES or size > _MAX_BYTES:
+                    raise IsolationError("workspace exceeds the isolated copy limits")
+                if problem is not None:
+                    # The model sees this text: no host path, and always valid Unicode.
+                    shown = str(path.relative_to(root)).encode("utf-8", "backslashreplace").decode("utf-8")
+                    raise IsolationError(f"{problem}: {shown}")
         dirs.sort(key=lambda path: path.name, reverse=True)
         validated_files.sort(key=lambda item: item[0].name)
         yield base, validated_files
         pending.extend(dirs)
+
+
+def _copy_project(root: Path, target: Path, *, source: bool) -> None:
+    """Copy a project's own entries to a new folder and validate the result."""
+    folders: list[tuple[Path, Path]] = []
+    for base, files in _validated_tree(root, source=source):
+        destination = target / base.relative_to(root)
+        destination.mkdir()
+        folders.append((base, destination))
+        for path, _ in files:
+            shutil.copy2(path, destination / path.name, follow_symlinks=False)
+    # Last, because a read-only folder cannot be filled.
+    for base, destination in reversed(folders):
+        shutil.copystat(base, destination, follow_symlinks=False)
+    _validate_tree(target, source=False)
 
 
 def _validate_tree(root: Path, *, source: bool) -> None:
@@ -308,15 +357,12 @@ class IsolatedWorkspace:
         self.work = self.root / "work"
         self.checked = self.root / "checked"
         self._has_checked_snapshot = False
+        self.summary = ""  # changed files and line counts of the exported patch
 
     def __enter__(self) -> IsolatedWorkspace:
         try:
-            _validate_tree(self.source, source=True)
-            shutil.copytree(self.source, self.baseline, symlinks=True,
-                            ignore=lambda d, names: {n for n in names if Path(d) == self.source
-                                                      and _excluded_root_entry(self.source, n)})
-            _validate_tree(self.baseline, source=False)
-            shutil.copytree(self.baseline, self.work, symlinks=True)
+            _copy_project(self.source, self.baseline, source=True)
+            _copy_project(self.baseline, self.work, source=False)
             # Docker drops root; the copied files must remain accessible to it.
             _assign_nonroot_owner(self.work)
             return self
@@ -332,9 +378,7 @@ class IsolatedWorkspace:
         self._has_checked_snapshot = False
         if self.checked.exists():
             shutil.rmtree(self.checked)
-        _validate_tree(self.work, source=False)
-        shutil.copytree(self.work, self.checked, symlinks=True)
-        _validate_tree(self.checked, source=False)
+        _copy_project(self.work, self.checked, source=False)
         _assign_nonroot_owner(self.checked)
         self._has_checked_snapshot = True
         return self.checked
@@ -358,16 +402,15 @@ class IsolatedWorkspace:
         stage = Path(name)
         stage.unlink()
         try:
-            candidate = self.checked if self._has_checked_snapshot else self.work
-            self.export_patch(stage, candidate=candidate)
+            self.export_patch(stage)
             self._temp.cleanup()
             os.link(stage, target)
         finally:
             stage.unlink(missing_ok=True)
 
-    def export_patch(self, target: Path, *, candidate: Path | None = None) -> None:
-        """Export a Git binary patch, including additions and deletions, without overwriting."""
-        candidate = self.work if candidate is None else candidate
+    def export_patch(self, target: Path) -> None:
+        """Export the last checked snapshot as a Git binary patch, without overwriting."""
+        candidate = self.checked if self._has_checked_snapshot else self.snapshot_for_checks()
         _validate_tree(candidate, source=False)
         baseline_empty = _empty_directories(self.baseline)
         candidate_empty = _empty_directories(candidate)
@@ -420,8 +463,11 @@ class IsolatedWorkspace:
                 fingerprint = _workspace_fingerprint(self.baseline, source=False)
                 stream.write(f"# operator-harness-baseline-v1 {os.name} {fingerprint}\n".encode("ascii"))
                 stream.flush()
+                changes = (baseline_tree, candidate_tree, "--")
                 git("diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
-                    baseline_tree, candidate_tree, "--", work=candidate, output=stream)
+                    *changes, work=candidate, output=stream)
+            self.summary = git("diff", "--stat=100", "--no-ext-diff", "--no-textconv", "--no-renames",
+                               *changes, work=candidate).decode("utf-8", errors="replace").strip()
             # Linking publishes a complete file atomically and fails if target exists.
             os.link(temporary, target)
         finally:

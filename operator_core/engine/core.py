@@ -83,6 +83,7 @@ from operator_core.events import (
     ToolResultEvent,
 )
 from operator_core.isolated_workspace import (
+    IsolationError,
     UnrepresentableDirectoryError,
     UnrepresentablePermissionsError,
 )
@@ -1230,8 +1231,9 @@ class AgentEngine:
         except Exception as exc:
             if self._done_check_budget_expired():
                 return timed_out()
+            detail = str(exc) if isinstance(exc, IsolationError) else type(exc).__name__
             return self._done_check_failed(
-                f"Completion checks could not prepare their workspace: {type(exc).__name__}"
+                f"Completion checks could not prepare their workspace: {detail}"
             )
         for index, argv in enumerate(self.done_checks, start=1):
             shown = f"Check {index}"

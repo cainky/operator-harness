@@ -670,3 +670,80 @@ def test_rejects_links_in_source_and_output(tmp_path):
             pytest.skip("symlink creation not supported")
         with pytest.raises(IsolationError, match="links"):
             isolated.export_patch(tmp_path / "out.patch")
+
+
+def _write(root, files):
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+def test_tool_caches_and_virtualenvs_stay_out_of_the_copy_the_checks_and_the_patch(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {
+        "app.py": b"x = 1\n",
+        "pkg/__pycache__/old.pyc": b"\x00old",
+        ".venv/pyvenv.cfg": b"home = /usr/bin\n",
+        ".venv/lib/site.py": b"",
+        "docs/venv/index.md": b"not a virtual environment\n",
+    })
+    patch = tmp_path / "result.patch"
+    with IsolatedWorkspace(source) as isolated:
+        assert sorted(p.name for p in isolated.work.iterdir()) == ["app.py", "docs"]
+        assert (isolated.work / "docs" / "venv" / "index.md").is_file()
+        _write(isolated.work, {
+            "app.py": b"x = 2\n",
+            "__pycache__/app.cpython-311.pyc": b"\x00poisoned",
+            ".pytest_cache/v/cache/nodeids": b"[]",
+        })
+        checked = isolated.snapshot_for_checks()
+        assert sorted(p.name for p in checked.iterdir()) == ["app.py", "docs"]
+        isolated.finalize_patch(patch)
+    changed = [line for line in patch.read_bytes().splitlines() if line.startswith(b"diff --git")]
+    assert changed == [b"diff --git a/app.py b/app.py"]
+
+
+def test_running_the_project_before_applying_does_not_block_the_patch(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n"})
+    patch = tmp_path / "result.patch"
+    with IsolatedWorkspace(source) as isolated:
+        (isolated.work / "app.py").write_bytes(b"x = 2\n")
+        isolated.finalize_patch(patch)
+    _write(source, {"__pycache__/app.pyc": b"\x00", ".pytest_cache/README.md": b"cache"})
+    result = CliRunner().invoke(app, ["apply-isolated-patch", str(patch), "--workspace", str(source)])
+    assert result.exit_code == 0, result.output
+    assert (source / "app.py").read_bytes() == b"x = 2\n"
+
+
+def test_deleting_a_package_that_was_imported_is_representable(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n", "old/mod.py": b"y = 1\n"})
+    patch = tmp_path / "result.patch"
+    with IsolatedWorkspace(source) as isolated:
+        (isolated.work / "old" / "mod.py").unlink()
+        _write(isolated.work, {"old/__pycache__/mod.pyc": b"\x00"})
+        isolated.snapshot_for_checks()
+        isolated.finalize_patch(patch)
+    assert b"deleted file" in patch.read_bytes()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symbolic links")
+def test_virtualenv_with_links_does_not_block_a_run(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n", ".venv/pyvenv.cfg": b"", ".venv/lib/a": b""})
+    (source / ".venv" / "lib64").symlink_to("lib")
+    with IsolatedWorkspace(source) as isolated:
+        assert not (isolated.work / ".venv").exists()
+
+
+def test_refusals_name_the_entry_without_the_host_path(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n"})
+    with IsolatedWorkspace(source) as isolated:
+        _write(isolated.work, {"sub/.git/config": b""})
+        with pytest.raises(IsolationError) as refused:
+            isolated.snapshot_for_checks()
+        assert "sub/.git" in str(refused.value).replace("\\", "/")
+        assert str(isolated.root) not in str(refused.value)

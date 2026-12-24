@@ -255,6 +255,69 @@ def test_isolated_cli_does_not_export_failed_run(tmp_path):
     assert not patch_path.exists()
 
 
+@pytest.fixture
+def isolated_run(tmp_path, monkeypatch):
+    """Invoke `run` from inside a project with a fake Docker and an agent that edits one file."""
+    project = tmp_path / "shop"
+    project.mkdir()
+    (project / "file.txt").write_text("before\n")
+    monkeypatch.chdir(project)
+
+    class FakeDocker:
+        def __init__(self, **kwargs):
+            self.user = kwargs.get("user")
+
+        def run_cmd(self, cmd, workspace_root):
+            return CmdResult(success=True, exit_code=0)
+
+    async def edit(**kwargs):
+        (kwargs["workspace"] / "file.txt").write_text("after\n")
+        kwargs["prepare_check_workspace"]()
+        kwargs["finalize_success"]()
+        return 0
+
+    def invoke(*args):
+        with patch("operator_core.runners.docker.DockerRunner", FakeDocker), \
+                patch("operator_core.cli._run_agent", side_effect=edit) as agent:
+            result = runner.invoke(app, ["run", "task", "--check", "python -V", *args])
+        return result, agent.call_args.kwargs if agent.called else None
+    return invoke
+
+
+def test_isolated_run_needs_only_a_check(isolated_run, tmp_path):
+    result, kwargs = isolated_run("--tier", "isolated")
+    assert result.exit_code == 0, result.output
+    assert kwargs["mode"] == Mode.YOLO and kwargs["source_workspace"] == (tmp_path / "shop").resolve()
+    (patch_path,) = tmp_path.glob("shop-*.patch")
+    assert (tmp_path / "shop" / "file.txt").read_text() == "before\n"
+    assert str(patch_path) in result.output
+    assert "file.txt | 2 +-" in result.output
+
+
+def test_patch_out_selects_an_isolated_run(isolated_run, tmp_path):
+    result, kwargs = isolated_run("--patch-out", "../fix.patch")
+    assert result.exit_code == 0, result.output
+    assert kwargs["tier"] == "isolated" and (tmp_path / "fix.patch").is_file()
+
+
+@pytest.mark.parametrize(("args", "mode"), [
+    (["--ci"], Mode.YOLO), (["--yes"], Mode.YOLO),
+    (["--mode", "safe"], Mode.SAFE), (["--mode", "normal"], Mode.SAFE),
+])
+def test_isolated_run_asks_only_when_a_mode_is_chosen(isolated_run, args, mode):
+    result, kwargs = isolated_run("--tier", "isolated", *args)
+    assert result.exit_code == 0, result.output
+    assert kwargs["mode"] == mode
+
+
+@pytest.mark.parametrize("args", [["--tier", "standard", "--patch-out", "../fix.patch"],
+                                  ["--patch-out", "inside.patch"],
+                                  ["--tier", "isolated", "--workspace", "missing"]])
+def test_isolated_paths_that_cannot_work_are_refused(isolated_run, args):
+    result, kwargs = isolated_run(*args)
+    assert result.exit_code == 1 and kwargs is None
+
+
 def test_isolated_startup_failure_closes_created_runner(tmp_path):
     from operator_core.isolated_workspace import IsolationError
 

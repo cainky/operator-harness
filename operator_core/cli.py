@@ -31,8 +31,8 @@ from operator_core.cli_support.run_lifecycle import (
 )
 from operator_core.cli_support.run_options import (
     parse_done_checks,
+    resolve_isolated_paths,
     resolve_run_settings,
-    validate_isolated_options,
 )
 from operator_core.cli_support.runner_factory import (
     container_check_problem,
@@ -250,11 +250,12 @@ def run(
     model: str = typer.Option(
         "ollama/qwen3.5:9b", "--model", "-m", help="Model to use"
     ),
-    mode: str = typer.Option(
-        "normal", "--mode", help="Execution mode: normal, safe, or yolo (yolo also needs --yes)"
+    mode: str | None = typer.Option(
+        None, "--mode",
+        help="Approvals: normal (default), safe, or yolo (default with --tier isolated, else refused)",
     ),
     yes: bool = typer.Option(
-        False, "--yes", "-y", help="YOLO: dangerous commands still prompt"
+        False, "--yes", "-y", help="Confirm --mode yolo; dangerous commands still prompt"
     ),
     ci: bool = typer.Option(
         False, "--ci", help="CI preset: docker runner, safe mode, non-interactive, tight budgets"
@@ -338,10 +339,12 @@ def run(
     ),
     tier: str | None = typer.Option(
         None, "--tier",
-        help="Scrutiny tier: trusted, standard, contained, or isolated (patch output, yolo allowed)",
+        help="trusted, standard, contained, or isolated (works on a copy and returns a patch)",
     ),
     patch_out: Path | None = typer.Option(
-        None, "--patch-out", help="New patch file outside the workspace (required for isolated tier)"
+        None, "--patch-out",
+        help="New patch file outside the workspace; selects --tier isolated "
+             "(default: beside the workspace)",
     ),
 ) -> None:
     """Execute a task."""
@@ -366,6 +369,11 @@ def run(
     max_steps = 50 if max_steps is None else max_steps
     timeout = 600 if timeout is None else timeout
 
+    if patch_out is not None and tier is None:
+        tier = "isolated"
+    if patch_out is not None and tier.lower() != "isolated":
+        typer.echo("Error: --patch-out requires --tier isolated", err=True)
+        raise typer.Exit(code=1)
     settings = resolve_run_settings(
         ci=ci, runner_type=runner_type, mode=mode, yes=yes, json_output=json_output,
         max_steps=max_steps, timeout=timeout, max_steps_explicit=max_steps_explicit,
@@ -380,7 +388,7 @@ def run(
     execution_mode = settings.execution_mode
     tier = settings.tier
     done_checks = parse_done_checks(check, runner_type)
-    validate_isolated_options(tier, workspace, patch_out)
+    workspace, patch_out = resolve_isolated_paths(tier, workspace, patch_out)
 
     runner_type = runner_type or "native"
 
@@ -467,6 +475,7 @@ def run(
                     run_coro.close()
             if isolated is not None and exit_code == 0:
                 typer.echo(
+                    f"\n{visible_lines(isolated.summary) or 'No files changed'}\n"
                     f"Patch written to {patch_out}\nReview it, then: operator-harness "
                     f'apply-isolated-patch "{patch_out}" --workspace "{isolated.source}"',
                     err=True,

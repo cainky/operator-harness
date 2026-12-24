@@ -35,6 +35,8 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
         "    raise SystemExit(23)\n",
         encoding="utf-8",
     )
+    (source / "helper.py").write_text("", encoding="utf-8")
+    (source / "main.py").write_text("import helper", encoding="utf-8")
     patch_path = tmp_path / "result.patch"
 
     class Provider:
@@ -45,7 +47,8 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
 
         async def chat_completion(self, **kwargs):
             self.messages.append(list(kwargs["messages"]))
-            actions = [("run_cmd", {"cmd": ["python", "--version"]})]
+            # Leaves __pycache__ behind, as any test run does.
+            actions = [("run_cmd", {"cmd": ["python", "main.py"]})]
             if scenario == "retry":
                 actions.append(("finish", {"message": "premature"}))
             actions.extend([("write_file", {"path": "result.txt", "content": "after"}),
@@ -66,7 +69,7 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
     check = ("python -c 'exit(23)'" if scenario == "quoted-fail"
              else "python verify_check.py" + (" --fail" if scenario == "fail" else ""))
     result = CliRunner().invoke(app, [
-        "run", "update result", "--tier", "isolated", "--yes", "--json",
+        "run", "update result", "--tier", "isolated", "--json",
         "--workspace", str(source), "--check", check,
         "--check-rounds", "1" if scenario == "retry" else "0",
         "--patch-out", str(patch_path),
@@ -105,7 +108,9 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
         assert "exit 23" in end["final_message"]
         assert not patch_path.exists()
     else:
-        assert patch_path.is_file()
+        changed = [line for line in patch_path.read_text(encoding="utf-8").splitlines()
+                   if line.startswith("diff --git")]
+        assert changed == ["diff --git a/result.txt b/result.txt"]
         applied = CliRunner().invoke(app, ["apply-isolated-patch", str(patch_path),
                                           "--workspace", str(source)])
         assert applied.exit_code == 0, applied.output
@@ -114,7 +119,10 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
 
 @requires_docker
 @pytest.mark.integration
-def test_check_program_missing_from_the_image_stops_before_the_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("check", "missing"), [
+    ("pytest -q", "pytest"), ("python -m pytest -q", "Python module pytest"),
+])
+def test_check_program_missing_from_the_image_stops_before_the_model(tmp_path, monkeypatch, check, missing):
     project = tmp_path / "project"
     project.mkdir()
     (project / "a.txt").write_text("a")
@@ -124,11 +132,10 @@ def test_check_program_missing_from_the_image_stops_before_the_model(tmp_path, m
 
     monkeypatch.setattr("operator_core.cli.create_provider", no_provider)
     result = CliRunner().invoke(app, [
-        "run", "task", "--tier", "isolated", "--yes", "--workspace", str(project),
-        "--check", "pytest -q", "--patch-out", str(tmp_path / "out.patch"),
+        "run", "task", "--tier", "isolated", "--workspace", str(project), "--check", check,
     ])
     assert result.exit_code == 1
-    assert "pytest is not in the Docker image python:3.11-slim" in result.output
+    assert f"{missing} is not in the Docker image python:3.11-slim" in result.output
 
 
 @requires_docker

@@ -133,6 +133,17 @@ def test_check_that_cannot_start_fails_before_the_model_is_asked(cli, model_serv
     assert model_server.requests == []
 
 
+def test_run_that_loops_after_a_failed_check_still_shows_the_check(cli, model_server):
+    model_server.replies = [FINISH, (200, _tool_call("list_dir", {"path": "."}))]
+    result = cli("run", "task", "--workspace", "p", "--model", "ollama/m", "--base-url", model_server.url,
+                 "--check", f'"{sys.executable}" -c "print(\'no module named cart\'); raise SystemExit(3)"')
+    out = result.stdout.decode()
+    assert result.returncode == 3, out
+    assert "Loop detected" in out
+    assert "  | no module named cart" in out
+    assert "Run your --check command yourself" in out
+
+
 def test_failed_checks_are_shown_and_sent_back(cli, model_server):
     model_server.replies = [FINISH]
     result = cli("run", "task", "--workspace", "p", "--model", "ollama/m", "--base-url", model_server.url,

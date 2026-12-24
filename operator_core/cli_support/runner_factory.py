@@ -12,6 +12,11 @@ import typer
 from operator_core.runners import Runner
 from operator_core.tools.command import COMMAND_FAILED
 
+_FIND_MODULE = (
+    "import sys; from importlib.util import find_spec; "
+    "sys.exit(find_spec(sys.argv[1].partition('.')[0]) is None)"
+)
+
 
 def docker_user_for_tier(tier: str | None) -> str | None:
     """Container user for tiers that must not run as root, when the host would map to root."""
@@ -86,12 +91,17 @@ def container_check_problem(
     runner: Runner, checks: Sequence[Sequence[str]], workspace: Path, image: str
 ) -> str | None:
     """Name the first check program the image lacks, before the model works for minutes."""
-    for name in dict.fromkeys(argv[0] for argv in checks):
-        if "/" in name:
-            continue
-        probe = runner.run_cmd(["sh", "-c", 'command -v "$1"', "sh", name], workspace)
+    probes: dict[str, list[str]] = {}
+    for argv in checks:
+        name = argv[0]
+        if "/" not in name:
+            probes.setdefault(name, ["sh", "-c", 'command -v "$1"', "sh", name])
+        if name in ("python", "python3") and len(argv) > 2 and argv[1] == "-m":
+            probes.setdefault(f"Python module {argv[2]}", [name, "-c", _FIND_MODULE, argv[2]])
+    for shown, command in probes.items():
+        probe = runner.run_cmd(command, workspace)
         if probe.error_code == COMMAND_FAILED:
-            return f"{name} is not in the Docker image {image}. Pass --docker-image with your test tools"
+            return f"{shown} is not in the Docker image {image}. Pass --docker-image with your test tools"
         if not probe.success:
             return probe.error_message or "the container could not start"
     return None
