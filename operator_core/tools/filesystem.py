@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import stat as stat_module
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -753,29 +754,15 @@ def _ends_with_newline(text: str, original: list[str], patched: list[str], last_
     return last_old == "-" and last_new != "+"
 
 
-def apply_patch(
+def _change_text(
     path: str,
-    patch: str,
     workspace_root: Path,
-    expected_hash: str | None = None,
-    sensitive_checker: SensitivePathChecker | None = None,
+    expected_hash: str | None,
+    sensitive_checker: SensitivePathChecker | None,
+    change: Callable[[str, bytes], tuple[str, int, int]],
 ) -> ApplyPatchResult:
-    """Apply a single-file unified diff with exact context matching.
-
-    Existing line endings are preserved; inserted lines use nearby endings, or
-    LF when the file has no line-ending convention. Explicit no-newline markers
-    control the final newline.
-
-    Args:
-        path: Relative path to patch
-        patch: Unified diff format patch
-        workspace_root: Workspace root directory
-        expected_hash: If provided, verify file hash before applying
-        sensitive_checker: If set, deny access to sensitive paths
-
-    Returns:
-        ApplyPatchResult with operation status and statistics
-    """
+    """Rewrite one UTF-8 file. ``change`` returns the new text and the lines added and removed,
+    or raises ValueError to leave the file alone."""
     # Sensitive path check
     if sensitive_checker and sensitive_checker.is_sensitive(path):
         return ApplyPatchResult(
@@ -857,22 +844,12 @@ def apply_patch(
             old_hash=old_hash,
         )
 
-    def patch_failed(message: str) -> ApplyPatchResult:
+    try:
+        patched_text, lines_added, lines_removed = change(text, data)
+    except ValueError as exc:
         return ApplyPatchResult(
-            success=False, error_code=PATCH_FAILED, error_message=message, old_hash=old_hash
+            success=False, error_code=PATCH_FAILED, error_message=str(exc), old_hash=old_hash
         )
-
-    try:
-        hunks = _parse_unified_diff(patch)
-    except ValueError as exc:
-        return patch_failed(f"Invalid patch: {exc}")
-    if not hunks:
-        return patch_failed("No valid hunks found in patch")
-    line_sep = "\r\n" if _detect_line_endings(data) == "CRLF" else "\n"
-    try:
-        patched_text, lines_added, lines_removed = _patch_text(text, hunks, line_sep)
-    except ValueError as exc:
-        return patch_failed(str(exc))
 
     patched_data = patched_text.encode("utf-8")
     new_hash = _compute_hash(patched_data)
@@ -897,3 +874,66 @@ def apply_patch(
             error_message=str(e),
             old_hash=old_hash,
         )
+
+
+def apply_patch(
+    path: str,
+    patch: str,
+    workspace_root: Path,
+    expected_hash: str | None = None,
+    sensitive_checker: SensitivePathChecker | None = None,
+) -> ApplyPatchResult:
+    """Apply a single-file unified diff with exact context matching.
+
+    Existing line endings are preserved; inserted lines use nearby endings, or
+    LF when the file has no line-ending convention. Explicit no-newline markers
+    control the final newline.
+
+    Args:
+        path: Relative path to patch
+        patch: Unified diff format patch
+        workspace_root: Workspace root directory
+        expected_hash: If provided, verify file hash before applying
+        sensitive_checker: If set, deny access to sensitive paths
+
+    Returns:
+        ApplyPatchResult with operation status and statistics
+    """
+    def change(text: str, data: bytes) -> tuple[str, int, int]:
+        try:
+            hunks = _parse_unified_diff(patch)
+        except ValueError as exc:
+            raise ValueError(f"Invalid patch: {exc}") from exc
+        if not hunks:
+            raise ValueError("No valid hunks found in patch")
+        return _patch_text(text, hunks, "\r\n" if _detect_line_endings(data) == "CRLF" else "\n")
+
+    return _change_text(path, workspace_root, expected_hash, sensitive_checker, change)
+
+
+def edit_file(
+    path: str,
+    old_text: str,
+    new_text: str,
+    workspace_root: Path,
+    sensitive_checker: SensitivePathChecker | None = None,
+) -> ApplyPatchResult:
+    """Replace text that occurs exactly once in a file."""
+
+    def change(text: str, data: bytes) -> tuple[str, int, int]:
+        old, new = old_text, new_text
+        if _detect_line_endings(data) == "CRLF":
+            # The model sees plain line breaks.
+            old, new = (re.sub(r"\r?\n", "\r\n", value) for value in (old, new))
+        if not old:
+            raise ValueError("old_text is empty; use write_file to create or replace a whole file")
+        if old == new:
+            raise ValueError("old_text and new_text are the same")
+        found = text.count(old)
+        if found == 0:
+            raise ValueError("old_text was not found. Copy it exactly from read_file, including indentation")
+        if found > 1:
+            raise ValueError(f"old_text was found {found} times. Include more of the lines around it")
+        return text.replace(old, new), len(_split_lines(new)), len(_split_lines(old))
+
+    return _change_text(path, workspace_root, None, sensitive_checker, change)

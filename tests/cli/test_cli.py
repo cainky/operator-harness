@@ -207,10 +207,10 @@ def test_isolated_cli_exports_only_after_success(tmp_path):
         assert kwargs["max_context_tokens"] == 16000
         assert kwargs["max_output_tokens"] == 4096
         assert kwargs["runner"] is not kwargs["check_runner"]
-        assert kwargs["check_runner"].readonly_workspace
         (kwargs["workspace"] / "file.txt").write_text("after\n")
         checked = kwargs["prepare_check_workspace"]()
         assert (checked / "file.txt").read_text() == "after\n"
+        (kwargs["copy_check_workspace"]() / "file.txt").write_text("written by a check\n")
         (kwargs["workspace"] / "file.txt").write_text("unverified\n")
         kwargs["finalize_success"]()
         return 0
@@ -232,6 +232,7 @@ def test_isolated_cli_exports_only_after_success(tmp_path):
     assert (source / "file.txt").read_text() == "before\n"
     assert b"after" in patch_path.read_bytes()
     assert b"unverified" not in patch_path.read_bytes()
+    assert b"written by a check" not in patch_path.read_bytes()
 
 
 def test_isolated_cli_does_not_export_failed_run(tmp_path):
@@ -368,7 +369,7 @@ def test_check_runner_startup_failure_closes_work_runner(tmp_path):
             return CmdResult(success=True, exit_code=0)
 
         def __init__(self, **kwargs):
-            if kwargs.get("readonly_workspace"):
+            if created:
                 raise DockerRunnerError("check runner failed")
             self.closed = 0
             created.append(self)

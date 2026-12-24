@@ -290,6 +290,9 @@ def _status_recommendations(report: ExplainReport) -> list[str]:
 
     if status == "error":
         recs = []
+        if report.last_error and report.last_error.error_type == "provider_response_truncated":
+            return ["The model's answer was longer than allowed: raise --output-tokens and --context-tokens",
+                    "Or choose another model with --model"]
         if report.last_error and report.last_error.error_type == "provider_error":
             return _provider_recommendations(report, report.last_error.error_message)
         if report.last_error:

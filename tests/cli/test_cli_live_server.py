@@ -26,6 +26,16 @@ def _text(content):
     return {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
 
 
+def _as_ollama(reply):
+    """The same answer in the format of Ollama's own API."""
+    message = dict(reply["choices"][0]["message"])
+    message["tool_calls"] = [
+        {"function": {"name": call["function"]["name"], "arguments": json.loads(call["function"]["arguments"])}}
+        for call in message.get("tool_calls") or []
+    ]
+    return {"message": message, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1}
+
+
 @pytest.fixture
 def model_server():
     """Serve scripted chat completions; records requests."""
@@ -35,6 +45,8 @@ def model_server():
             self.server.requests.append(body)
             replies = self.server.replies
             status, reply = replies.pop(0) if len(replies) > 1 else replies[0]
+            if self.path == "/api/chat" and status == 200:
+                reply = _as_ollama(reply)
             data = json.dumps(reply).encode()
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
@@ -74,6 +86,22 @@ def test_provider_validate_completes_against_a_server(cli, model_server):
     result = cli("provider-validate", "--provider", "ollama", "--model", "m", "--base-url", model_server.url)
     assert b"Traceback" not in result.stderr
     assert b"tool call correct" in result.stdout
+
+
+def test_ollama_is_asked_for_the_context_the_run_plans_for(cli, model_server):
+    model_server.replies = [FINISH]
+    result = cli("run", "task", "--workspace", "p", "--model", "ollama/m", "--base-url", model_server.url,
+                 "--context-tokens", "9000", "--output-tokens", "700")
+    assert result.returncode == 0, result.stdout.decode()
+    options = model_server.requests[0]["options"]
+    assert options["num_ctx"] == 9000 and options["num_predict"] == 700
+
+
+def test_openai_style_server_still_gets_the_openai_format(cli, model_server):
+    model_server.replies = [FINISH]
+    result = cli("run", "task", "--workspace", "p", "--model", "vllm/m", "--base-url", model_server.url)
+    assert result.returncode == 0, result.stdout.decode()
+    assert "options" not in model_server.requests[0] and model_server.requests[0]["max_tokens"]
 
 
 def test_missing_model_says_how_to_get_it(cli, model_server):

@@ -29,6 +29,9 @@ class ProviderRetry:
 
     _resource = "chat/completions"
 
+    def _endpoint(self) -> str:
+        return api_endpoint(self.base_url, self._resource)
+
     def _invalid_json_message(self, exc: Exception) -> str:
         return f"Invalid JSON response: {exc}"
 
@@ -46,7 +49,7 @@ class ProviderRetry:
 
             try:
                 status_code, body = await post_bounded_json(
-                    client, api_endpoint(self.base_url, self._resource), payload, total_timeout=self.timeout
+                    client, self._endpoint(), payload, total_timeout=self.timeout
                 )
                 latency_ms = int((time.perf_counter() - start_time) * 1000)
 

@@ -16,9 +16,10 @@ operator-harness assumes the model is hostile. This page says what is enforced, 
 - The original project is never mounted. Each command gets a new container without a network.
 - Steps in the copy are approved automatically, because the patch is what you approve. Dangerous commands still ask, and are refused when nobody can answer.
 - Tool caches, `node_modules` and virtual environments never enter the copy, the checks or the patch. A planted `.pyc` or package cannot influence a check or reach your project.
-- The patch is exactly the snapshot that passed your checks. Applying it is refused if the project changed since the run started, or if it would write through a link or into `.git`.
+- The patch is exactly the snapshot that passed your checks. Each check runs on its own copy of it, so nothing a check does can change the patch or another check. Applying it is refused if the project changed since the run started, or if it would write through a link or into `.git`.
 - **The agent can change the tests it is judged by.** Read the patch.
-- **The copy includes files Git ignores, such as `.env`.** Commands can read them, and the model sees command output. Keep secrets outside the project.
+- Credential files that Git does not track, such as `.env`, are not copied. The run names them. The list is under [Sensitive files](#what-is-checked-on-every-action); `--allow-sensitive` copies them.
+- **Everything else is copied, also files Git ignores.** Commands can read them, and the model sees command output. To leave out other untracked files, name them in `.operatorignore`.
 
 ## What is checked on every action
 

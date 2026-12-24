@@ -116,6 +116,7 @@ from operator_core.tools.filesystem import (
     WriteResult,
     apply_patch,
     delete_file,
+    edit_file,
     list_dir,
     read_file,
     write_file,
@@ -149,6 +150,7 @@ class AgentEngine:
         finalize_success: Callable[[], None] | None = None,
         before_finalize_success: Callable[[], Awaitable[None]] | None = None,
         prepare_check_workspace: Callable[[], Path] | None = None,
+        copy_check_workspace: Callable[[], Path] | None = None,
         source_workspace: Path | None = None,
     ):
         """Initialize the agent engine.
@@ -166,6 +168,7 @@ class AgentEngine:
                 Raising ApprovalAborted ends the run as USER_ABORT.
             runner: Command execution backend (default NativeRunner)
             prepare_check_workspace: Optional snapshot factory for each check round.
+            copy_check_workspace: Optional factory for a separate copy of it for each check.
             text_tool_fallback: "off", "on", or "auto" (default "auto")
                 Controls fallback parsing of tool calls from text content
                 when models output JSON instead of structured tool_calls.
@@ -201,6 +204,7 @@ class AgentEngine:
         self.runner = runner if runner is not None else NativeRunner()
         self.check_runner = check_runner if check_runner is not None else self.runner
         self.prepare_check_workspace = prepare_check_workspace
+        self.copy_check_workspace = copy_check_workspace
         self.text_tool_fallback = text_tool_fallback
         self._sensitive: SensitivePathChecker | None = (
             None if allow_sensitive else SensitivePathChecker(self.workspace)
@@ -527,6 +531,28 @@ class AgentEngine:
                 result = await self._run_file_tool(
                     delete_file, DeleteResult,
                     path=args.get("path", ""),
+                    workspace_root=self.workspace,
+                    sensitive_checker=self._sensitive,
+                )
+
+        elif name == "edit_file":
+            blocked = await self._policy_gate(
+                "edit_file", self.policy.check_filesystem_tool("edit_file"),
+                "Allow edit operation?", "Operation",
+                details=(f"Path: {visible(args.get('path', ''))}\n"
+                         f"Replace:\n{content_preview(args.get('old_text', ''))}\n"
+                         f"With:\n{content_preview(args.get('new_text', ''))}"),
+            )
+            if blocked:
+                result = ApplyPatchResult(
+                    success=False, error_code=blocked[0], error_message=blocked[1]
+                )
+            else:
+                result = await self._run_file_tool(
+                    edit_file, ApplyPatchResult,
+                    path=args.get("path", ""),
+                    old_text=args.get("old_text", ""),
+                    new_text=args.get("new_text", ""),
                     workspace_root=self.workspace,
                     sensitive_checker=self._sensitive,
                 )
@@ -1218,27 +1244,35 @@ class AgentEngine:
 
         if self._done_check_budget_expired():
             return timed_out()
-        try:
-            if self.prepare_check_workspace is None:
-                check_workspace = self.workspace
-            else:
-                check_workspace = await run_owned_sync(
-                    self._call_before_deadline, self.prepare_check_workspace
+        async def prepared(operation: Callable[[], Path]) -> tuple[Path | None, str | None]:
+            """The folder for a check, or the report of why there is none."""
+            try:
+                folder = await run_owned_sync(self._call_before_deadline, operation)
+                if folder is not _DEADLINE_NOT_STARTED:
+                    return folder, None
+                self._done_check_budget_expired()
+                return None, timed_out()
+            except Exception as exc:
+                if self._done_check_budget_expired():
+                    return None, timed_out()
+                detail = str(exc) if isinstance(exc, IsolationError) else type(exc).__name__
+                return None, self._done_check_failed(
+                    f"Completion checks could not prepare their workspace: {detail}"
                 )
-                if check_workspace is _DEADLINE_NOT_STARTED:
-                    self._done_check_budget_expired()
-                    return timed_out()
-        except Exception as exc:
-            if self._done_check_budget_expired():
-                return timed_out()
-            detail = str(exc) if isinstance(exc, IsolationError) else type(exc).__name__
-            return self._done_check_failed(
-                f"Completion checks could not prepare their workspace: {detail}"
-            )
+
+        check_workspace: Path | None = self.workspace
+        if self.prepare_check_workspace is not None:
+            check_workspace, problem = await prepared(self.prepare_check_workspace)
+            if check_workspace is None:
+                return problem
         for index, argv in enumerate(self.done_checks, start=1):
             shown = f"Check {index}"
             if self._done_check_budget_expired():
                 return timed_out()
+            if self.copy_check_workspace is not None:
+                check_workspace, problem = await prepared(self.copy_check_workspace)
+                if check_workspace is None:
+                    return problem
             remaining = self._wall_time_left()
             if remaining <= 0:
                 self._done_check_budget_expired()

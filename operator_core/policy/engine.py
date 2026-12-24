@@ -63,6 +63,7 @@ class PolicyEngine:
         list_dir      | allow | allow  | allow
         read_file     | allow | allow  | allow
         write_file    | allow | allow  | prompt
+        edit_file     | allow | allow  | prompt
         apply_patch   | allow | allow  | prompt
         delete_file   | allow | prompt | prompt
     """
@@ -134,7 +135,7 @@ class PolicyEngine:
         Check policy for filesystem tools.
 
         Args:
-            tool: Tool name (list_dir, read_file, write_file, apply_patch, delete_file)
+            tool: Tool name (list_dir, read_file, write_file, edit_file, apply_patch, delete_file)
 
         Returns:
             PolicyResult with decision and reason codes
@@ -146,8 +147,8 @@ class PolicyEngine:
                 reason_codes=[f"filesystem_read_only:{tool}"],
             )
 
-        # Write operations (write_file, apply_patch)
-        if tool in ("write_file", "apply_patch"):
+        # Write operations
+        if tool in ("write_file", "edit_file", "apply_patch"):
             if self.mode == Mode.SAFE:
                 return self._resolve_decision(
                     PolicyDecision.PROMPT,

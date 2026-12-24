@@ -56,8 +56,21 @@ def build_tool_schemas() -> list[ToolSchema]:
             },
         ),
         ToolSchema(
+            name="edit_file",
+            description="Replace text in a file. old_text must occur exactly once; include enough lines to make it unique.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the file to edit"},
+                    "old_text": {"type": "string", "description": "Text to replace, copied exactly from the file"},
+                    "new_text": {"type": "string", "description": "Text to put in its place; empty deletes it"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        ),
+        ToolSchema(
             name="apply_patch",
-            description="Apply a unified diff patch to a file.",
+            description="Apply a unified diff patch to a file. Line numbers must be exact; edit_file is simpler.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -136,7 +149,8 @@ Available tools:
 - write_file: Write content to a file
 - list_dir: List directory contents
 - delete_file: Delete a file
-- apply_patch: Apply a unified diff patch
+- edit_file: Change part of a file by replacing exact text (best for small changes)
+- apply_patch: Apply a unified diff patch with exact line numbers
 - run_cmd: Execute a program with an argument array; no shell is started automatically
 - finish: Complete the task with a final message
 - need_input: Request clarification from the user

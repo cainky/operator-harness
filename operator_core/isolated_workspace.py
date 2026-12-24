@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
 
+from operator_core.sensitive import SensitivePathChecker
 from operator_core.workspace_guard import dangerous_workspace_reason
 
 _MAX_FILES = 100_000
@@ -96,6 +97,49 @@ def _git_executable(*excluded_roots: Path) -> Path:
     return path
 
 
+class _PrivateFiles:
+    """Credential files of a source project that Git does not track, such as ``.env``.
+
+    A command in the copy could print them and the model would see them, so they stay out.
+    Tracked ones (``.env.example``, a test certificate) are already shared with the repository.
+    """
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.found: list[str] = []
+        self._checker = SensitivePathChecker(root)
+        self._tracked: frozenset[str] | None = None
+
+    def excludes(self, path: Path) -> bool:
+        relative = path.relative_to(self.root).as_posix()
+        # The deny rules themselves are needed in the copy, and hold no secrets.
+        if relative == ".operatorignore" or not self._checker.is_sensitive(relative):
+            return False
+        if self._tracked is None:
+            self._tracked = self._tracked_files()
+        if relative in self._tracked:
+            return False
+        self.found.append(relative)
+        return True
+
+    def _tracked_files(self) -> frozenset[str]:
+        with tempfile.TemporaryDirectory(prefix="operator-git-") as home:
+            # Without a repository, or when Git fails, nothing counts as tracked.
+            result = subprocess.run(
+                [str(_git_executable(self.root)), "-c", "core.fsmonitor=false", "-c", "safe.directory=*",
+                 "ls-files", "-z"],
+                cwd=self.root, env=_git_environment(Path(home)), capture_output=True, timeout=120,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        return frozenset(os.fsdecode(name) for name in result.stdout.split(b"\0")) if not result.returncode else frozenset()
+
+
+def _matches_baseline(workspace: Path, expected: str) -> bool:
+    """Whether the project is what the run copied, without or (--allow-sensitive) with private files."""
+    return any(_workspace_fingerprint(workspace, source=True, private=private) == expected
+               for private in (_PrivateFiles(workspace), None))
+
+
 def apply_isolated_patch(workspace: Path, patch: Path) -> None:
     """Apply an exported patch without project Git configuration changing its bytes."""
     workspace = Path(workspace).resolve(strict=True)
@@ -122,7 +166,7 @@ def apply_isolated_patch(workspace: Path, patch: Path) -> None:
                     raise IsolationError("patch lacks a valid isolated baseline fingerprint")
                 if match.group(1).decode("ascii") != os.name:
                     raise IsolationError("patch baseline was created on a different operating system")
-                if match.group(2).decode("ascii") != _workspace_fingerprint(workspace, source=True):
+                if not _matches_baseline(workspace, match.group(2).decode("ascii")):
                     raise IsolationError("workspace differs from the isolated run baseline")
                 has_changes = bool(stream.read(1))
             else:
@@ -187,7 +231,7 @@ def _fail_walk(error: OSError) -> None:
     raise error
 
 
-def _workspace_fingerprint(root: Path, *, source: bool) -> str:
+def _workspace_fingerprint(root: Path, *, source: bool, private: _PrivateFiles | None = None) -> str:
     """Fingerprint the complete representable baseline, excluding root Git metadata."""
     digest = hashlib.sha256()
 
@@ -195,7 +239,7 @@ def _workspace_fingerprint(root: Path, *, source: bool) -> str:
         digest.update(len(value).to_bytes(8, "big"))
         digest.update(value)
 
-    for base, files in _validated_tree(root, source=source):
+    for base, files in _validated_tree(root, source=source, private=private):
         for path, info in [(base, base.lstat()), *files]:
             field(path.relative_to(root).as_posix().encode("utf-8", "surrogateescape"))
             field(b"directory" if stat.S_ISDIR(info.st_mode) else b"file")
@@ -209,11 +253,14 @@ def _workspace_fingerprint(root: Path, *, source: bool) -> str:
     return digest.hexdigest()
 
 
-def _validated_tree(root: Path, *, source: bool) -> Iterator[tuple[Path, list[tuple[Path, os.stat_result]]]]:
+def _validated_tree(
+    root: Path, *, source: bool, private: _PrivateFiles | None = None
+) -> Iterator[tuple[Path, list[tuple[Path, os.stat_result]]]]:
     """Walk the project's own entries once, parents first, validating each one.
 
     Yields each folder with its files. Root Git metadata and run logs of a source
     project, tool caches and installed dependencies are not part of the project.
+    Neither are the files ``private`` excludes.
     """
     count = size = 0
     pending = [root]
@@ -227,8 +274,10 @@ def _validated_tree(root: Path, *, source: bool) -> Iterator[tuple[Path, list[tu
                     continue
                 if _is_generated(entry):
                     continue
-                count += 1
                 path = base / entry.name
+                if private is not None and not entry.is_dir(follow_symlinks=False) and private.excludes(path):
+                    continue
+                count += 1
                 # Windows DirEntry metadata can report st_nlink as zero; lstat
                 # obtains the actual link count needed to reject hard links.
                 st = path.lstat() if os.name == "nt" else entry.stat(follow_symlinks=False)
@@ -258,10 +307,10 @@ def _validated_tree(root: Path, *, source: bool) -> Iterator[tuple[Path, list[tu
         pending.extend(dirs)
 
 
-def _copy_project(root: Path, target: Path, *, source: bool) -> None:
+def _copy_project(root: Path, target: Path, *, source: bool, private: _PrivateFiles | None = None) -> None:
     """Copy a project's own entries to a new folder and validate the result."""
     folders: list[tuple[Path, Path]] = []
-    for base, files in _validated_tree(root, source=source):
+    for base, files in _validated_tree(root, source=source, private=private):
         destination = target / base.relative_to(root)
         destination.mkdir()
         folders.append((base, destination))
@@ -346,8 +395,9 @@ def _validate_patch_permissions(baseline: Path, work: Path) -> None:
 class IsolatedWorkspace:
     """Keep a baseline and candidate outside the original project."""
 
-    def __init__(self, source: Path):
+    def __init__(self, source: Path, *, allow_sensitive: bool = False):
         self.source = source.resolve(strict=True)
+        self._private = None if allow_sensitive else _PrivateFiles(self.source)
         if not self.source.is_dir():
             raise IsolationError("isolated workspace must be an existing directory")
         self._temp = tempfile.TemporaryDirectory(prefix="operator-isolated-")
@@ -359,11 +409,12 @@ class IsolatedWorkspace:
         self.work = self.root / "work"
         self.checked = self.root / "checked"
         self._has_checked_snapshot = False
+        self._check_copies = 0
         self.summary = ""  # changed files and line counts of the exported patch
 
     def __enter__(self) -> IsolatedWorkspace:
         try:
-            _copy_project(self.source, self.baseline, source=True)
+            _copy_project(self.source, self.baseline, source=True, private=self._private)
             _copy_project(self.baseline, self.work, source=False)
             # Docker drops root; the copied files must remain accessible to it.
             _assign_nonroot_owner(self.work)
@@ -375,8 +426,13 @@ class IsolatedWorkspace:
     def __exit__(self, *args: object) -> None:
         self._temp.cleanup()
 
+    @property
+    def left_out(self) -> list[str]:
+        """Private files of the project that are not in the copy."""
+        return sorted(self._private.found) if self._private else []
+
     def snapshot_for_checks(self) -> Path:
-        """Copy the candidate once per check round and retain it for publication."""
+        """Copy the candidate once per check round. No check touches this copy; it becomes the patch."""
         self._has_checked_snapshot = False
         if self.checked.exists():
             shutil.rmtree(self.checked)
@@ -384,6 +440,15 @@ class IsolatedWorkspace:
         _assign_nonroot_owner(self.checked)
         self._has_checked_snapshot = True
         return self.checked
+
+    def copy_for_check(self) -> Path:
+        """A fresh copy of the snapshot for one check, which may write to it freely."""
+        shutil.rmtree(self.root / f"check-{self._check_copies}", ignore_errors=True)
+        self._check_copies += 1
+        copy = self.root / f"check-{self._check_copies}"
+        _copy_project(self.checked, copy, source=False)
+        _assign_nonroot_owner(copy)
+        return copy
 
     def _patch_target(self, target: Path) -> Path:
         target = target.absolute()

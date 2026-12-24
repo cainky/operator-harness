@@ -208,6 +208,7 @@ _FILE_TOOLS: dict[str, str] = {
     "read_file": "read",
     "write_file": "write",
     "delete_file": "delete",
+    "edit_file": "patch",
     "apply_patch": "patch",
 }
 

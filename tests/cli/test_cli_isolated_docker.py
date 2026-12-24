@@ -25,16 +25,13 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
         "import sys\n"
         "path = Path('result.txt')\n"
         "assert path.read_text() == 'after'\n"
-        "try:\n"
-        "    path.write_text('unexpected')\n"
-        "except OSError:\n"
-        "    pass\n"
-        "else:\n"
-        "    raise AssertionError('check workspace was writable')\n"
+        "path.write_text('written by the check')\n"
+        "Path('report.xml').write_text('test output')\n"
         "if '--fail' in sys.argv:\n"
         "    raise SystemExit(23)\n",
         encoding="utf-8",
     )
+    (source / ".env").write_text("KEY=mysecret", encoding="utf-8")
     (source / "helper.py").write_text("", encoding="utf-8")
     (source / "main.py").write_text("import helper", encoding="utf-8")
     patch_path = tmp_path / "result.patch"
@@ -48,7 +45,7 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
         async def chat_completion(self, **kwargs):
             self.messages.append(list(kwargs["messages"]))
             # Leaves __pycache__ behind, as any test run does.
-            actions = [("run_cmd", {"cmd": ["python", "main.py"]})]
+            actions = [("run_cmd", {"cmd": ["python", "main.py"]}), ("run_cmd", {"cmd": ["cat", ".env"]})]
             if scenario == "retry":
                 actions.append(("finish", {"message": "premature"}))
             actions.extend([("write_file", {"path": "result.txt", "content": "after"}),
@@ -77,10 +74,12 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
 
     failed = scenario in {"fail", "quoted-fail"}
     assert result.exit_code == (8 if failed else 0), result.output
-    assert provider.calls == (4 if scenario == "retry" else 3) and provider.closed
+    assert provider.calls == (5 if scenario == "retry" else 4) and provider.closed
+    assert "not copied, may hold credentials: .env" in result.output
+    assert not any("mysecret" in (message.content or "") for sent in provider.messages for message in sent)
     if scenario == "retry":
         assert any(message.role == "tool" and "NOT DONE" in (message.content or "")
-                   for message in provider.messages[2])
+                   for message in provider.messages[3])
     assert (source / "result.txt").read_text(encoding="utf-8") == "before"
     events_path = next((tmp_path / ".operator-runs").glob("*/run.jsonl"))
     config = json.loads((events_path.parent / "config.json").read_text(encoding="utf-8"))
@@ -92,7 +91,7 @@ def test_isolated_cli_runs_checked_docker_workflow(tmp_path, monkeypatch, scenar
     assert f"Source workspace: {source.resolve()}" in report.format_text()
     assert config["runner"] == "docker" and config["docker_network"] == "none"
     assert config["docker_readonly_root"] is True and config["docker_allow_root"] is False
-    assert config["check_workspace_readonly"] is True
+    assert config["check_workspace_readonly"] is False
     assert config["done_check_count"] == 1 and config["check_timeout_s"] == 300
     assert config["max_check_rounds"] == (1 if scenario == "retry" else 0)
     assert "verify_check.py" not in json.dumps(config)

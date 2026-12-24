@@ -71,12 +71,18 @@ class TestProviderRouting:
         ("claude-3-5-sonnet", "AnthropicProvider"),
         ("claude/x", "AnthropicProvider"),
         (" anthropic/x", "AnthropicProvider"),
-        ("qwen2.5-coder:14b", "OpenAICompatProvider"),
+        ("qwen2.5-coder:14b", "OllamaProvider"),
+        ("ollama/x", "OllamaProvider"),
+        ("vllm/x", "OpenAICompatProvider"),
     ])
     def test_spec_routes_to_expected_provider(self, spec, cls_name):
         provider, _ = create_provider(spec)
         assert type(provider).__name__ == cls_name
-        assert cls_name != "OpenAICompatProvider" or isinstance(provider, OpenAICompatProvider)
+
+
+    def test_model_without_a_provider_on_another_server_is_openai_compatible(self):
+        provider, _ = create_provider("m", base_url="http://box:8000")
+        assert type(provider) is OpenAICompatProvider
 
     @pytest.mark.parametrize("spec,url", [
         ("together/x", "https://api.together.xyz"), ("ollama/x", "http://localhost:11434"),

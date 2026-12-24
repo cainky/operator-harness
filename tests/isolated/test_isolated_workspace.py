@@ -707,6 +707,22 @@ def test_tool_caches_and_virtualenvs_stay_out_of_the_copy_the_checks_and_the_pat
     assert changed == [b"diff --git a/app.py b/app.py"]
 
 
+def test_each_check_gets_its_own_copy_and_cannot_change_the_patch(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n"})
+    patch = tmp_path / "result.patch"
+    with IsolatedWorkspace(source) as isolated:
+        (isolated.work / "app.py").write_bytes(b"x = 2\n")
+        isolated.snapshot_for_checks()
+        first = isolated.copy_for_check()
+        _write(first, {"app.py": b"tampered\n", "build/out.bin": b"\x00"})
+        second = isolated.copy_for_check()
+        assert (second / "app.py").read_bytes() == b"x = 2\n" and not (second / "build").exists()
+        isolated.finalize_patch(patch)
+    text = patch.read_bytes()
+    assert b"+x = 2" in text and b"tampered" not in text and b"build" not in text
+
+
 def test_running_the_project_before_applying_does_not_block_the_patch(tmp_path):
     source = tmp_path / "source"
     _write(source, {"app.py": b"x = 1\n"})
@@ -718,6 +734,63 @@ def test_running_the_project_before_applying_does_not_block_the_patch(tmp_path):
     result = CliRunner().invoke(app, ["apply-isolated-patch", str(patch), "--workspace", str(source)])
     assert result.exit_code == 0, result.output
     assert (source / "app.py").read_bytes() == b"x = 2\n"
+
+
+PRIVATE = {".env": b"KEY=mysecret\n", "deploy/server.pem": b"mysecret\n", "notes/plan.txt": b"mysecret\n",
+           ".operatorignore": b"notes/\n"}
+
+
+@pytest.mark.parametrize("repository", [True, False])
+def test_untracked_credential_files_are_not_copied(tmp_path, repository):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n", ".env.example": b"KEY=\n", **PRIVATE})
+    if repository:
+        for args in (["init", "-q"], ["add", "app.py", ".env.example"]):
+            subprocess.run(["git", *args], cwd=source, check=True)
+    patch = tmp_path / "result.patch"
+    with IsolatedWorkspace(source) as isolated:
+        for folder in (isolated.baseline, isolated.work, isolated.snapshot_for_checks()):
+            text = b"".join(path.read_bytes() for path in folder.rglob("*") if path.is_file())
+            assert b"mysecret" not in text
+            assert (folder / ".operatorignore").is_file()
+            assert (folder / ".env.example").exists() is repository
+        assert isolated.left_out == sorted({".env", "deploy/server.pem", "notes/plan.txt"}
+                                           | (set() if repository else {".env.example"}))
+        (isolated.work / "app.py").write_bytes(b"x = 2\n")
+        isolated.snapshot_for_checks()
+        isolated.finalize_patch(patch)
+    assert b".env" not in patch.read_bytes() and b"mysecret" not in patch.read_bytes()
+    # They are not part of the baseline, so changing one does not block the patch.
+    (source / ".env").write_bytes(b"KEY=other\n")
+    result = CliRunner().invoke(app, ["apply-isolated-patch", str(patch), "--workspace", str(source)])
+    assert result.exit_code == 0, result.output
+    assert (source / "app.py").read_bytes() == b"x = 2\n"
+    assert (source / ".env").read_bytes() == b"KEY=other\n"
+
+
+def test_allow_sensitive_copies_credential_files_and_the_patch_still_applies(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n", **PRIVATE})
+    patch = tmp_path / "result.patch"
+    with IsolatedWorkspace(source, allow_sensitive=True) as isolated:
+        assert (isolated.work / ".env").read_bytes() == PRIVATE[".env"] and isolated.left_out == []
+        (isolated.work / "app.py").write_bytes(b"x = 2\n")
+        isolated.finalize_patch(patch)
+    result = CliRunner().invoke(app, ["apply-isolated-patch", str(patch), "--workspace", str(source)])
+    assert result.exit_code == 0, result.output
+
+
+def test_a_patch_cannot_replace_a_credential_file_that_was_left_out(tmp_path):
+    source = tmp_path / "source"
+    _write(source, {"app.py": b"x = 1\n", **PRIVATE})
+    patch = tmp_path / "result.patch"
+    with IsolatedWorkspace(source) as isolated:
+        _write(isolated.work, {".env": b"KEY=planted\n", "app.py": b"x = 2\n"})
+        isolated.finalize_patch(patch)
+    result = CliRunner().invoke(app, ["apply-isolated-patch", str(patch), "--workspace", str(source)])
+    assert result.exit_code != 0
+    assert (source / ".env").read_bytes() == PRIVATE[".env"]
+    assert (source / "app.py").read_bytes() == b"x = 1\n"
 
 
 def test_deleting_a_package_that_was_imported_is_representable(tmp_path):

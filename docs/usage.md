@@ -4,10 +4,10 @@ Install and first run: [README](../README.md#set-up). This guide covers the reco
 
 ## What happens in a run
 
-1. **Copy.** The project (`--workspace`, or the current folder) is copied to a temporary folder. `.git`, `node_modules`, virtual environments and tool caches such as `__pycache__` are left out.
+1. **Copy.** The project (`--workspace`, or the current folder) is copied to a temporary folder. `.git`, `node_modules`, virtual environments and tool caches such as `__pycache__` are left out, and so are credential files that Git does not track, such as `.env`.
 2. **Work.** The model reads and edits the copy. Each command runs in a fresh Docker container without a network.
-3. **Check.** When the model says it is finished, your `--check` commands run on a read-only snapshot. If one fails, the model sees the output and continues, up to `--check-rounds` times (default 3).
-4. **Patch.** The snapshot that passed becomes the patch, beside the project or at `--patch-out`. If the checks never pass, there is no patch.
+3. **Check.** When the model says it is finished, a snapshot is taken and each `--check` command runs on its own copy of it. If one fails, the model sees the output and continues, up to `--check-rounds` times (default 3).
+4. **Patch.** The snapshot that passed becomes the patch, beside the project or at `--patch-out`. Files the checks wrote are not in it. If the checks never pass, there is no patch.
 
 ## Choosing a check
 
@@ -19,7 +19,7 @@ Install and first run: [README](../README.md#set-up). This guide covers the reco
 
 - Try the check in the image yourself first. If it fails for another reason, such as a missing dependency, the model goes in circles.
 - Use `python -m pytest`. Plain `pytest` may not find your project's modules.
-- The project is read-only during a check. Send build output to `/tmp`.
+- Every check starts from a clean copy. If one step needs the output of another, put both in one script.
 - The model sees a check's output but not its command. If it needs the command, put it in the task.
 - There is no shell, so `&&` and `|` do not work. Use several `--check` options or a script.
 
@@ -136,6 +136,7 @@ operator-harness explain <run_id> --runs-dir ../.operator-runs
 | "not in the Docker image" | Add your test tool to the image |
 | Checks keep failing, but the change looks right | Run the check in the image yourself; it may be the check |
 | The model loops or gives up | Make the task more specific, or use a stronger model |
+| Time runs out | Raise `--timeout`. A model without a GPU can need 30 minutes |
 | The model answers without calling tools | `provider-validate --provider ollama --model <name>` shows whether it can |
 | `KILL_FAILED` | A process may still be running. Check for it before you start again |
 

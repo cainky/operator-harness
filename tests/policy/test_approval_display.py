@@ -91,6 +91,8 @@ def test_write_prompt_shows_path_and_content(tmp_path, run_log):
 
 def test_patch_prompt_shows_path_and_patch(tmp_path, run_log):
     patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+evil()\n"
+    msg = _run_one(tmp_path, run_log, "edit_file", {"path": "f", "old_text": "a\x1b[2K", "new_text": "b\u202e"})
+    assert "a\\x1b[2K" in msg and "b\\u202e" in msg and "\x1b" not in msg
     msg = _run_one(tmp_path, run_log, "apply_patch", {"path": "f", "patch": patch})
     assert "+evil()" in msg
 

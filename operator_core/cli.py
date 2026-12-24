@@ -137,6 +137,7 @@ async def _run_agent(
     max_context_tokens: int = BudgetConfig.max_context_tokens,
     max_output_tokens: int = BudgetConfig.max_output_tokens,
     prepare_check_workspace: Callable[[], Path] | None = None,
+    copy_check_workspace: Callable[[], Path] | None = None,
     runner_type: str | None = None,
     source_workspace: Path | None = None,
 ) -> int:
@@ -165,7 +166,9 @@ async def _run_agent(
             _reconfigure(sys.stdout, encoding="utf-8")
         reset_event_counter()
         run_id = _generate_run_id()
-        provider, model_name = create_provider(model=model, base_url=base_url, api_key=api_key)
+        # A model on a slow machine can take minutes per answer; the run's own limit applies.
+        provider, model_name = create_provider(model=model, base_url=base_url, api_key=api_key,
+                                               timeout=timeout, context_tokens=max_context_tokens)
         # Without a terminal nobody can answer a prompt (piped stdin, `run -`, CI).
         policy = PolicyEngine(mode=mode, interactive=not json_output and is_interactive())
         budget = BudgetConfig(max_steps=max_steps, max_wall_time_s=timeout,
@@ -196,6 +199,7 @@ async def _run_agent(
             budget=budget, model=model_name,
             confirmation_callback=_make_confirmation_callback(json_output, console),
             runner=runner, check_runner=check_runner, prepare_check_workspace=prepare_check_workspace,
+            copy_check_workspace=copy_check_workspace,
             text_tool_fallback=text_tool_fallback,
             allow_sensitive=allow_sensitive, redact_artifacts=redact_artifacts,
             done_checks=done_checks, max_check_rounds=max_check_rounds,
@@ -364,7 +368,7 @@ def run(
     ),
     allow_sensitive: bool = typer.Option(
         False, "--allow-sensitive",
-        help="Allow access to sensitive files (.env, *.pem, etc.)",
+        help="Allow access to sensitive files (.env, *.pem, etc.) and copy them into isolated runs",
         rich_help_panel="Sensitive files",
     ),
     continue_from: str | None = typer.Option(
@@ -442,10 +446,11 @@ def run(
     try:
         # Earlier validation must not leave a timestamped workspace behind.
         ws = _create_workspace(workspace)
-        context = IsolatedWorkspace(ws) if isolated_mode else nullcontext(None)
+        context = (IsolatedWorkspace(ws, allow_sensitive=allow_sensitive) if isolated_mode
+                   else nullcontext(None))
         with context as isolated:
             finalize_success = None
-            prepare_check_workspace = None
+            prepare_check_workspace = copy_check_workspace = None
             runs_dir = ws / ".runs"
             if isolated is not None:
                 assert patch_out is not None
@@ -455,11 +460,16 @@ def run(
                 def finalize_success() -> None:
                     isolated.finalize_patch(patch_out)
                 prepare_check_workspace = isolated.snapshot_for_checks
+                copy_check_workspace = isolated.copy_for_check
                 ws = isolated.work
+                if isolated.left_out:
+                    shown = isolated.left_out[:5] + ["..."] * (len(isolated.left_out) > 5)
+                    typer.echo("Note: not copied, may hold credentials: "
+                               f"{visible_lines(', '.join(shown))} (--allow-sensitive copies them)", err=True)
                 check_runner = DockerRunner(
                     image=docker_image, network="none", cpus=docker_cpus, memory=docker_mem,
                     pids_limit=docker_pids, readonly_root=True, allow_root=False,
-                    readonly_workspace=True, user=docker_user,
+                    user=docker_user,
                 )
             if done_checks and runner_type.lower() == "docker":
                 problem = container_check_problem(runner, done_checks, ws, docker_image)
@@ -491,6 +501,7 @@ def run(
                     runner_type=runner_type.lower(),
                     check_runner=check_runner,
                     prepare_check_workspace=prepare_check_workspace,
+                    copy_check_workspace=copy_check_workspace,
                     base_url=base_url,
                     api_key=api_key,
                     text_tool_fallback=text_tool_fallback,

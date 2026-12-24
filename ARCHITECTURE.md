@@ -10,11 +10,11 @@ operator-harness run --tier isolated
   +- engine               asks the model for the next step, and repeats
   |    +- provider        Ollama, OpenAI-compatible, Anthropic
   |    +- policy          allow, ask or refuse
-  |    +- tools           read, write, list, delete, patch files
+  |    +- tools           read, write, edit, list, delete, patch files
   |    +- runner          run commands: Docker, native or WSL
   |    +- run log         one event per line, hash-chained
   |
-  +- checks               your commands, on a read-only snapshot
+  +- checks               your commands, each on its own copy of a snapshot
   |
   +- patch                exported from the snapshot that passed
 ```
@@ -49,6 +49,8 @@ operator-harness run --tier isolated
 Each step checks the limits, compacts the context if needed, asks the model, validates every tool call in the answer, and only then runs them in order. `finish`, `need_input` and `abort` must be the only call in an answer. Models that write a tool call as text get it parsed if it is a single, valid call.
 
 `finish` starts the checks. A failure goes back to the model as the result of its `finish` call.
+
+Ollama is called through its own API, because its OpenAI-compatible one cannot set the context size: it uses the server's default, often 4,096 tokens, and fails on longer requests.
 
 ## Isolated workspace
 
