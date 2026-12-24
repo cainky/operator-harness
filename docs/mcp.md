@@ -36,7 +36,7 @@ Or manually add to `~/.claude.json`:
 }
 ```
 
-See `docs/usage.md` for a full deployment walkthrough.
+See [Deploying MCP server on a homelab](#deploying-mcp-server-on-a-homelab) for a full walkthrough.
 
 ## Tools exposed
 
@@ -114,7 +114,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 source ~/.local/bin/env
 
 # Clone and install
-git clone git@github.com:your-org/operator.git ~/operator
+git clone https://github.com/cainky/operator-harness ~/operator
 cd ~/operator
 uv sync --all-extras
 ```

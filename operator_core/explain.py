@@ -242,7 +242,7 @@ def _recommendations(report: ExplainReport) -> list[str]:
     if report.denied_operations and report.status in ("budget", "loop", "protocol_violation", "abort"):
         noun = "command was" if report.denied_operations == 1 else "commands were"
         recs.insert(0, f"{report.denied_operations} {noun} denied because nobody was there to approve. Run it in "
-                       "a terminal, or use --tier isolated --yes")
+                       "a terminal, or use --tier isolated")
     return recs
 
 

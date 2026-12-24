@@ -233,14 +233,14 @@ since the engine cannot tell whether a process was started or its cleanup comple
 
 ```bash
 operator-harness run "task" --runner docker
-operator-harness run "task" --ci   # docker (unless --runner is set) + safe mode + JSON output + tight budgets
+operator-harness run "task" --ci   # docker (unless --runner is set) + safe mode (automatic approval with --tier isolated) + JSON output + tight budgets
 ```
 
 ### Done-checks, tiers and isolated runs
 
 - `operator_core/engine/checks.py` validates `--check` commands and bounds failure output. After the model calls `finish`, the engine runs the checks through the selected runner; a failure bounces back to the model (up to `--check-rounds`) and a run that still fails ends `check_failed`, never `success`.
 - `operator_core/tiers.py` maps `--tier` (`trusted`, `standard`, `contained`, `isolated`) to runner, approval mode and check requirements, and rejects combinations it cannot satisfy.
-- `operator_core/isolated_workspace.py` copies the project to a disposable workspace, snapshots candidates for each check round, and exports a Git binary patch after checks and cleanup. `apply-isolated-patch` verifies a baseline fingerprint before applying.
+- `operator_core/isolated_workspace.py` copies the project to a disposable workspace, snapshots candidates for each check round, and exports a Git binary patch after checks and cleanup. One walk (`_validated_tree`) decides what belongs to the project for the copy, the snapshot, the patch and the baseline fingerprint, so they cannot disagree; tool caches and virtual environments are not part of it. `apply-isolated-patch` verifies a baseline fingerprint before applying.
 
 See `docs/isolated-runs.md` for behavior and limits.
 
@@ -308,7 +308,7 @@ The version is emitted in `run_start` events, reported by `operator-harness doct
 
 ## Testing
 
-- Unit, integration and adversarial suites under `tests/` (`uv run pytest -m "not integration"`)
+- Unit, integration and adversarial suites under `tests/` (`uv run pytest -n auto`)
 - Adversarial security tests in `tests/adversarial/` (path fuzzing, policy bypass, prompt injection)
 - Provider conformance harness (`operator-harness provider-validate`)
 - Docker integration tests auto-skip if unavailable

@@ -1,60 +1,57 @@
-# Done-checks, tiers and isolated runs
+# Checks, tiers and isolated runs
 
-The core workflow: you supply the acceptance command, the model cannot declare itself done, and the result comes back as a patch you review.
-
-## Done-checks
-
-`--check "pytest -q"` (repeatable) makes the engine run your command after the model calls `finish`. If any check exits non-zero, the model gets the output back ("NOT DONE") and keeps working, up to `--check-rounds` times (default 3). If it still fails, the run ends `check_failed` (exit code 8), never `success`. Checks come from you, not the model, run through the selected runner (inside the container for docker), and a check that cannot run counts as a failure. Checks are split into arguments without a shell: Windows native runs use Windows quoting; Docker, WSL and native Unix runs use POSIX quoting. Reports identify checks by their order on the command line and omit their arguments. The run configuration records the runner, check count, retry limit, timeout, and relevant isolation and redaction settings without storing check arguments. Check output is still shared with the model and recorded in failure reports; avoid printing secrets, or enable `--redact-artifacts` for supported credential patterns. `run_end` records the latest check outcome: `passed`, `failed`, `not_run`, or `interrupted`.
-
-## Tiers
-
-`--tier` ties isolation, approval and checks together and errors on a combination it cannot satisfy. Standard, contained, and isolated use safe approval mode unless isolated explicitly uses `--yes` for yolo:
-
-| Tier | Runner | yolo | `--check` |
-|---|---|---|---|
-| `trusted` | native, wsl, docker | no | optional |
-| `standard` | native, wsl, docker | no | required |
-| `contained` | docker only, `--docker-network none` | no | required |
-| `isolated` | disposable copy; docker only, network off | yes | required |
+You supply the acceptance command, the model cannot declare itself done, and the result comes back as a patch you review.
 
 ## Isolated runs
 
-`--tier isolated --workspace ./project --patch-out ../result.patch --check "python -m pytest -p no:cacheprovider" --yes` copies the project to a disposable workspace and runs commands in network-disabled Docker containers. Each check round uses a fresh candidate snapshot mounted read-only, and the successful snapshot supplies the Git binary patch. Review the patch before applying it. Run logs go in `.operator-runs` beside the patch. Git and Docker are required. The copy excludes root `.git` and `.runs`, rejects links and special files, and is limited to 100,000 entries and 1 GiB. Allow disk space for the baseline, candidate and check snapshot. An in-progress snapshot must finish before cancellation cleanup can remove it; an expired run does not start checks or patch publication. Checks that write into the workspace will need configuration to use `/tmp` instead.
+```bash
+operator-harness run "fix the failing tests" --tier isolated \
+  --docker-image my-test-image --check "python -m pytest -q"
+```
+
+- **Copy.** `--workspace` (default: the current folder) is copied to a disposable folder. Commands run there in Docker containers without a network. The original is not mounted.
+- **Left out of the copy:** root `.git` and `.runs`, tool caches (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`) and virtual environments (`.venv` or `venv` with a `pyvenv.cfg`). They are also left out of the checks, the patch and the baseline, so you can run your own tests before applying.
+- **Refused:** links, hard-linked files, nested `.git`, special files, more than 100,000 entries or 1 GiB. This includes a `node_modules` with links in it: keep it outside the project and install dependencies in the image.
+- **Checks.** Each check round runs on a fresh read-only snapshot. The snapshot that passes is exactly what the patch contains. Checks that write into the project need to write to `/tmp` instead.
+- **Approvals.** Steps in the copy are approved automatically; dangerous commands still ask, and are refused when nobody can answer. The patch is what you approve. `--mode safe` asks about every step.
+- **Output.** The patch goes to `--patch-out`, or beside the workspace. It must be a new file outside the workspace. Logs go in `.operator-runs` next to it. No patch is written unless the checks pass.
+
+The image must contain the project's test tools and dependencies. Nothing installed during a run is kept between commands. A check program, or a `python -m` module, that the image lacks is reported before the model starts.
+
+A passing check is not proof against a malicious model, which can change the tests too. Review the patch. Docker is not a boundary against every kernel or daemon vulnerability.
 
 ## Applying the patch
 
-After review, apply the patch with `operator-harness apply-isolated-patch ../result.patch --workspace ./project`. It rejects a workspace that differs from the run's baseline and preserves checked file bytes even when the project's Git attributes or configuration would convert line endings. Apply on the same operating system type used for the run. On POSIX, new files and directories use the checked standard permissions even if the caller's umask is stricter. Patches from runs with no file changes are accepted. The command does not update the project's Git index.
+```bash
+operator-harness apply-isolated-patch ../result.patch --workspace ./project
+```
 
-### Patch fidelity details
+This refuses a project that changed since the run started, then writes the checked bytes exactly, whatever the project's Git attributes say about line endings. It does not touch the Git index. Apply on the same kind of operating system as the run, and do not edit the project while it runs. Plain `git apply` works too but skips the baseline check.
 
-Each newly exported patch records a baseline fingerprint:
-application rejects changes to workspace files, directories or POSIX modes since
-the run began. Root `.git` and `.runs` are excluded. Apply on the same operating
-system type used for the run. Nonempty patches exported before fingerprints were
-introduced cannot be applied by this command; start a new isolated run instead.
-Plain `git apply` ignores the fingerprint and does not perform this baseline check.
-On POSIX, new files and directories use the checked standard permissions even
-when the caller's umask is stricter.
-Git patches cannot represent empty-directory additions or removals. Isolated runs
-fail before publishing if their result requires such a change; add a file to the
-directory or make the directory change separately after applying the patch.
-On POSIX, export also rejects permission changes that Git cannot reproduce,
-including custom file modes and directory mode changes. It also rejects content
-changes to files with nonstandard modes, because Git cannot retain those modes
-when applying the patch. Application also refuses an affected file whose mode
-became nonstandard after export. Apply those changes separately.
-Isolated workspaces reject hard-linked files; application also rejects a target
-that acquired a hard link after export, since Git cannot preserve that link.
-Keep the workspace stable while applying a patch: target checks and Git's writes
-are separate operations and do not protect against concurrent changes.
-Git patches do not carry ownership, ACLs, or extended attributes.
+What a Git patch cannot carry:
 
-Once patch publication has started, cancellation waits for it to finish and the patch may still be written. Check the output path before retrying.
+- Adding or removing empty folders. The run fails instead of publishing.
+- On POSIX, permissions other than 644 and 755 on files that change. New files and folders get standard permissions, whatever the umask.
+- Ownership, ACLs and extended attributes. These are lost silently.
 
-Choose a trusted `--docker-image` containing the project's test tools and dependencies; the default Python image does not include pytest. Containers do not retain installed packages between commands.
+Once writing the patch has started, cancelling waits for it to finish; check the output path before retrying.
 
-## Limits
+## Checks
 
-When `--tier` is omitted, the default remains native/normal and checks are optional. YOLO requires `--tier isolated`, including when no tier was specified. Both Docker tiers require a read-only container root and non-root execution, and fail if Docker is unavailable. The `contained` tier still mounts the original workspace read-write. In `isolated`, the original is not mounted, but the candidate can modify its own tests or code; a passing check is not independent proof against a malicious candidate. Use trusted check commands and review the patch. Docker itself is not a security boundary against every kernel or daemon vulnerability. MCP sandbox sessions do not run the agent's `finish` workflow and do not provide these checks.
+`--check` (repeatable) runs after the model calls `finish`. If one fails, the model gets the output and keeps working, up to `--check-rounds` times (default 3). After that the run ends `check_failed` (exit code 8). A check that cannot run counts as a failure.
 
-`--continue` is unsupported: run logs do not contain the full conversation needed to resume. Start a new run and include any necessary context in its task.
+Checks are split into arguments without a shell: Windows quoting for native runs on Windows, POSIX quoting otherwise. Their arguments are never logged or sent to the model, because they may hold credentials; reports number them instead. Their output is logged and shown to the model, so do not print secrets, or use `--redact-artifacts`. `run_end` records the last outcome as `passed`, `failed`, `not_run` or `interrupted`.
+
+## Tiers
+
+| Tier | Works on | Runner | `--check` | Approvals |
+|---|---|---|---|---|
+| none given | your files | any (default native) | optional | `normal` |
+| `trusted` | your files | any (default native) | optional | `normal` |
+| `standard` | your files | any (default native) | required | `safe` |
+| `contained` | your files, mounted in Docker | Docker, no network | required | `safe` |
+| `isolated` | a copy | Docker, no network | required | automatic |
+
+A combination a tier cannot satisfy is an error, never a silent downgrade. `contained` and `isolated` need a non-root container with a read-only root, and fail when Docker is unavailable.
+
+`--continue` is not supported: the log does not hold the full conversation. Start a new run and put the context in the task.

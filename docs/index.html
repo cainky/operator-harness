@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>operator-harness: a sandbox for AI coding agents</title>
-<meta name="description" content="A local CLI runner and MCP sandbox that keeps an AI coding agent inside its folder, its rules and its budget, with a tamper-evident replayable log.">
+<meta name="description" content="Run an untrusted AI coding agent on a copy of your project, make it pass your tests, and get back a patch to review.">
 <style>
 *{box-sizing:border-box}
 body{margin:0;font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#14213d;background:#fff}
@@ -31,6 +31,7 @@ h2{font-size:26px;margin:0 0 14px;letter-spacing:-.015em}
 .card p{margin:0;color:#4b5563;font-size:15px}
 .note{background:#f3f6fc;border-left:4px solid #1d4ed8;padding:14px 18px;border-radius:0 8px 8px 0}
 footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5e7eb}
+@media(max-width:600px){pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}}
 </style>
 </head>
 <body>
@@ -38,8 +39,8 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 
 <main>
 <div class="wrap hero">
-<h1>Keep your AI coding agent inside its folder, its rules and its budget.</h1>
-<p class="lead">operator-harness is a local command-line runner and MCP sandbox. It assumes the model is adversarial, checks every action before it touches your machine, and writes each decision to a log you can replay and verify.</p>
+<h1>Let an AI agent fix your code without letting it touch your code.</h1>
+<p class="lead">The agent works on a copy of your project, in a container without a network. It has to pass your tests. You get a patch to review, and your files stay as they were until you apply it.</p>
 <div class="btns"><a class="btn p" href="https://github.com/cainky/operator-harness">View on GitHub</a><a class="btn s" href="#install">Install</a></div>
 </div>
 
@@ -48,7 +49,7 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 <h2>What it stops</h2>
 <div class="grid">
 <div class="card"><h3>Escaping the folder</h3><p>File actions are checked against the workspace. Symlinks, junctions, UNC paths, drive letters and alternate data streams are rejected.</p></div>
-<div class="card"><h3>Touching secrets</h3><p>.env files, keys and credential files are blocked, and you can add your own rules in a .operatorignore file.</p></div>
+<div class="card"><h3>Touching secrets</h3><p>The agent's file tools refuse .env files, keys and credentials, plus anything you list in .operatorignore. Commands can still read the whole copy, so keep secrets outside the project.</p></div>
 <div class="card"><h3>Dangerous commands</h3><p>Each command is classed safe, dangerous or hard-deny. Hard-deny always blocks. Dangerous ones prompt, or fail when nobody is there to answer.</p></div>
 <div class="card"><h3>Runaway runs</h3><p>Hard caps on steps, tool calls, wall time, and failures, plus loop detection.</p></div>
 <div class="card"><h3>Leaked credentials</h3><p>With <code>--redact-artifacts</code>, command output is scrubbed of cloud keys, tokens, JWTs, PEM blocks and connection strings before it is logged and before the model sees it. It is off by default.</p></div>
@@ -60,19 +61,19 @@ footer{padding:28px 0 48px;color:#6b7280;font-size:14px;border-top:1px solid #e5
 <h2>Install and run</h2>
 <pre>git clone https://github.com/cainky/operator-harness &amp;&amp; cd operator-harness
 uv tool install .
-operator-harness doctor
-operator-harness run "add a /hello endpoint and run tests" --workspace ./my-repo</pre>
-<p>To review a change before it touches your project, run it isolated and apply the patch yourself:</p>
-<pre>operator-harness run "fix the failing tests" --tier isolated --workspace ./my-repo \
-  --patch-out ./result.patch --check "python -m pytest" --yes</pre>
-<p>For CI, <code>--ci</code> uses the Docker runner, safe mode, JSON output and tight budgets. Replay and verify any run later:</p>
-<pre>operator-harness replay &lt;run_id&gt; --verify --strict
-operator-harness report &lt;run_id&gt;</pre>
+operator-harness doctor</pre>
+<p>From your project folder, with a Docker image that has your test tools:</p>
+<pre>operator-harness run "fix the failing tests" --tier isolated \
+  --docker-image my-test-image \
+  --check "python -m pytest -q" \
+  --patch-out ../fix.patch</pre>
+<p>Read <code>../fix.patch</code>, then apply it:</p>
+<pre>operator-harness apply-isolated-patch ../fix.patch</pre>
 </section>
 
 <section>
 <h2>What it does not do</h2>
-<p class="note">On Windows the native runner is a path jail plus command rules. It is not a kernel sandbox and cannot fully remove timing races or kernel-level escapes. For stronger isolation use <code>--runner docker</code>: network off, capabilities dropped, read-only root. Read the <a href="https://github.com/cainky/operator-harness/blob/main/SECURITY.md">threat model</a> before trusting it with anything that matters.</p>
+<p class="note">Without <code>--tier isolated</code> the agent edits your files directly and runs commands on your machine behind path and command rules, which is not a sandbox. Docker is the boundary, and a passing check does not replace reading the patch. Read the <a href="https://github.com/cainky/operator-harness/blob/main/SECURITY.md">threat model</a> before trusting it with anything that matters.</p>
 </section>
 
 <section>

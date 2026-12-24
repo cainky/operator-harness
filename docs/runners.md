@@ -1,7 +1,6 @@
 # Runners and troubleshooting
 
-
-Operator supports pluggable command execution backends via the Runner abstraction.
+A runner is where commands execute. `--tier isolated` always uses Docker; this page matters when you choose a runner yourself.
 
 ## Native (default)
 
@@ -47,10 +46,6 @@ operator-harness run "task" --runner docker --docker-image python:3.11-slim
 | Docker | Container boundary | Moderate | Broader adoption, CI, paranoid mode |
 
 ## Troubleshooting
-
-### "YOLO requires --yes in non-interactive"
-
-`--mode yolo` requires both `--yes` and `--tier isolated`, along with that tier's workspace, patch, and check options. Otherwise use `--mode normal` or `--mode safe`.
 
 ### TIMEOUT and KILL_FAILED
 

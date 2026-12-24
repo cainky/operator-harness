@@ -12,7 +12,7 @@ Operator is designed for **local developer workflows** with strong guardrails, n
 - **Credential leakage**: `--redact-artifacts` scrubs secrets from command output before it is logged and before the model sees it
 - **Runaway execution**: Infinite loops and unbounded tool usage via budgets and loop detection
 - **Resource exhaustion**: Tool output capture is capped at 1 MB per stream; provider responses request identity encoding, reject compression, and cap raw success bodies at 1 MiB
-- **Non-interactive failures**: Prompts cannot block in non-interactive (`--json` / `--ci`) runs; every prompt becomes a denial
+- **Non-interactive failures**: Prompts cannot block a run without a terminal or with `--json` / `--ci`; every prompt becomes a denial
 
 ### Defense mechanisms
 
@@ -102,7 +102,8 @@ Partial PEM blocks (truncated output containing `-----BEGIN` without `-----END`)
 | NativeRunner | Local development | Path jail, policy engine only. **No OS-level isolation.** | Supported (dev only) |
 | WSLRunner | Windows local dev | Same-user access to `/mnt/c`; no Linux jail, resource quota, or cgroup-backed process cleanup. | Supported |
 | DockerRunner | CI, sandboxing, untrusted code | Network isolation, read-only root, dropped caps, resource limits. | **Recommended** |
-| `--ci` preset | CI pipelines | DockerRunner + Safe mode + strict budgets. | **Recommended** |
+| `--tier isolated` | Untrusted models and code | DockerRunner on a disposable copy; the project changes only when you apply the patch. | **Recommended** |
+| `--ci` preset | CI pipelines | DockerRunner + strict budgets. Safe mode, so read-only, unless combined with `--tier isolated`. | Supported |
 | MCP Sandbox Tools | Claude Code execution | Docker isolation, path jail, and non-interactive command policy. | Supported |
 
 **Operator does not guarantee host safety when executing untrusted code outside the Docker runner.**
@@ -119,9 +120,9 @@ On Windows NativeRunner, Operator does **not** provide OS-level isolation. It en
 
 A malicious or compromised program executed via `run_cmd` could still attempt harmful actions within the user's OS permissions. For stronger isolation, use:
 
-- **Docker runner** (`--runner docker`) for container-level isolation
-- **Safe mode** for untrusted tasks
-- **`--ci`** preset for combined Docker + safe mode + tight budgets
+- **`--tier isolated`**: a disposable copy in a container, and a patch to review
+- **Docker runner** (`--runner docker`) for container-level isolation of your own files
+- **Safe mode** to approve every step
 - Hard-deny policies for sensitive commands
 
 ### TOCTOU limitations
@@ -142,6 +143,13 @@ NativeRunner and WSLRunner do not block network access. Commands can make outbou
 The Docker runner defaults to `--network none`, which blocks all network access from within the container. This can be overridden with `--docker-network` if network access is needed.
 
 MCP `sandbox_exec` applies the command classifier in non-interactive Normal mode before starting a container. Allowlisted commands run; dangerous, unknown, and hard-denied commands return `POLICY_DENIED` because MCP cannot ask for confirmation. This command-level policy is not a destination allowlist or a substitute for Docker isolation. An allowlisted interpreter can still run project code, so keep the default Docker network disabled for untrusted work.
+
+### Isolated runs
+
+- Approvals inside the copy are automatic. The decision point is the patch, so read it before applying it.
+- Tool caches and virtual environments never enter the copy, the checks or the patch. A planted `.pyc` can therefore neither influence a check nor reach your project.
+- The model can edit the tests it is judged by. A passing check is evidence, not proof.
+- The copy includes files Git ignores, such as `.env`, and commands in the container can read them. Without a network they cannot send them out, but the model sees command output. Keep secrets outside the project.
 
 ## Known limitations
 
@@ -181,7 +189,7 @@ If the host process is forcibly terminated after Docker creates a container but 
 |------|--------------|-----------|----------|-----------|
 | **Safe** | Untrusted repos | Prompt/deny | Prompt/deny | Prompt/deny |
 | **Normal** | Day-to-day work | Allow | Allow (allowlisted) | Prompt |
-| **YOLO** | Trusted automation | Allow | Allow | Prompt (denied when non-interactive) |
+| **YOLO** | The disposable copy of `--tier isolated`, where it is the default; refused elsewhere | Allow | Allow | Prompt (denied when non-interactive) |
 
 Git commands that can invoke repository-controlled programs now classify as dangerous: `status`, `diff`, `add`, `checkout`, `clone`, `commit`, `fetch`, `pull`, `merge`, `rebase`, and `stash`. `log` and `show` also prompt because repository configuration can enable signature verification; `blame` prompts with `--ext-diff` or `--textconv`. Tag create/delete/sign/verify, branch ref mutations, reflog mutations, remote queries that contact a server, and remote configuration changes prompt. Explicit `<transport>::` remote-helper URLs and Git subcommands outside the explicitly reviewed safe set prompt as well, because local `!` aliases can execute shell commands. In Safe, Normal, and YOLO these commands require approval; non-interactive runs deny them. This policy gate reduces surprise execution but does not sandbox native commands or make the remaining allowlist safe against all repository configuration.
 

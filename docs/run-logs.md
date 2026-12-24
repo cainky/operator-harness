@@ -1,7 +1,6 @@
 # Run logs
 
-
-Each run writes a structured event log under the workspace (`<workspace>/.runs/<run_id>/`, with ids like `20261210_143022_a1b2c3`):
+Each run writes a structured event log to `<workspace>/.runs/<run_id>/`, or for isolated runs to `.operator-runs/<run_id>/` beside the patch:
 
 ```
 .runs/<run_id>/
