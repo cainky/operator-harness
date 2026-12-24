@@ -1,6 +1,7 @@
 """Isolated runs preserve the original and produce applicable patches."""
 
 import os
+import stat
 import subprocess
 
 import pytest
@@ -497,19 +498,20 @@ def test_cli_rejects_junction_added_after_export(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission semantics")
-@pytest.mark.parametrize("change", ["private_execute", "private_content", "restrict", "directory", "new_file", "root"])
+@pytest.mark.parametrize("change", ["expose", "set_user_id", "restrict", "directory", "new_file", "root"])
 def test_unrepresentable_permissions_do_not_publish(tmp_path, change):
     source = tmp_path / "source"
     source.mkdir(mode=0o755)
     file = source / "file"
     file.write_text("data")
-    file.chmod(0o600 if change in ("private_execute", "private_content") else 0o644)
+    file.chmod({"expose": 0o600, "set_user_id": 0o4755}.get(change, 0o644))
     target = tmp_path / "result.patch"
     with IsolatedWorkspace(source) as isolated:
-        if change == "private_execute":
-            (isolated.work / "file").chmod(0o700)
-        elif change == "private_content":
+        if change == "expose":
+            (isolated.work / "file").chmod(0o644)
+        elif change == "set_user_id":
             (isolated.work / "file").write_text("changed")
+            (isolated.work / "file").chmod(0o4755)
         elif change == "restrict":
             (isolated.work / "file").chmod(0o600)
         elif change == "directory":
@@ -523,6 +525,40 @@ def test_unrepresentable_permissions_do_not_publish(tmp_path, change):
         with pytest.raises(IsolationError, match="permission changes"):
             isolated.finalize_patch(target)
         assert not target.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission semantics")
+@pytest.mark.parametrize("umask", [0o022, 0o002, 0o077])
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o664, 0o755, 0o775, 0o777])
+def test_applying_keeps_the_permissions_of_changed_files(tmp_path, mode, umask):
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("content", "execute"):
+        (source / name).write_text("before")
+        (source / name).chmod(mode)
+    patch = tmp_path / "result.patch"
+    previous = os.umask(umask)
+    try:
+        with IsolatedWorkspace(source) as isolated:
+            (isolated.work / "content").write_text("after")
+            (isolated.work / "execute").chmod(mode ^ (mode & 0o444) >> 2)
+            if umask != 0o077:  # a private new file cannot be represented
+                (isolated.work / "new").mkdir()
+                (isolated.work / "new" / "file").write_text("new")
+            isolated.finalize_patch(patch)
+        result = CliRunner().invoke(app, ["apply-isolated-patch", str(patch), "--workspace", str(source)])
+    finally:
+        os.umask(previous)
+    assert result.exit_code == 0, result.output
+
+    def mode_of(name):
+        return stat.S_IMODE((source / name).stat().st_mode)
+
+    assert (source / "content").read_text() == "after" and mode_of("content") == mode
+    executable = mode | (mode & 0o444) >> 2
+    assert mode_of("execute") == (mode & ~0o111 if mode & 0o100 else executable)
+    if umask != 0o077:
+        assert (mode_of("new"), mode_of("new/file")) == (0o755, 0o644)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission semantics")

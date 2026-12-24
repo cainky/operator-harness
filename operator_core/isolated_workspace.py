@@ -27,6 +27,8 @@ _GENERATED_DIRS = frozenset({
 })
 _VENV_DIRS = frozenset({".venv", "venv"})
 _MAX_GENERATED_DEPTH = 64
+# Write access for others depends on the umask of whoever made the file, and Git ignores it.
+_SHARED_WRITE = 0o022
 _BASELINE_HEADER = re.compile(rb"# operator-harness-baseline-v1 (nt|posix) ([0-9a-f]{64})\n\Z")
 
 
@@ -173,9 +175,8 @@ def apply_isolated_patch(workspace: Path, patch: Path) -> None:
                 has_changes = False
 
         def git(*args: str) -> bytes:
-            # The exporter admits new files/directories only in Git's standard
-            # modes. Reproduce those modes even if the caller's umask is stricter.
-            options = {"umask": 0o022} if os.name == "posix" else {}
+            # Git rewrites changed files. Keep them private until their own modes are back.
+            options = {"umask": 0o077} if os.name == "posix" else {}
             result = subprocess.run([str(executable), *args], cwd=workspace, env=env,
                                     capture_output=True, timeout=120,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -190,16 +191,48 @@ def apply_isolated_patch(workspace: Path, patch: Path) -> None:
         flags = ["-c", "core.autocrlf=false", "-c", "core.attributesFile=" + os.devnull,
                  "--git-dir", str(gitdir), "--work-tree", str(workspace)]
         apply_args = ["apply", "--binary"]
+        modes: dict[Path, int | None] = {}
         if not has_changes:
             apply_args.append("--allow-empty")
         else:
             changes = git(*flags, "apply", "--numstat", "-z", "--", str(staged_patch))
-            _validate_apply_targets(workspace, changes)
-        git(*flags, *apply_args, "--", str(staged_patch))
+            modes = _validate_apply_targets(workspace, changes)
+        try:
+            git(*flags, *apply_args, "--", str(staged_patch))
+        finally:
+            _restore_modes(modes)
 
 
-def _validate_apply_targets(workspace: Path, changes: bytes) -> None:
-    """Reject target links and modes Git cannot faithfully reproduce."""
+def _with_execute(mode: int, executable: bool) -> int:
+    """``mode`` after the one permission change Git records."""
+    if executable == bool(mode & 0o100):
+        return mode
+    return mode | (mode & 0o444) >> 2 if executable else mode & ~0o111
+
+
+def _restore_modes(modes: dict[Path, int | None]) -> None:
+    """Give applied files their earlier permissions, and new entries the usual ones."""
+    if os.name != "posix":
+        return
+    for path, before in modes.items():
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISDIR(info.st_mode):
+            wanted = 0o755
+        elif stat.S_ISREG(info.st_mode):
+            wanted = _with_execute(0o644 if before is None else before, bool(mode & 0o100))
+        else:
+            continue
+        if mode != wanted:
+            path.chmod(wanted)
+
+
+def _validate_apply_targets(workspace: Path, changes: bytes) -> dict[Path, int | None]:
+    """Reject target links. Return the modes of the files to change; None marks a new entry."""
+    modes: dict[Path, int | None] = {}
     for entry in changes.split(b"\0"):
         if not entry:
             continue
@@ -216,15 +249,15 @@ def _validate_apply_targets(workspace: Path, changes: bytes) -> None:
             try:
                 info = path.lstat()
             except (FileNotFoundError, NotADirectoryError):
-                break
+                modes.setdefault(path, None)
+                continue
             if _is_link(info):
                 raise IsolationError("patch targets a link")
-        else:
             if stat.S_ISREG(info.st_mode):
                 if info.st_nlink > 1:
                     raise IsolationError("patch targets a hard-linked file")
-                if os.name == "posix" and stat.S_IMODE(info.st_mode) not in (0o644, 0o755):
-                    raise IsolationError("patch targets a file with nonstandard permissions")
+                modes[path] = stat.S_IMODE(info.st_mode)
+    return modes
 
 
 def _fail_walk(error: OSError) -> None:
@@ -354,7 +387,7 @@ def _same_file_bytes(left: Path, right: Path) -> bool:
 
 
 def _validate_patch_permissions(baseline: Path, work: Path) -> None:
-    """Reject POSIX modes that Git's regular-file mode cannot reproduce."""
+    """Reject permission changes that applying the patch would not reproduce."""
     if os.name != "posix":
         return
     if stat.S_IMODE(baseline.stat().st_mode) != stat.S_IMODE(work.stat().st_mode):
@@ -375,16 +408,16 @@ def _validate_patch_permissions(baseline: Path, work: Path) -> None:
             if stat.S_ISDIR(candidate_stat.st_mode):
                 valid = (mode == stat.S_IMODE(original_stat.st_mode)
                          if original_stat and stat.S_ISDIR(original_stat.st_mode)
-                         else mode == 0o755)
+                         else mode & ~_SHARED_WRITE == 0o755)
             elif original_stat and stat.S_ISREG(original_stat.st_mode):
                 old_mode = stat.S_IMODE(original_stat.st_mode)
-                valid = mode == old_mode or {old_mode, mode} == {0o644, 0o755}
-                if valid and mode not in (0o644, 0o755):
-                    # Git stores only the executable bit. Applying a content
-                    # patch recreates a regular file with standard permissions.
-                    valid = _same_file_bytes(original, candidate)
+                if old_mode & 0o7000:  # set-user-ID and similar do not survive a rewrite
+                    valid = mode == old_mode and _same_file_bytes(original, candidate)
+                else:
+                    kept = _with_execute(old_mode, bool(mode & 0o100))
+                    valid = mode & ~_SHARED_WRITE == kept & ~_SHARED_WRITE
             else:
-                valid = mode in (0o644, 0o755)
+                valid = mode & ~_SHARED_WRITE in (0o644, 0o755)
             if not valid:
                 raise UnrepresentablePermissionsError(
                     "Git patches cannot represent these permission changes. "

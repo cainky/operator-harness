@@ -54,7 +54,7 @@ operator-harness apply-isolated-patch ../fix.patch --workspace ./my-project
 
 This refuses to run if the project changed since the run started. Running your own tests in between is fine. Apply it on the same kind of operating system as the run.
 
-A Git patch cannot carry everything. A run fails without a patch if the result adds or removes an empty folder, or on Linux and macOS changes a file with permissions other than 644 or 755. Ownership and extended attributes are not carried over.
+A Git patch cannot carry everything. A run fails without a patch if the result adds or removes an empty folder, or on Linux and macOS changes permissions other than the executable bit. `apply-isolated-patch` keeps the permissions your files have. Ownership and extended attributes are not carried over.
 
 Projects with symbolic links, hard links, nested Git repositories, more than 100,000 files and folders or more than 1 GiB are refused. The folders left out of the copy do not count.
 
