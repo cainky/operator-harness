@@ -333,7 +333,8 @@ def ensure_image(image: str) -> None:
     result = image_command("pull", 300)
 
     if result.returncode != 0:
-        raise DockerCtlError(f"docker pull failed for {image} (exit {result.returncode})")
+        raise DockerCtlError(f"docker pull failed for {image} (exit {result.returncode}). "
+                             "Run docker pull yourself to see why")
 
 
 def build_exec_argv(

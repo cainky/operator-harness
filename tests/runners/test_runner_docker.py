@@ -1635,7 +1635,7 @@ class TestEnsureImage:
 
         with pytest.raises(
             DockerCtlError,
-            match=r"docker pull failed for example/image:tag \(exit 17\)",
+            match=r"docker pull failed for example/image:tag \(exit 17\)\. Run docker pull yourself",
         ):
             ensure_image("example/image:tag")
 

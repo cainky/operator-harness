@@ -34,5 +34,15 @@ jobs:
       - name: Lint
         run: uv run ruff check .
 
+      # Once and with retries: a registry hiccup would otherwise fail every container test.
+      - name: Pull the test image
+        if: runner.os == 'Linux'
+        run: |
+          for attempt in 1 2 3 4; do
+            docker pull -q python:3.11-slim && exit 0
+            sleep $((attempt * 15))
+          done
+          exit 1
+
       - name: Run tests
         run: uv run pytest -q -n auto
