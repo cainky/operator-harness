@@ -1,11 +1,12 @@
 """Tests for path jail."""
 
-import sys
 from pathlib import Path
 
 import pytest
 
 from operator_core.path_jail import PathJailError, validate_path
+from operator_core.tools.filesystem import read_file
+from tests.tools.test_anchored_fs import _make_directory_link
 
 
 @pytest.fixture
@@ -99,16 +100,16 @@ def test_reject_too_deep(workspace: Path):
         validate_path(deep_path, workspace)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific")
-def test_reject_reparse_point_symlink(workspace: Path):
-    """Test that symlinks pointing outside are rejected."""
+def test_reject_link_without_naming_the_host_folder(workspace: Path):
     outside = workspace.parent / "outside"
     outside.mkdir()
-    link = workspace / "link"
-    try:
-        link.symlink_to(outside)
-    except OSError:
-        pytest.skip("Cannot create symlinks (need admin or dev mode)")
+    (workspace / "sub").mkdir()
+    _make_directory_link(workspace / "sub" / "link", outside)
 
-    with pytest.raises(PathJailError, match="[Rr]eparse"):
-        validate_path("link/file.txt", workspace)
+    with pytest.raises(PathJailError, match="Reparse point in path: sub/link$"):
+        validate_path("sub/link/file.txt", workspace)
+
+
+def test_overlong_name_is_a_refusal_not_a_crash(workspace: Path):
+    result = read_file("a" * 300 + "/b", workspace)
+    assert not result.success and str(workspace) not in result.error_message

@@ -139,8 +139,13 @@ def validate_path(
     cur = workspace_resolved
     for component in rel.parts:
         cur = cur / component
-        if cur.exists() and is_reparse_point(cur):
-            raise PathJailError(f"Reparse point in path: {cur}")
+        try:
+            linked = cur.exists() and is_reparse_point(cur)
+        except OSError as exc:
+            raise PathJailError(f"Unusable path: {exc.strerror}") from exc
+        if linked:
+            # The model sees this text, so it must not name the host's folders.
+            raise PathJailError(f"Reparse point in path: {cur.relative_to(workspace_resolved).as_posix()}")
 
     # Step 4: Resolve final path and check containment
     # Use strict=False to allow paths that don't exist yet (new file creation)
@@ -158,7 +163,7 @@ def validate_path(
         raise PathJailError("Path escapes workspace (different drive)")
 
     if common != workspace_norm:
-        raise PathJailError(f"Path escapes workspace: {final}")
+        raise PathJailError("Path escapes workspace")
 
     # Sensitive-path check on the RESOLVED path, so aliases (8.3 names, trailing
     # dots/spaces, different case) cannot dodge the denylist.
