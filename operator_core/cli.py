@@ -405,7 +405,8 @@ def run(
             typer.echo(f"Error: {problem}", err=True)
             raise typer.Exit(code=1)
     elif task is None:
-        raise typer.BadParameter("give a task, or --issue with a link")
+        typer.echo("Error: give a task, or --issue with a link", err=True)
+        raise typer.Exit(code=2)
     # Handle stdin task
     actual_task = task or ""
     if task == "-":
