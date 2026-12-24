@@ -240,7 +240,7 @@ operator-harness run "task" --ci   # docker (unless --runner is set) + safe mode
 
 - `operator_core/engine/checks.py` validates `--check` commands and bounds failure output. After the model calls `finish`, the engine runs the checks through the selected runner; a failure bounces back to the model (up to `--check-rounds`) and a run that still fails ends `check_failed`, never `success`.
 - `operator_core/tiers.py` maps `--tier` (`trusted`, `standard`, `contained`, `isolated`) to runner, approval mode and check requirements, and rejects combinations it cannot satisfy.
-- `operator_core/isolated_workspace.py` copies the project to a disposable workspace, snapshots candidates for each check round, and exports a Git binary patch after checks and cleanup. One walk (`_validated_tree`) decides what belongs to the project for the copy, the snapshot, the patch and the baseline fingerprint, so they cannot disagree; tool caches and virtual environments are not part of it. `apply-isolated-patch` verifies a baseline fingerprint before applying.
+- `operator_core/isolated_workspace.py` copies the project to a disposable workspace, snapshots candidates for each check round, and exports a Git binary patch after checks and cleanup. One walk (`_validated_tree`) decides what belongs to the project for the copy, the snapshot, the patch and the baseline fingerprint, so they cannot disagree; tool caches and installed dependencies are not part of it. `apply-isolated-patch` verifies a baseline fingerprint before applying.
 
 See `docs/isolated-runs.md` for behavior and limits.
 

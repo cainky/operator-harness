@@ -147,7 +147,7 @@ MCP `sandbox_exec` applies the command classifier in non-interactive Normal mode
 ### Isolated runs
 
 - Approvals inside the copy are automatic. The decision point is the patch, so read it before applying it.
-- Tool caches and virtual environments never enter the copy, the checks or the patch. A planted `.pyc` can therefore neither influence a check nor reach your project.
+- Tool caches, `node_modules` and virtual environments never enter the copy, the checks or the patch. A planted `.pyc` or dependency can therefore neither influence a check nor reach your project.
 - The model can edit the tests it is judged by. A passing check is evidence, not proof.
 - The copy includes files Git ignores, such as `.env`, and commands in the container can read them. Without a network they cannot send them out, but the model sees command output. Keep secrets outside the project.
 

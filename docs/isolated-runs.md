@@ -10,13 +10,35 @@ operator-harness run "fix the failing tests" --tier isolated \
 ```
 
 - **Copy.** `--workspace` (default: the current folder) is copied to a disposable folder. Commands run there in Docker containers without a network. The original is not mounted.
-- **Left out of the copy:** root `.git` and `.runs`, tool caches (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`) and virtual environments (`.venv` or `venv` with a `pyvenv.cfg`). They are also left out of the checks, the patch and the baseline, so you can run your own tests before applying.
-- **Refused:** links, hard-linked files, nested `.git`, special files, more than 100,000 entries or 1 GiB. This includes a `node_modules` with links in it: keep it outside the project and install dependencies in the image.
+- **Left out of the copy:** root `.git` and `.runs`, tool caches (`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`) and installed dependencies (`node_modules`, and `.venv` or `venv` with a `pyvenv.cfg`). They are also left out of the checks, the patch and the baseline, so you can run your own tests before applying.
+- **Refused:** links, hard-linked files, nested `.git`, special files, more than 100,000 entries or 1 GiB.
 - **Checks.** Each check round runs on a fresh read-only snapshot. The snapshot that passes is exactly what the patch contains. Checks that write into the project need to write to `/tmp` instead.
 - **Approvals.** Steps in the copy are approved automatically; dangerous commands still ask, and are refused when nobody can answer. The patch is what you approve. `--mode safe` asks about every step.
 - **Output.** The patch goes to `--patch-out`, or beside the workspace. It must be a new file outside the workspace. Logs go in `.operator-runs` next to it. No patch is written unless the checks pass.
 
 The image must contain the project's test tools and dependencies. Nothing installed during a run is kept between commands. A check program, or a `python -m` module, that the image lacks is reported before the model starts.
+
+### Node projects
+
+Install dependencies at `/node_modules` in the image. Node and npm search upwards from the project at `/workspace`, so `npm test`, `require` and `import` find them there. A run notes when the image has none. For a single package:
+
+```dockerfile
+FROM node:22-slim
+COPY package*.json /
+RUN npm ci --prefix /
+```
+
+For npm workspaces with their packages in `packages/`, link that folder to the copy so the tests use the edited packages:
+
+```dockerfile
+FROM node:22-slim
+COPY . /deps
+RUN cd /deps && npm ci && mv node_modules / && ln -s /workspace/packages /packages
+```
+
+Rebuild the image when the dependencies change. pnpm and Yarn layouts are untested.
+
+### What a check proves
 
 A passing check is not proof against a malicious model, which can change the tests too. Review the patch. Docker is not a boundary against every kernel or daemon vulnerability.
 

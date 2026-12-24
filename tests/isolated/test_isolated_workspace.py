@@ -687,6 +687,8 @@ def test_tool_caches_and_virtualenvs_stay_out_of_the_copy_the_checks_and_the_pat
         ".venv/pyvenv.cfg": b"home = /usr/bin\n",
         ".venv/lib/site.py": b"",
         "docs/venv/index.md": b"not a virtual environment\n",
+        "node_modules/ms/index.js": b"",
+        "packages/a/node_modules/ms/index.js": b"",
     })
     patch = tmp_path / "result.patch"
     with IsolatedWorkspace(source) as isolated:
@@ -696,6 +698,7 @@ def test_tool_caches_and_virtualenvs_stay_out_of_the_copy_the_checks_and_the_pat
             "app.py": b"x = 2\n",
             "__pycache__/app.cpython-311.pyc": b"\x00poisoned",
             ".pytest_cache/v/cache/nodeids": b"[]",
+            "node_modules/ms/index.js": b"planted",
         })
         checked = isolated.snapshot_for_checks()
         assert sorted(p.name for p in checked.iterdir()) == ["app.py", "docs"]
@@ -730,12 +733,15 @@ def test_deleting_a_package_that_was_imported_is_representable(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symbolic links")
-def test_virtualenv_with_links_does_not_block_a_run(tmp_path):
+def test_installed_dependencies_with_links_do_not_block_a_run(tmp_path):
     source = tmp_path / "source"
-    _write(source, {"app.py": b"x = 1\n", ".venv/pyvenv.cfg": b"", ".venv/lib/a": b""})
+    _write(source, {"app.py": b"x = 1\n", ".venv/pyvenv.cfg": b"", ".venv/lib/a": b"",
+                    "node_modules/jest/bin.js": b""})
     (source / ".venv" / "lib64").symlink_to("lib")
+    (source / "node_modules" / ".bin").mkdir()
+    (source / "node_modules" / ".bin" / "jest").symlink_to("../jest/bin.js")
     with IsolatedWorkspace(source) as isolated:
-        assert not (isolated.work / ".venv").exists()
+        assert [path.name for path in isolated.work.iterdir()] == ["app.py"]
 
 
 def test_refusals_name_the_entry_without_the_host_path(tmp_path):

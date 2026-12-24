@@ -268,6 +268,8 @@ def isolated_run(tmp_path, monkeypatch):
             self.user = kwargs.get("user")
 
         def run_cmd(self, cmd, workspace_root):
+            if "test -d /node_modules" in cmd:
+                return CmdResult(success=False, exit_code=1, error_code="COMMAND_FAILED")
             return CmdResult(success=True, exit_code=0)
 
     async def edit(**kwargs):
@@ -292,6 +294,14 @@ def test_isolated_run_needs_only_a_check(isolated_run, tmp_path):
     assert (tmp_path / "shop" / "file.txt").read_text() == "before\n"
     assert str(patch_path) in result.output
     assert "file.txt | 2 +-" in result.output
+
+
+def test_isolated_node_project_says_when_the_image_has_no_dependencies(isolated_run, tmp_path):
+    assert "/node_modules" not in isolated_run("--tier", "isolated")[0].output
+    (tmp_path / "shop" / "node_modules").mkdir()
+    result, _ = isolated_run("--tier", "isolated", "--patch-out", "../second.patch")
+    assert result.exit_code == 0, result.output
+    assert "python:3.11-slim has no /node_modules" in " ".join(result.output.split())
 
 
 def test_patch_out_selects_an_isolated_run(isolated_run, tmp_path):

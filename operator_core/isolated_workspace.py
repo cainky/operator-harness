@@ -18,12 +18,14 @@ from operator_core.workspace_guard import dangerous_workspace_reason
 _MAX_FILES = 100_000
 _MAX_BYTES = 1024 * 1024 * 1024
 _RAW_GIT_ATTRIBUTES = "* -text !filter !working-tree-encoding -ident\n"
-# Tool caches are rebuilt on demand and virtual environments only work where they were
-# made. In a patch they are unreviewable noise, and a planted .pyc could even replace
-# the source a reviewer reads. They are never copied, checked, exported or fingerprinted.
-_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+# Tool caches are rebuilt on demand, and installed dependencies only work where they were
+# installed. In a patch they are unreviewable noise, and a planted .pyc or dependency could
+# replace what a reviewer reads. They are never copied, checked, exported or fingerprinted.
+_GENERATED_DIRS = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules",
+})
 _VENV_DIRS = frozenset({".venv", "venv"})
-_MAX_CACHE_FOLDER_DEPTH = 64
+_MAX_GENERATED_DEPTH = 64
 _BASELINE_HEADER = re.compile(rb"# operator-harness-baseline-v1 (nt|posix) ([0-9a-f]{64})\n\Z")
 
 
@@ -57,13 +59,13 @@ def _excluded_root_entry(root: Path, name: str) -> bool:
         return False
 
 
-def _is_disposable(entry: os.DirEntry[str], depth: int = 0) -> bool:
-    """Whether an entry is a tool cache, a virtual environment, or a folder of only those."""
-    if entry.name in _CACHE_DIRS:
+def _is_generated(entry: os.DirEntry[str], depth: int = 0) -> bool:
+    """Whether an entry is a tool cache, installed dependencies, or a folder of only those."""
+    if entry.name in _GENERATED_DIRS:
         return True
     if entry.name in _VENV_DIRS and os.path.isfile(os.path.join(entry.path, "pyvenv.cfg")):
         return True
-    if (depth > _MAX_CACHE_FOLDER_DEPTH or not entry.is_dir(follow_symlinks=False)
+    if (depth > _MAX_GENERATED_DEPTH or not entry.is_dir(follow_symlinks=False)
             or _is_link(entry.stat(follow_symlinks=False))):
         return False
     # Python leaves __pycache__ behind when a package is deleted; Git cannot
@@ -71,7 +73,7 @@ def _is_disposable(entry: os.DirEntry[str], depth: int = 0) -> bool:
     found = False
     with os.scandir(entry.path) as children:
         for child in children:
-            if not _is_disposable(child, depth + 1):
+            if not _is_generated(child, depth + 1):
                 return False
             found = True
     return found
@@ -211,7 +213,7 @@ def _validated_tree(root: Path, *, source: bool) -> Iterator[tuple[Path, list[tu
     """Walk the project's own entries once, parents first, validating each one.
 
     Yields each folder with its files. Root Git metadata and run logs of a source
-    project, tool caches and virtual environments are not part of the project.
+    project, tool caches and installed dependencies are not part of the project.
     """
     count = size = 0
     pending = [root]
@@ -223,7 +225,7 @@ def _validated_tree(root: Path, *, source: bool) -> Iterator[tuple[Path, list[tu
             for entry in entries:
                 if source and base == root and _excluded_root_entry(root, entry.name):
                     continue
-                if _is_disposable(entry):
+                if _is_generated(entry):
                     continue
                 count += 1
                 path = base / entry.name

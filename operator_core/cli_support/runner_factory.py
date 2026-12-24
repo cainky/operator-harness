@@ -87,6 +87,14 @@ def create_runner(
     return runner
 
 
+def missing_node_modules(runner: Runner, source: Path, workspace: Path) -> bool:
+    """Whether a project with dependencies left out of the copy finds none in the image either."""
+    if not (source / "node_modules").is_dir():
+        return False
+    probe = runner.run_cmd(["sh", "-c", "test -d /node_modules"], workspace)
+    return probe.error_code == COMMAND_FAILED
+
+
 def container_check_problem(
     runner: Runner, checks: Sequence[Sequence[str]], workspace: Path, image: str
 ) -> str | None:

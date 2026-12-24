@@ -38,6 +38,7 @@ from operator_core.cli_support.runner_factory import (
     container_check_problem,
     create_runner,
     docker_user_for_tier,
+    missing_node_modules,
 )
 from operator_core.engine import AgentEngine, BudgetConfig, ExitCode
 from operator_core.events import BaseEvent, reset_event_counter
@@ -437,6 +438,12 @@ def run(
                 if problem is not None:
                     typer.echo(f"Error: --check cannot run: {visible_lines(problem)}", err=True)
                     raise typer.Exit(code=1)
+            if isolated is not None and missing_node_modules(runner, isolated.source, ws):
+                typer.echo(
+                    f"Note: node_modules is not copied, and {docker_image} has no /node_modules. "
+                    "Install the project's dependencies there if the checks need them.",
+                    err=True,
+                )
 
             async def run_with_owned_runners() -> int:
                 nonlocal runner_handed_off

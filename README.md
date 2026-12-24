@@ -43,10 +43,14 @@ ollama pull qwen3.5:9b   # the default model; choose another with --model
 operator-harness doctor  # checks Docker, the model server and the rest
 ```
 
-The containers have no network, so `--docker-image` must already contain your test tools and dependencies. For a Python project this is enough:
+The containers have no network, so `--docker-image` must already contain your test tools and dependencies. Run one of these in the project folder:
 
 ```bash
+# Python: add your own dependencies to the pip line
 printf 'FROM python:3.11-slim\nRUN pip install pytest\n' | docker build -t my-test-image -
+
+# Node: then use --check "npm test"
+printf 'FROM node:22-slim\nCOPY package*.json /\nRUN npm ci --prefix /\n' | docker build -t my-test-image -f - .
 ```
 
 ## Commands
